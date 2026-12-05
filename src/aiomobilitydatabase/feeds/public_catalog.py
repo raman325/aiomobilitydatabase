@@ -195,9 +195,8 @@ class PublicCatalog:
         whose first reference names a feed absent from the export raises
         :class:`MobilityDatabaseNotFoundError` naming that static id. A
         malformed ``urls.latest`` raises :class:`SourceConnectionError`.
-        ``on_progress``,
-        ``rt_min_interval`` and ``skip_failed_realtime`` follow
-        :meth:`MobilityFeedsClient.get_transit_feed`.
+        ``on_progress``, ``rt_min_interval`` and ``skip_failed_realtime``
+        follow :meth:`MobilityFeedsClient.get_transit_feed`.
         """
         key = _require_id(feed_id)
         require_caller_inputs(self._client._get_session(), api_key=api_key)
@@ -229,6 +228,8 @@ class PublicCatalog:
         latest_url = rows.gtfs_latest_urls.get(static_feed.id)
         if latest_url is None:
             raise StaticDataUnavailableError("The feed has no hosted static dataset")
+        # Mirrors the API's feed.gtfs_rt_feeds relationship, which does not
+        # drop rows without entity types (only the list endpoint does).
         rt_feeds = [
             candidate
             for candidate in rows.by_id.values()

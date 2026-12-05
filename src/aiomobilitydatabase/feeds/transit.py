@@ -1752,9 +1752,9 @@ class _IndexGuard:
 class TransitFeedHandle:
     """Snapshot access to one transit feed (GTFS + its GTFS-RT siblings).
 
-    Create via :meth:`MobilityFeedsClient.get_transit_feed` — accepts a GTFS
-    or GTFS-RT feed ID and resolves the sibling relationship through the
-    catalog API (``create``) —, via
+    Create via :meth:`MobilityFeedsClient.get_transit_feed`, which accepts
+    a GTFS or GTFS-RT feed ID and resolves the sibling relationship through
+    the catalog API (``create``); via
     :meth:`MobilityFeedsClient.get_transit_feed_from_urls` for
     user-supplied URLs with no catalog involved (``create_from_urls``), or
     via :meth:`PublicCatalog.get_transit_feed` from the public catalog
@@ -2502,9 +2502,10 @@ class TransitFeedHandle:
         TripUpdates from every TU-capable sibling feed then merge: a
         cancellation or deletion anywhere wins, and of several updates for
         one run the most explicit reference wins, then the later feed in
-        catalog order (no freshness reconciliation). Returns the matched
-        TripUpdates and the vehicles parsed from ``vp_messages``, indexed
-        by the run each claims. Caller holds the reader guard.
+        catalog (or public export) order (no freshness reconciliation).
+        Returns the matched TripUpdates and the vehicles parsed from
+        ``vp_messages``, indexed by the run each claims. Caller holds the
+        reader guard.
         """
         descriptor = gtfs_realtime_pb2.TripDescriptor
         removals = (descriptor.CANCELED, descriptor.DELETED)
