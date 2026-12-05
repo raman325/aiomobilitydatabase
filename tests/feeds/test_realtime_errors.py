@@ -606,3 +606,6 @@ def test_every_feeds_error_is_kept_faithfully(
     assert detached.__suppress_context__ is True
     assert detached.__traceback__ is None
     assert original.__traceback__ is not None
+    # A note the caller adds afterwards stays off the stored copy.
+    original.add_note("a later note")
+    assert detached.__notes__ == ["a note"]

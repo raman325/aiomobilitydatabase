@@ -169,12 +169,16 @@ def _detached(err: MobilityFeedsError) -> MobilityFeedsError:
     itself is left alone, so a caller it is raised to still gets its
     traceback. Every feeds error copies faithfully: each passes its message
     alone to ``Exception.__init__``, so ``args`` rebuilds it, and its other
-    fields are attributes, which the copy shares.
+    fields are attributes, which the copy shares (``__notes__`` aside,
+    which gets a list of its own).
     """
     detached = copy.copy(err)
     detached.__cause__ = err.__cause__
     detached.__context__ = err.__context__
     detached.__suppress_context__ = err.__suppress_context__
+    if (notes := getattr(err, "__notes__", None)) is not None:
+        # Its own list: a note the caller adds to ``err`` stays off the copy.
+        detached.__notes__ = list(notes)
     return detached.with_traceback(None)
 
 
