@@ -171,9 +171,13 @@ class PublicCatalog:
         The token-free counterpart of
         :meth:`MobilityFeedsClient.get_transit_feed`, from the export's rows.
         A GTFS Realtime id stands for the static feed its first
-        ``feed_references`` entry names. The handle fetches every realtime
-        feed whose ``feed_references`` name that static feed, placing
-        ``api_key`` as each feed's ``authentication_type`` says.
+        ``feed_references`` entry names, first in the export's order: for
+        a realtime feed referencing several, that can differ from the
+        catalog API's order, and so from the static feed
+        :meth:`MobilityFeedsClient.get_transit_feed` picks. The handle
+        fetches every realtime feed whose ``feed_references`` name that
+        static feed, placing ``api_key`` as each feed's
+        ``authentication_type`` says.
 
         The schedule is the export's hosted copy of the latest dataset
         (``urls.latest``). The export records no dataset ids, so the dataset

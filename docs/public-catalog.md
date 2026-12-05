@@ -15,12 +15,14 @@ same-named fields mean, holding the API's values. GTFS: `id`, `provider`,
 `provider`, `feed_contact_email`, `source_info`, `redirects`, `bounding_box`,
 `bounding_box_generated_at`.
 
-`get_transit_feed(feed_id, api_key=None, on_progress=None,
+`get_transit_feed(feed_id, *, api_key=None, on_progress=None,
 rt_min_interval=timedelta(0), skip_failed_realtime=False)` builds a
 `TransitFeedHandle` from the export, without an account: the token-free
 counterpart of `MobilityFeedsClient.get_transit_feed`. A GTFS Realtime id
-stands for the first static feed it references. The handle fetches every realtime
-feed that references the static feed, in the export's row order (which breaks
+stands for the first static feed it references, first in the export's
+`feed_references` order: for a realtime feed referencing several, that can
+differ from the catalog API's order (see Ordering below). The handle
+fetches every realtime feed that references the static feed, in the export's row order (which breaks
 ties between equally explicit trip updates), placing `api_key` as each
 one's `authentication_type` says. The schedule is the catalog's hosted copy
 of the latest dataset (the export's `urls.latest`). The export records no
@@ -71,7 +73,9 @@ Errors are [the feeds layer's](errors.md): `SourceConnectionError` (with `.statu
 the export can't be fetched, `FeedParseError` when it is no export -- or
 carries no GBFS feeds at all, for a GBFS lookup (until mobility-feed-api's
 GBFS export is deployed), since then no answer would be true. An id no feed
-of the asked type has is `MobilityDatabaseNotFoundError`.
+of the asked type has is `MobilityDatabaseNotFoundError`. `get_transit_feed`
+also raises `ValueError` for a GBFS id, and `StaticDataUnavailableError` when
+the static feed has no hosted dataset or a realtime feed references none.
 
 ```python
 import asyncio

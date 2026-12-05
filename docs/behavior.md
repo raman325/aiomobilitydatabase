@@ -115,10 +115,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one URL run one at a time, each checking the store first. A full response always replaces
   the stored one, as RFC 9111 requires — even an edge's older snapshot (by
   GTFS-RT header timestamp or GBFS `last_updated`). `rt_min_interval=` on
-  `get_transit_feed*` is an opt-in request budget for producers that
-  declare no freshness at all: it reuses a realtime parse younger than the
-  interval, and never extends `no-cache`, `max-age=0`, an expired
-  lifetime, `no-store` or a `Vary` mismatch.
+  `get_transit_feed*` (and `public_catalog.get_transit_feed`) is an opt-in
+  request budget for producers that declare no freshness at all: it reuses
+  a realtime parse younger than the interval, and never extends
+  `no-cache`, `max-age=0`, an expired lifetime, `no-store` or a `Vary`
+  mismatch.
 - **Date-less realtime means the current run**: a TripUpdate, cancellation
   or vehicle with no `start_date` applies to one run, judged at its own
   feed's header timestamp alone (never a query setting, nor another feed's
@@ -451,8 +452,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   is safe with queries in flight, cancelled ones included: a read already
   running on a worker thread finishes first, and any read asked for after
   `close()` raises `sqlite3.ProgrammingError`.
-- **Producer authentication**: pass `api_key=` to `get_transit_feed()`; it is
-  applied per the catalog's `authentication_type` (query parameter or header) —
+- **Producer authentication**: pass `api_key=` to `get_transit_feed()` (or
+  `public_catalog.get_transit_feed()`); it is applied per the catalog's
+  `authentication_type` (query parameter or header) —
   distinct from the refresh token used to authenticate with the catalog itself.
   The one key goes to every GTFS-RT feed the catalog links to the handle and
   marks as needing authentication, at each feed's own origin -- which can be
