@@ -23,6 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
@@ -44,6 +45,8 @@ from ._urls import (
 from .const import STATIC_DB_FILENAME
 from .exceptions import (
     FeedParseError,
+    MobilityFeedsError,
+    SourceAuthenticationError,
     SourceConnectionError,
     StaticDataUnavailableError,
 )
@@ -1705,6 +1708,7 @@ class TransitFeedHandle:
         *,
         direct: _DirectUrls | None = None,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
         snapshot: _Snapshot | None = None,
     ) -> None:
         """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead."""
@@ -1720,6 +1724,14 @@ class TransitFeedHandle:
             self._feed_key = static_feed.id
             self._headers = None
         self._rt_feeds = tuple(rt_feeds)
+        self._skip_failed_realtime = skip_failed_realtime
+        # Each realtime layer the handle has sources for, mapped to its last
+        # fetch's error (None: no error yet, or the last fetch succeeded).
+        self._realtime_errors: dict[EntityType, MobilityFeedsError | None] = {
+            entity_type: None
+            for feed in self._rt_feeds
+            for entity_type in feed.entity_types or ()
+        }
         self._index = index
         self._api_key = api_key
         self._guard = _IndexGuard()
@@ -1797,6 +1809,18 @@ class TransitFeedHandle:
         return self._rt_feeds
 
     @property
+    def realtime_errors(self) -> Mapping[EntityType, MobilityFeedsError | None]:
+        """Each realtime layer's last fetch error, or None after a success.
+
+        Keyed by every entity type the handle has realtime sources for. A
+        layer with several sources holds the error of the last one that
+        failed in its most recent fetch, so a partly working layer still
+        shows an error. Updated whether or not ``skip_failed_realtime`` is
+        set; a read-only copy.
+        """
+        return MappingProxyType(dict(self._realtime_errors))
+
+    @property
     def stops(self) -> tuple[Stop, ...]:
         """Every stop in the indexed dataset; replaced atomically on refresh."""
         return self._stops
@@ -1840,6 +1864,7 @@ class TransitFeedHandle:
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         *,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Resolve siblings via the catalog and ensure the static index."""
         _require_interval(rt_min_interval)
@@ -1869,6 +1894,7 @@ class TransitFeedHandle:
             loaded.index,
             api_key,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
             snapshot=loaded.snapshot,
         )
 
@@ -1884,6 +1910,7 @@ class TransitFeedHandle:
         headers: Mapping[str, str] | None = None,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Build a handle from user-supplied URLs, bypassing the catalog.
 
@@ -1939,6 +1966,7 @@ class TransitFeedHandle:
             None,
             direct=direct,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
             snapshot=loaded.snapshot,
         )
 
@@ -2200,6 +2228,20 @@ class TransitFeedHandle:
             if feed.entity_types and entity_type in feed.entity_types
         ]
 
+    def _raises(self, err: MobilityFeedsError) -> bool:
+        """Whether a failed realtime fetch propagates rather than being skipped.
+
+        Without ``skip_failed_realtime`` every failure raises. With it, only
+        a rejection of credentials the caller supplied (an ``api_key``, or
+        ``headers``) raises: the caller can fix those. A rejection without
+        credentials, like an outage or an undecodable feed, is skipped.
+        """
+        if not self._skip_failed_realtime:
+            return True
+        return isinstance(err, SourceAuthenticationError) and (
+            self._api_key is not None or bool(self._headers)
+        )
+
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
@@ -2217,9 +2259,14 @@ class TransitFeedHandle:
         producer's declared freshness costs no request, an expired one is
         revalidated with its ETag/Last-Modified (an unchanged feed costs a
         304, not a re-download), and concurrent calls share one request.
+
+        A source that fails is recorded in :attr:`realtime_errors`; it then
+        raises, or with ``skip_failed_realtime`` is left out of this call
+        (see :meth:`_raises`), so its layer reads as schedule only.
         """
         session = self._client._get_session()
         messages = []
+        error: MobilityFeedsError | None = None
         for feed in self._rt_feeds_for(entity_type):
             source = feed.source_info
             if source is None or not source.producer_url:
@@ -2231,30 +2278,40 @@ class TransitFeedHandle:
             if memo is not None and (memoed := memo.get(url)) is not None:
                 messages.append(memoed)
                 continue
-            message = await self._rt_cache.get(
-                url,
-                partial(
-                    fetch_feed_message,
-                    session,
+            try:
+                message = await self._rt_cache.get(
                     url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                    timeout_seconds=self._client.timeout_seconds,
-                ),
-                request_fields=feed_request_fields(
-                    session,
-                    url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                ),
-            )
+                    partial(
+                        fetch_feed_message,
+                        session,
+                        url,
+                        auth_type=source.authentication_type,
+                        api_key_name=source.api_key_parameter_name,
+                        api_key=self._api_key,
+                        headers=self._headers,
+                        timeout_seconds=self._client.timeout_seconds,
+                    ),
+                    request_fields=feed_request_fields(
+                        session,
+                        url,
+                        auth_type=source.authentication_type,
+                        api_key_name=source.api_key_parameter_name,
+                        api_key=self._api_key,
+                        headers=self._headers,
+                    ),
+                )
+            except MobilityFeedsError as err:
+                error = err
+                if self._raises(err):
+                    if entity_type in self._realtime_errors:
+                        self._realtime_errors[entity_type] = err
+                    raise
+                continue
             if memo is not None:
                 memo[url] = message
             messages.append(message)
+        if entity_type in self._realtime_errors:
+            self._realtime_errors[entity_type] = error
         return messages
 
     async def _matched_realtime(
