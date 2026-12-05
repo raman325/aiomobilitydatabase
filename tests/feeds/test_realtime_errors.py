@@ -13,12 +13,17 @@ from aiomobilitydatabase.feeds import TripQuery
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import (
     FeedParseError,
+    MobilityFeedsError,
     SourceAuthenticationError,
     SourceConnectionError,
 )
 from aiomobilitydatabase.feeds.models import ArrivalsQuery
 from aiomobilitydatabase.feeds.static_index import StaticIndex
-from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _DirectUrls
+from aiomobilitydatabase.feeds.transit import (
+    TransitFeedHandle,
+    _detached,
+    _DirectUrls,
+)
 
 from tests.feeds.fixtures import (
     TRIP_UPDATES_T1_DELAYED,
@@ -66,6 +71,19 @@ async def _handle(
     )
 
 
+def _assert_recorded_as(handle: TransitFeedHandle, raised: BaseException) -> None:
+    """The layer holds the raised error, copied without its traceback; the
+    caller's exception keeps its own."""
+    recorded = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert recorded is not None
+    assert recorded is not raised
+    assert type(recorded) is type(raised)
+    assert recorded.args == raised.args
+    assert vars(recorded) == vars(raised)
+    assert recorded.__traceback__ is None
+    assert raised.__traceback__ is not None
+
+
 async def test_realtime_errors_start_empty_for_each_declared_layer(
     mock_api: MockApi, client: MobilityFeedsClient
 ) -> None:
@@ -91,7 +109,7 @@ async def test_without_the_option_a_failed_layer_raises_and_is_recorded(
     mock_api.get(TU_PATH, status=500)
     with pytest.raises(SourceConnectionError) as raised:
         await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
-    assert handle.realtime_errors[EntityType.TRIP_UPDATES] is raised.value
+    _assert_recorded_as(handle, raised.value)
 
 
 async def test_a_failed_layer_is_skipped_and_the_board_is_the_schedule(
@@ -179,7 +197,7 @@ async def test_a_rejection_with_headers_raises(
     mock_api.get(TU_PATH, status=403)
     with pytest.raises(SourceAuthenticationError) as raised:
         await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
-    assert handle.realtime_errors[EntityType.TRIP_UPDATES] is raised.value
+    _assert_recorded_as(handle, raised.value)
 
 
 async def test_vehicles_with_a_working_layer_record_no_error(
@@ -266,7 +284,7 @@ async def test_a_rejection_of_a_key_that_was_sent_raises(
         await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
     [request] = [r for r in mock_api.requests if r.path == TU_PATH]
     assert request.headers["X-Key"] == "secret"
-    assert handle.realtime_errors[EntityType.TRIP_UPDATES] is raised.value
+    _assert_recorded_as(handle, raised.value)
 
 
 async def test_a_rejection_of_a_source_that_got_no_key_is_skipped(
@@ -545,3 +563,46 @@ async def test_a_remembered_failure_is_skipped_as_the_first_was(
     assert _requests_to(mock_api, TU_PATH) == 1
     assert isinstance(handle.realtime_errors[EntityType.TRIP_UPDATES], error_type)
     assert isinstance(handle.realtime_errors[EntityType.VEHICLE_POSITIONS], error_type)
+
+
+def _feeds_error_types() -> list[type[MobilityFeedsError]]:
+    found: list[type[MobilityFeedsError]] = []
+    pending: list[type[MobilityFeedsError]] = [MobilityFeedsError]
+    while pending:
+        cls = pending.pop()
+        found.append(cls)
+        pending.extend(cls.__subclasses__())
+    return found
+
+
+@pytest.mark.parametrize("error_type", _feeds_error_types())
+def test_every_feeds_error_is_kept_faithfully(
+    error_type: type[MobilityFeedsError],
+) -> None:
+    """realtime_errors keeps a raised error as a copy: every feeds error
+    type must copy to the same type, message, fields, cause and context."""
+    cause = ValueError("cause")
+    original: MobilityFeedsError | None = None
+    try:
+        try:
+            raise KeyError("context")
+        except KeyError:
+            raise error_type("failed") from cause
+    except MobilityFeedsError as caught:
+        original = caught
+    assert original is not None
+    original.add_note("a note")
+    if hasattr(original, "status"):
+        original.status = 401
+    if hasattr(original, "url"):
+        original.url = "http://example.com/rt"
+    detached = _detached(original)
+    assert type(detached) is error_type
+    assert detached is not original
+    assert detached.args == original.args
+    assert vars(detached) == vars(original)
+    assert detached.__cause__ is cause
+    assert isinstance(detached.__context__, KeyError)
+    assert detached.__suppress_context__ is True
+    assert detached.__traceback__ is None
+    assert original.__traceback__ is not None

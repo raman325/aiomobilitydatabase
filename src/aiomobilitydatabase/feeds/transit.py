@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import shutil
 import sqlite3
@@ -158,6 +159,23 @@ def _failure_key(
     if key_applies(source.authentication_type, source.api_key_parameter_name, api_key):
         return url, source.authentication_type, source.api_key_parameter_name
     return url, None, None
+
+
+def _detached(err: MobilityFeedsError) -> MobilityFeedsError:
+    """Return ``err`` as :attr:`TransitFeedHandle.realtime_errors` keeps it.
+
+    A shallow copy, its cause and context kept, without the traceback: the
+    frames would keep the handle and the parsed messages alive. ``err``
+    itself is left alone, so a caller it is raised to still gets its
+    traceback. Every feeds error copies faithfully: each passes its message
+    alone to ``Exception.__init__``, so ``args`` rebuilds it, and its other
+    fields are attributes, which the copy shares.
+    """
+    detached = copy.copy(err)
+    detached.__cause__ = err.__cause__
+    detached.__context__ = err.__context__
+    detached.__suppress_context__ = err.__suppress_context__
+    return detached.with_traceback(None)
 
 
 def _require_interval(rt_min_interval: timedelta) -> None:
@@ -1903,7 +1921,9 @@ class TransitFeedHandle:
         queries that use it. Updated whether or not
         ``skip_failed_realtime`` is set; a read-only copy. Compare polls
         with ``is None``, not by equality: every failure is a new exception
-        object.
+        object. Errors are kept without their tracebacks; after a failure
+        that raised, the layer holds a copy of the raised exception (same
+        type, message and fields), not the object the caller caught.
         """
         return MappingProxyType(dict(self._realtime_errors))
 
@@ -2477,7 +2497,7 @@ class TransitFeedHandle:
                     continue
             if self._raises(failure, source):
                 if entity_type in self._realtime_errors:
-                    self._realtime_errors[entity_type] = failure
+                    self._realtime_errors[entity_type] = _detached(failure)
                 raise failure
             # Stored without its traceback: the frames would keep the
             # handle and raw payload bytes alive until the next fetch.
