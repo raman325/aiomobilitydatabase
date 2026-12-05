@@ -289,10 +289,14 @@ class MobilityFeedsClient:
 
         ``skip_failed_realtime`` makes a realtime source that fails to
         fetch or parse drop out of that query instead of raising, so its
-        layer reads as schedule only; a rejection of the ``api_key`` (or,
-        for :meth:`get_transit_feed_from_urls`, of ``headers``) still
-        raises. Either way :attr:`TransitFeedHandle.realtime_errors`
-        reports each layer's last fetch error.
+        layer reads as schedule only. A rejection of credentials the caller
+        supplied still raises: the ``api_key`` when that source was sent
+        it, or, for :meth:`get_transit_feed_from_urls`, any ``headers`` and
+        credentials in a realtime URL the caller passed
+        (``https://user:secret@host/...``). A key in a URL's query string
+        can't be told from any other parameter, so it doesn't count. Either
+        way :attr:`TransitFeedHandle.realtime_errors` reports each layer's
+        last fetch error.
 
         ``on_progress``, if given, must not raise: it is called inline and
         is NOT wrapped in a try/except, so a raising callback aborts this

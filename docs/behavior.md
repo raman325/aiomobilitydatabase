@@ -428,9 +428,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `get_transit_feed_from_urls` and [`public_catalog.get_transit_feed`](public-catalog.md)) it
   drops out of that query instead, and its layer reads as schedule only.
   A rejection of credentials you supplied still raises, since only you can
-  fix it: the `api_key` when that source was sent it, and any `headers`
-  (which go to every source). Within one query, a request that failed is
-  not retried for the next layer. `handle.realtime_errors` maps each
+  fix it: the `api_key` when that source was sent it, any `headers`
+  (which go to every source), and credentials in a realtime URL you passed
+  to `get_transit_feed_from_urls` (`https://user:secret@host/...`).
+  Credentials in a `producer_url` from the catalog or the export are data,
+  not yours, and a key in a URL's query string can't be told apart from an
+  ordinary parameter: a rejection of either is skipped. Within one query,
+  a request that failed is not retried for the next layer. `handle.realtime_errors` maps each
   realtime layer with a fetchable source (trip updates, vehicle positions,
   service alerts) to the error of the most recent query that fetched it,
   or `None` after a success; compare polls with `is None`, since each

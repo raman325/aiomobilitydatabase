@@ -425,3 +425,123 @@ async def test_a_failure_does_not_speak_for_a_differently_sent_request(
         handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
     )
     assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
+
+
+def _with_userinfo(url: str, userinfo: str = "user:secret") -> str:
+    return url.replace("http://", f"http://{userinfo}@", 1)
+
+
+async def _url_handle(
+    mock_api: MockApi,
+    client: MobilityFeedsClient,
+    url: str,
+    *,
+    vehicles: bool = False,
+) -> TransitFeedHandle:
+    _mock_static(mock_api)
+    return await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=[url],
+        vehicle_positions_urls=[url] if vehicles else None,
+        skip_failed_realtime=True,
+    )
+
+
+@pytest.mark.parametrize("userinfo", ["user:secret", "user", ":secret"])
+async def test_a_rejection_of_credentials_in_a_callers_url_raises(
+    mock_api: MockApi, client: MobilityFeedsClient, userinfo: str
+) -> None:
+    """Only the caller can fix credentials it wrote into its own URL."""
+    handle = await _url_handle(
+        mock_api, client, _with_userinfo(mock_api.url(TU_PATH), userinfo)
+    )
+    mock_api.get(TU_PATH, status=401)
+    with pytest.raises(SourceAuthenticationError):
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    [request] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert request.headers["Authorization"].startswith("Basic ")
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
+    )
+
+
+async def test_a_rejection_of_a_callers_url_without_credentials_is_skipped(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    handle = await _url_handle(mock_api, client, mock_api.url(TU_PATH))
+    mock_api.get(TU_PATH, status=401)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
+    )
+
+
+async def test_an_outage_of_a_callers_url_with_credentials_is_skipped(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    handle = await _url_handle(mock_api, client, _with_userinfo(mock_api.url(TU_PATH)))
+    mock_api.get(TU_PATH, status=503)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert isinstance(error, SourceConnectionError)
+    assert error.status == 503
+
+
+async def test_credentials_in_a_catalog_producer_url_are_data(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory
+) -> None:
+    """A producer_url from catalog or export data is not the caller's
+    credential, whatever it holds: its rejection is skipped."""
+    handle = keyed_handle(_rt_feed(_with_userinfo(mock_api.url(TU_PATH))))
+    mock_api.get(TU_PATH, status=401)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    [request] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert request.headers["Authorization"].startswith("Basic ")
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
+    )
+
+
+async def test_a_rejected_bundled_url_with_credentials_raises_on_one_request(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    handle = await _url_handle(
+        mock_api, client, _with_userinfo(mock_api.url(TU_PATH)), vehicles=True
+    )
+    mock_api.get(TU_PATH, status=401)
+    with pytest.raises(SourceAuthenticationError):
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW)
+    assert _requests_to(mock_api, TU_PATH) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [(401, SourceAuthenticationError), (503, SourceConnectionError)],
+)
+async def test_a_remembered_failure_is_skipped_as_the_first_was(
+    mock_api: MockApi,
+    client: MobilityFeedsClient,
+    status: int,
+    error_type: type[Exception],
+) -> None:
+    """A failure replayed for the next layer gets the first one's decision:
+    a rejection of a URL without credentials, or an outage of one with
+    them, is skipped for both layers, on one request."""
+    url = mock_api.url(TU_PATH)
+    handle = await _url_handle(
+        mock_api,
+        client,
+        url if status == 401 else _with_userinfo(url),
+        vehicles=True,
+    )
+    mock_api.get(TU_PATH, status=status)
+    [arrivals] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW
+    )
+    assert arrivals
+    assert _requests_to(mock_api, TU_PATH) == 1
+    assert isinstance(handle.realtime_errors[EntityType.TRIP_UPDATES], error_type)
+    assert isinstance(handle.realtime_errors[EntityType.VEHICLE_POSITIONS], error_type)
