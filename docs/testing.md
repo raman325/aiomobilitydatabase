@@ -1,0 +1,72 @@
+# Testing methodology
+
+How the test suite combines example-based, property-based and conformance testing.
+
+The suite combines example-based, property-based, and conformance testing:
+
+- **Example-based tests** cover the catalog's endpoint methods and the feeds
+  layer's client/transit/GBFS/static-index modules against a real
+  `aiohttp.test_utils.TestServer` running on loopback (`tests/mock_server.py`)
+  — scripted per-`(method, path)` responses, with every request recorded for
+  assertions on headers, query params, and bodies. This replaces
+  [aioresponses](https://github.com/pnuckowski/aioresponses), which cannot
+  construct mocked responses under aiohttp >=3.14.
+- **Property-based tests** (`tests/feeds/test_properties.py`, via
+  [Hypothesis](https://hypothesis.readthedocs.io/)) target the modules where
+  correctness is a matter of an invariant holding across a wide input space
+  rather than a handful of hand-picked cases:
+  - the static-index date/time math (GTFS elapsed-seconds-since-service-day
+    arithmetic against a naive oracle, calendar/calendar_dates service-id
+    resolution, DST-transition handling) — this is where the original
+    hardcoded `±1 day` scan-window bug was found;
+  - frequencies.txt materialization (arithmetic-progression oracles,
+    descriptor carry-through), GTFS-RT delay propagation (an independent
+    piecewise oracle over generated StopTimeUpdate sets, run against the pure
+    resolver at volume), and `start_date`/`start_time` instance matching over
+    windows containing two service-day instances of the same trip;
+  - the circular-zone geometry (`in_circle`'s bbox prefilter is checked
+    against the exact great-circle distance at generated boundary points);
+  - GBFS field parsing (`_localized`, `_version_key`, station/vehicle merging)
+    and GTFS-RT protobuf parsing, both checked for **totality** — every
+    generated input must produce a typed result or a documented
+    `MobilityFeedsError` subclass, never an unhandled exception;
+  - the batched arrivals contract: that batching is pure query factorization
+    (`get_arrivals([q1, q2])` equals the two single-query calls), that a batch
+    costs exactly one realtime fetch however many queries it carries, that
+    route and headsign filters apply before the limit, and that every returned
+    row's effective departure is still ahead of `now`;
+  - the origin→destination query against an oracle built from the stored
+    stop-call table: the self-join's direction rule (no return-trip rows) and
+    the earliest-destination-call rule for loop trips, neither of which any
+    test asserted before;
+  - window monotonicity — widening the window yields a prefix and widening
+    `grace` yields a superset — which guards the scan-window regression class
+    directly, without a hand-built oracle;
+  - open-ended equals bounded: for every dated query, `end=None, limit=k`
+    returns exactly the first `k` rows of the same query bounded beyond the
+    end of service, read as a plain scan of the whole window — including
+    with realtime delays, runs predicted hours early, garbage times,
+    detours with several (or empty) modifications, dated and date-less
+    cancellations, feed timestamps behind, ahead of or far from the query,
+    and batches whose queries settle at different horizons;
+  - GTFS-Flex: zone validity and circle overlap against exact references
+    (rectangles, convex half-planes, holes, great-circle distance), Flex rows
+    changing no fixed-route answer, every call serving a zone found and
+    nothing else, dated on-demand windows against a brute-force calendar
+    oracle across DST changes (so open-ended equals bounded there too), and
+    booking deadlines against an independent count of service days;
+  - the cache as a round trip: a built index and the same index reopened from
+    disk answer every query identically, including the stored timezone, and
+    `purge_cache` removes exactly the named feed and nothing else for any
+    generated `feed_id`;
+  - error-contract fuzzing for malformed GTFS zips, RT payloads, and GBFS
+    documents (garbage bytes, wrong types, out-of-range values) — the
+    contract under test is "raises `FeedParseError`/`SourceConnectionError`",
+    not "does anything in particular with the garbage."
+
+  Hypothesis is a `dev` dependency and part of the default suite (no separate
+  opt-in marker); `.hypothesis/` (its example database) is gitignored.
+- **Conformance tests** (`tests/feeds/test_sample_feed.py`) run the index
+  against Google's canonical GTFS sample feed — the feed the rest of the GTFS
+  ecosystem validates against — with hand-computed expected schedules,
+  frequency repetitions, and calendar exceptions pinned from the raw CSVs.

@@ -1,6 +1,6 @@
 """A 200 body that isn't the documented payload is an invalid response.
 
-The README's error table: ``MobilityDatabaseConnectionError`` is a "network
+The error table in docs/errors.md: ``MobilityDatabaseConnectionError`` is a "network
 failure, timeout, or invalid response body" -- never a bare ``ValueError``,
 mashumaro error or ``RecursionError`` from decoding it.
 """

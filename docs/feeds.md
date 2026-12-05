@@ -1,0 +1,162 @@
+# Feeds: transit and GBFS
+
+The `feeds` layer: turning a catalog feed ID or a plain feed URL into a handle for schedules, realtime, vehicles, alerts and GBFS data.
+
+## Example
+
+`MobilityFeedsClient` resolves a feed ID (GTFS, GTFS-RT, or GBFS) into a handle
+that fetches and caches the actual data. GBFS needs no extra; GTFS and GTFS-RT
+(`get_transit_feed*`) require `pip install aiomobilitydatabase[feeds]`.
+
+```python
+import asyncio
+from datetime import UTC, datetime
+
+from aiomobilitydatabase.feeds import (
+    ArrivalsQuery,
+    Circle,
+    MobilityFeedsClient,
+    TripQuery,
+)
+
+
+async def main() -> None:
+    async with MobilityFeedsClient(
+        "YOUR_REFRESH_TOKEN", cache_dir="/path/to/cache"
+    ) as client:
+        # The full catalog client is available via .catalog:
+        results = await client.catalog.search_feeds(search_query="portland", limit=5)
+        for item in results.results or ():
+            print(item.id, item.provider, item.data_type)
+
+        # Transit: accepts a GTFS or GTFS-RT feed ID; resolves the sibling.
+        # api_key authenticates with the PRODUCER (distinct from your catalog
+        # refresh token); on_progress reports download/index build progress
+        # for the first (uncached) fetch of a feed's static dataset.
+        # (p.fraction is None when the server doesn't announce a total.)
+        transit = await client.get_transit_feed(
+            "mdb-100",
+            api_key="PRODUCER_API_KEY",
+            on_progress=lambda p: print(p.phase, p.fraction),
+        )
+
+        # Picker-style helpers: stops in a zone, routes serving a stop.
+        # stations_in collapses GTFS station hierarchies (platforms group
+        # under their parent station, entrances are dropped) for clean UIs.
+        home = Circle(latitude=45.52, longitude=-122.68, radius_m=800)
+        stations = transit.stations_in(home)
+        nearby_stops = transit.stops_in(home)
+        routes = await transit.get_routes_serving(stations[0].stop_ids[0])
+
+        # Scheduled arrivals merged with realtime (delays, cancellations,
+        # new and replacement trips) when the feed publishes TripUpdates.
+        # Pass several ArrivalsQuery objects to get several boards (each
+        # with its own stops, route/headsign filters, and limit) from one
+        # realtime fetch; the result has one list per query, in order.
+        # Delayed trips stay listed until their prediction passes. Boards
+        # are open-ended by default: each fills to its limit however far
+        # ahead the next departures are (pass end= to bound the window).
+        [arrivals] = await transit.get_arrivals(
+            [ArrivalsQuery([nearby_stops[0].id], limit=2)]
+        )
+        for arrival in arrivals:
+            # When it leaves, as the board orders it: predicted if known.
+            when = arrival.effective_departure
+            if arrival.canceled:  # shown, so riders see it; it won't run
+                live = "cancelled"
+            else:
+                live = "live" if arrival.realtime else "scheduled"
+            # .stop and .route are the whole static records: platform codes,
+            # coordinates, route_type and route colours all come along.
+            route = arrival.route.display_name if arrival.route else arrival.route_id
+            print(f"{route} -> {arrival.headsign}: {when} ({live})")
+
+        # Origin→destination: the next departures from stop A on trips that
+        # later reach stop B, with the same realtime overlay. is_first/is_last
+        # flag the first/last such departure of the service day. Batched
+        # like get_arrivals: several stop pairs, one realtime fetch.
+        [trips] = await transit.get_upcoming_trips(
+            [TripQuery(nearby_stops[0].id, nearby_stops[1].id, limit=2)]
+        )
+        for trip in trips:
+            name = trip.route.display_name if trip.route else trip.route_id
+            # Cancelled journeys stay listed (and count toward limit).
+            print(name, trip.scheduled_departure, trip.is_last, trip.canceled)
+
+        vehicles = await transit.get_vehicles(zone=home)
+        alerts = await transit.get_alerts()
+
+        # GTFS-Flex on-demand service: the next windows a ride can be
+        # requested in around home, and whether each can still be booked.
+        for window in await transit.get_on_demand_windows(home, limit=3):
+            booking = window.pickup_booking  # None: no rule, or not placeable
+            bookable = booking.is_open(datetime.now(UTC)) if booking else None
+            print(window.service.route_id, window.window_start, bookable)
+
+        # GBFS bike/scooter share:
+        bikes = await client.get_gbfs_feed("gbfs-300")
+        info = await bikes.get_system_info()
+        stations = await bikes.get_stations(zone=home)
+        free_vehicles = await bikes.get_vehicles(zone=home)
+
+
+asyncio.run(main())
+```
+
+## Direct URLs (no catalog account)
+
+If you already know your feed URLs, you can skip the catalog — and the
+refresh token — entirely. `get_transit_feed_from_urls` and
+`get_gbfs_feed_from_url` return the exact same handle objects as the
+catalog methods, so everything above works unchanged:
+
+```python
+import asyncio
+
+from aiomobilitydatabase.feeds import ArrivalsQuery, MobilityFeedsClient
+
+
+async def main() -> None:
+    # No refresh token: only catalog operations need one.
+    async with MobilityFeedsClient(cache_dir="/path/to/cache") as client:
+        transit = await client.get_transit_feed_from_urls(
+            "https://agency.example/gtfs.zip",
+            trip_updates_urls=["https://agency.example/gtfs-rt/trip-updates.pb"],
+            vehicle_positions_urls=["https://agency.example/gtfs-rt/positions.pb"],
+            headers={"Authorization": "Bearer PRODUCER_TOKEN"},  # optional
+        )
+        [arrivals] = await transit.get_arrivals([ArrivalsQuery([transit.stops[0].id])])
+
+        bikes = await client.get_gbfs_feed_from_url(
+            "https://bikes.example/gbfs/gbfs.json"
+        )
+        stations = await bikes.get_stations()
+
+
+asyncio.run(main())
+```
+
+Notes on direct mode:
+
+- Catalog static datasets are served from the Mobility Database's own
+  storage; direct mode fetches **your** URL, with the optional `headers`
+  applied to the static download and every GTFS-RT/GBFS fetch the handle
+  makes. Like any aiohttp request headers they follow redirects, to another
+  origin too, except `Authorization`, `Cookie` and `Proxy-Authorization`,
+  which go to the URL's own origin only -- also when a GBFS discovery
+  document places an endpoint at another origin.
+- RT URLs are declared per layer (`trip_updates_urls`,
+  `vehicle_positions_urls`, `service_alerts_urls`), so each operation only
+  fetches sources that can serve it. A combined feed listed under several
+  layers is deduplicated and fetched once per operation; if you don't know
+  a producer's layer split, pass the same URL to every layer.
+- Dataset identity comes from the download's own strong `ETag` instead of
+  catalog dataset IDs (a `HEAD` reporting the same one skips the
+  download); a weak `ETag`, a `Last-Modified` (never exact) or none at all
+  falls back to hashing the downloaded bytes, so `refresh_static()` still
+  only rebuilds on real changes. Only a `200` or `203` is a dataset. The cache key is
+  derived from the static URL (`url-<hash>`, exposed as
+  `transit.static_feed_id` and accepted by `purge_cache()`), and
+  `transit.static_dataset` is `None` (there is no catalog metadata).
+- Accessing `client.catalog` (or any catalog-backed method) on a tokenless
+  client raises `MobilityDatabaseError`.
