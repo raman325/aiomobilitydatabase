@@ -1924,9 +1924,10 @@ class TransitFeedHandle:
         queries that use it. Updated whether or not
         ``skip_failed_realtime`` is set; a read-only copy. Compare polls
         with ``is None``, not by equality: every failure is a new exception
-        object. Errors are kept without their tracebacks; after a failure
-        that raised, the layer holds a copy of the raised exception (same
-        type, message and fields), not the object the caller caught.
+        object. Each layer holds a copy of its own, without the traceback,
+        even when one request failed several layers; after a failure that
+        raised, a copy of the raised exception (same type, message and
+        fields), not the object the caller caught.
         """
         return MappingProxyType(dict(self._realtime_errors))
 
@@ -2493,9 +2494,10 @@ class TransitFeedHandle:
                 if entity_type in self._realtime_errors:
                     self._realtime_errors[entity_type] = _detached(failure)
                 raise failure
-            # Stored without its traceback: the frames would keep the
-            # handle and raw payload bytes alive until the next fetch.
-            error = failure.with_traceback(None)
+            # Each layer its own copy, without the traceback (see
+            # _detached): a failure replayed from the memo for another
+            # layer is the same object.
+            error = _detached(failure)
         if entity_type in self._realtime_errors:
             self._realtime_errors[entity_type] = error
         return messages

@@ -318,6 +318,37 @@ async def test_a_layer_with_one_failed_source_uses_the_other(
     )
 
 
+async def test_layers_failed_by_one_request_hold_errors_of_their_own(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    """One failed bundled source fails both layers, replayed from the memo
+    for the second; each still holds a new exception, so a note added to
+    one doesn't show on the other."""
+    _mock_static(mock_api)
+    url = mock_api.url(TU_PATH)
+    handle = await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=[url],
+        vehicle_positions_urls=[url],
+        skip_failed_realtime=True,
+    )
+    mock_api.get(TU_PATH, status=503)
+    await handle.get_arrivals([ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW)
+    assert _requests_to(mock_api, TU_PATH) == 1
+    trips = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    vehicles = handle.realtime_errors[EntityType.VEHICLE_POSITIONS]
+    assert isinstance(trips, SourceConnectionError)
+    assert isinstance(vehicles, SourceConnectionError)
+    assert trips is not vehicles
+    assert type(trips) is type(vehicles)
+    assert trips.args == vehicles.args
+    assert vars(trips) == vars(vehicles)
+    assert trips.__traceback__ is None
+    assert vehicles.__traceback__ is None
+    trips.add_note("seen")
+    assert not hasattr(vehicles, "__notes__")
+
+
 async def test_a_failed_bundled_url_is_fetched_once_per_call(
     mock_api: MockApi, client: MobilityFeedsClient
 ) -> None:
