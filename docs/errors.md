@@ -15,7 +15,7 @@ each define their own subtree beneath it, so you can catch broadly
 | `MobilityDatabaseApiError` | catalog | Any other 4xx/5xx (carries `.status` and `.body`) |
 | `MobilityFeedsError` | feeds | Base class for all feeds errors (subclasses `MobilityDatabaseError`) |
 | `SourceConnectionError` | feeds | Producer/GBFS endpoint or public catalog export unreachable or errored (`.status` when HTTP, `.url`) |
-| `SourceAuthenticationError` | feeds | Producer answered 401/403 (`.status`, `.url`; `.credentials_sent` when the rejected request carried your `api_key`, `headers` or URL credentials) |
+| `SourceAuthenticationError` | feeds | Producer answered 401/403 (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or URL credentials) |
 | `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset (or, rarely and passingly, concurrent builds of another dataset kept replacing its index: retry later) |
 
