@@ -97,7 +97,7 @@ async def main() -> None:
         # A transit feed from the public catalog: schedule plus whatever
         # realtime is reachable.
         transit = await client.public_catalog.get_transit_feed(
-            "mdb-100", skip_failed_realtime=True
+            "mdb-247", skip_failed_realtime=True
         )
         try:
             station = transit.stations_in(home)[0]
@@ -116,7 +116,9 @@ async def main() -> None:
             transit.close()
 
         # A bike share system from its GBFS URL.
-        bikes = await client.get_gbfs_feed_from_url("https://gbfs.example.com/gbfs.json")
+        bikes = await client.get_gbfs_feed_from_url(
+            "https://gbfs.example.com/gbfs.json"
+        )
         for bike_station in await bikes.get_stations(zone=home):
             print(bike_station.name, bike_station.bikes_available)
 

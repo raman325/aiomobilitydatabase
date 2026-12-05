@@ -37,7 +37,7 @@ async def main() -> None:
         # for the first (uncached) fetch of a feed's static dataset.
         # (p.fraction is None when the server doesn't announce a total.)
         transit = await client.get_transit_feed(
-            "mdb-100",
+            "mdb-247",
             api_key="PRODUCER_API_KEY",
             on_progress=lambda p: print(p.phase, p.fraction),
         )
