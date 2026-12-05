@@ -462,3 +462,11 @@ def test_records_end_where_the_csv_module_s_strict_reader_ends_them(
 ) -> None:
     """Below the field size limit, every csv.Error is broken quoting."""
     assert _splits(text, by_csv=False) == _splits(text, by_csv=True)
+
+
+def test_gtfs_latest_urls_map_each_gtfs_feed_with_one() -> None:
+    without = {**GTFS_ROW, "id": "mdb-99", "urls.latest": ""}
+    rows = read_catalog(export(GTFS_ROW, without, GTFS_RT_ROW, GBFS_ROW))
+    assert dict(rows.gtfs_latest_urls) == {
+        "mdb-10": "https://files.mobilitydatabase.org/mdb-10/latest.zip"
+    }
