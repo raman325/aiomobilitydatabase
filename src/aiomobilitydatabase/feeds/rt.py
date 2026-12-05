@@ -119,6 +119,21 @@ _RESERVED_HEADERS = frozenset(
 )
 
 
+def key_applies(
+    auth_type: int | None, api_key_name: str | None, api_key: str | None
+) -> bool:
+    """Whether a request to a source with this auth carries ``api_key``.
+
+    The key goes out only when there is one, the source names where it
+    belongs, and its authentication type is a query parameter or a header.
+    """
+    return (
+        api_key is not None
+        and bool(api_key_name)
+        and auth_type in (_AUTH_TYPE_QUERY_PARAM, _AUTH_TYPE_HEADER)
+    )
+
+
 def _feed_request(
     auth_type: int | None,
     api_key_name: str | None,
@@ -131,7 +146,8 @@ def _feed_request(
     """
     params: dict[str, str] = {}
     req_headers: dict[str, str] = dict(headers) if headers else {}
-    if api_key is not None and api_key_name:
+    if key_applies(auth_type, api_key_name, api_key):
+        assert api_key is not None and api_key_name
         # The name is catalog data, and a bad one doesn't always raise: yarl
         # drops a lone surrogate from a query name, and compiled aiohttp from
         # a header name (or sends X:Key, which the server reads as X) -- a

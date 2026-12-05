@@ -92,6 +92,7 @@ from .rt import (
     fetch_feed_message,
     gtfs_time,
     indexed_trip_updates,
+    key_applies,
     resolve_trip_predictions,
     stated_copy_calls,
     stops_from_message,
@@ -1725,11 +1726,12 @@ class TransitFeedHandle:
             self._headers = None
         self._rt_feeds = tuple(rt_feeds)
         self._skip_failed_realtime = skip_failed_realtime
-        # Each realtime layer the handle has sources for, mapped to its last
+        # Each realtime layer the handle can fetch a source for, mapped to its last
         # fetch's error (None: no error yet, or the last fetch succeeded).
         self._realtime_errors: dict[EntityType, MobilityFeedsError | None] = {
             entity_type: None
             for feed in self._rt_feeds
+            if feed.source_info is not None and feed.source_info.producer_url
             for entity_type in feed.entity_types or ()
         }
         self._index = index
@@ -1812,11 +1814,15 @@ class TransitFeedHandle:
     def realtime_errors(self) -> Mapping[EntityType, MobilityFeedsError | None]:
         """Each realtime layer's last fetch error, or None after a success.
 
-        Keyed by every entity type the handle has realtime sources for. A
-        layer with several sources holds the error of the last one that
-        failed in its most recent fetch, so a partly working layer still
-        shows an error. Updated whether or not ``skip_failed_realtime`` is
-        set; a read-only copy.
+        Keyed by every entity type the handle has a fetchable realtime
+        source for. A layer with several sources holds the error of the last
+        one that failed in its most recent fetch, so a partly working layer
+        still shows an error. Each value reflects the most recently
+        completed query that touched that layer; a layer changes only on
+        queries that use it. Updated whether or not
+        ``skip_failed_realtime`` is set; a read-only copy. Compare polls
+        with ``is None``, not by equality: every failure is a new exception
+        object.
         """
         return MappingProxyType(dict(self._realtime_errors))
 
@@ -2228,24 +2234,33 @@ class TransitFeedHandle:
             if feed.entity_types and entity_type in feed.entity_types
         ]
 
-    def _raises(self, err: MobilityFeedsError) -> bool:
+    def _raises(self, err: MobilityFeedsError, source: SourceInfo) -> bool:
         """Whether a failed realtime fetch propagates rather than being skipped.
 
         Without ``skip_failed_realtime`` every failure raises. With it, only
-        a rejection of credentials the caller supplied (an ``api_key``, or
-        ``headers``) raises: the caller can fix those. A rejection without
-        credentials, like an outage or an undecodable feed, is skipped.
+        a rejection of credentials the caller supplied and this request
+        carried raises: the caller can fix those. That is the ``api_key``
+        when ``source`` calls for it, or any ``headers`` (they go to every
+        request, and the library can't tell an auth header from an Accept
+        header). A rejection without credentials, like an outage or an
+        undecodable feed, is skipped.
         """
         if not self._skip_failed_realtime:
             return True
         return isinstance(err, SourceAuthenticationError) and (
-            self._api_key is not None or bool(self._headers)
+            key_applies(
+                source.authentication_type,
+                source.api_key_parameter_name,
+                self._api_key,
+            )
+            or bool(self._headers)
         )
 
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
-        memo: dict[str, gtfs_realtime_pb2.FeedMessage] | None = None,
+        memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError]
+        | None = None,
     ) -> list[gtfs_realtime_pb2.FeedMessage]:
         """Fetch and parse every feed declaring ``entity_type``.
 
@@ -2274,42 +2289,53 @@ class TransitFeedHandle:
             url = source.producer_url
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn
-            # nothing.
+            # nothing. A memoed failure counts as this source failing again
+            # for this layer, without another request (and its timeout).
+            failure: MobilityFeedsError
             if memo is not None and (memoed := memo.get(url)) is not None:
-                messages.append(memoed)
-                continue
-            try:
-                message = await self._rt_cache.get(
-                    url,
-                    partial(
-                        fetch_feed_message,
-                        session,
+                if not isinstance(memoed, MobilityFeedsError):
+                    messages.append(memoed)
+                    continue
+                failure = memoed
+            else:
+                try:
+                    message = await self._rt_cache.get(
                         url,
-                        auth_type=source.authentication_type,
-                        api_key_name=source.api_key_parameter_name,
-                        api_key=self._api_key,
-                        headers=self._headers,
-                        timeout_seconds=self._client.timeout_seconds,
-                    ),
-                    request_fields=feed_request_fields(
-                        session,
-                        url,
-                        auth_type=source.authentication_type,
-                        api_key_name=source.api_key_parameter_name,
-                        api_key=self._api_key,
-                        headers=self._headers,
-                    ),
-                )
-            except MobilityFeedsError as err:
-                error = err
-                if self._raises(err):
-                    if entity_type in self._realtime_errors:
-                        self._realtime_errors[entity_type] = err
-                    raise
-                continue
-            if memo is not None:
-                memo[url] = message
-            messages.append(message)
+                        partial(
+                            fetch_feed_message,
+                            session,
+                            url,
+                            auth_type=source.authentication_type,
+                            api_key_name=source.api_key_parameter_name,
+                            api_key=self._api_key,
+                            headers=self._headers,
+                            timeout_seconds=self._client.timeout_seconds,
+                        ),
+                        request_fields=feed_request_fields(
+                            session,
+                            url,
+                            auth_type=source.authentication_type,
+                            api_key_name=source.api_key_parameter_name,
+                            api_key=self._api_key,
+                            headers=self._headers,
+                        ),
+                    )
+                except MobilityFeedsError as err:
+                    if memo is not None:
+                        memo[url] = err
+                    failure = err
+                else:
+                    if memo is not None:
+                        memo[url] = message
+                    messages.append(message)
+                    continue
+            if self._raises(failure, source):
+                if entity_type in self._realtime_errors:
+                    self._realtime_errors[entity_type] = failure
+                raise failure
+            # Stored without its traceback: the frames would keep the
+            # handle and raw payload bytes alive until the next fetch.
+            error = failure.with_traceback(None)
         if entity_type in self._realtime_errors:
             self._realtime_errors[entity_type] = error
         return messages
@@ -2801,8 +2827,9 @@ class TransitFeedHandle:
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
         # One memo per call: a bundled feed serving both TripUpdates and
-        # VehiclePositions is downloaded and parsed once, not once per type.
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage] = {}
+        # VehiclePositions is downloaded and parsed once, not once per type;
+        # one that failed is not retried for the next type either.
+        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError] = {}
         # Detours come from the TU-declaring feeds, NOT from whatever the
         # memo happens to hold: reading the memo made a vp-declaring feed
         # that also bundles trip_modifications contribute detours only when
@@ -3183,7 +3210,7 @@ class TransitFeedHandle:
         start, end = _utc_window(start, end, grace)
         if not queries or (end is not None and end < start):
             return [[] for _ in queries]
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage] = {}
+        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError] = {}
         tu_messages = await self._fetch_entity_messages(
             EntityType.TRIP_UPDATES, rt_memo
         )

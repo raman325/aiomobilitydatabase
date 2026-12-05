@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from aiomobilitydatabase import EntityType
+from aiomobilitydatabase import DataType, EntityType, GtfsRtFeed, SourceInfo
+from aiomobilitydatabase.feeds import TripQuery
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import (
     FeedParseError,
@@ -15,12 +17,14 @@ from aiomobilitydatabase.feeds.exceptions import (
     SourceConnectionError,
 )
 from aiomobilitydatabase.feeds.models import ArrivalsQuery
-from aiomobilitydatabase.feeds.transit import TransitFeedHandle
+from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _DirectUrls
 
 from tests.feeds.fixtures import (
     TRIP_UPDATES_T1_DELAYED,
     VEHICLE_POSITIONS,
     build_gtfs_zip_bytes,
+    build_trip_query_gtfs_zip_bytes,
 )
 from tests.mock_server import MockApi
 
@@ -187,4 +191,168 @@ async def test_vehicles_with_a_working_layer_record_no_error(
         "V1",
         "V2",
     }
+    assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
+
+
+def _mock_static(mock_api: MockApi, zip_bytes: bytes | None = None) -> None:
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH,
+        body=zip_bytes or build_gtfs_zip_bytes(),
+        content_type="application/zip",
+    )
+
+
+def _requests_to(mock_api: MockApi, path: str) -> int:
+    return sum(1 for request in mock_api.requests if request.path == path)
+
+
+@pytest.fixture
+def keyed_handle(
+    client: MobilityFeedsClient, tmp_path: Path
+) -> Iterator[Callable[[str, int, str | None], TransitFeedHandle]]:
+    """Build a handle holding an api_key over one trip-updates source."""
+    handles: list[TransitFeedHandle] = []
+
+    def build(url: str, auth_type: int, key_name: str | None) -> TransitFeedHandle:
+        path = tmp_path / "feed.zip"
+        path.write_bytes(build_gtfs_zip_bytes())
+        index = StaticIndex.build(path, ":memory:", "ds", None)
+        feed = GtfsRtFeed(
+            id="rt",
+            data_type=DataType.GTFS_RT,
+            entity_types=(EntityType.TRIP_UPDATES,),
+            source_info=SourceInfo(
+                producer_url=url,
+                authentication_type=auth_type,
+                api_key_parameter_name=key_name,
+            ),
+        )
+        handle = TransitFeedHandle(
+            client,
+            None,
+            [feed],
+            index,
+            "secret",
+            direct=_DirectUrls(static_url="https://e.com/g.zip", headers=None),
+            skip_failed_realtime=True,
+        )
+        handles.append(handle)
+        return handle
+
+    yield build
+    for handle in handles:
+        handle.close()
+
+
+async def test_a_rejection_of_a_key_that_was_sent_raises(
+    mock_api: MockApi,
+    keyed_handle: Callable[[str, int, str | None], TransitFeedHandle],
+) -> None:
+    handle = keyed_handle(mock_api.url(TU_PATH), 2, "X-Key")
+    mock_api.get(TU_PATH, status=401)
+    with pytest.raises(SourceAuthenticationError) as raised:
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert handle.realtime_errors[EntityType.TRIP_UPDATES] is raised.value
+
+
+async def test_a_rejection_of_a_source_that_got_no_key_is_skipped(
+    mock_api: MockApi,
+    keyed_handle: Callable[[str, int, str | None], TransitFeedHandle],
+) -> None:
+    handle = keyed_handle(mock_api.url(TU_PATH), 0, None)
+    mock_api.get(TU_PATH, status=403)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
+    )
+
+
+async def test_a_layer_with_one_failed_source_uses_the_other(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _mock_static(mock_api)
+    handle = await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=[mock_api.url(TU_PATH), mock_api.url("/direct/rt/tu2")],
+        skip_failed_realtime=True,
+    )
+    mock_api.get(TU_PATH, body=TRIP_UPDATES_T1_DELAYED, content_type=PB)
+    mock_api.get("/direct/rt/tu2", status=500)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert any(arrival.realtime for arrival in arrivals)
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+    )
+
+
+async def test_a_failed_bundled_url_is_fetched_once_per_call(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _mock_static(mock_api)
+    url = mock_api.url(TU_PATH)
+    handle = await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=[url],
+        vehicle_positions_urls=[url],
+        skip_failed_realtime=True,
+    )
+    mock_api.get(TU_PATH, status=500)
+    [arrivals] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW
+    )
+    assert arrivals
+    assert _requests_to(mock_api, TU_PATH) == 1
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+    )
+    assert isinstance(
+        handle.realtime_errors[EntityType.VEHICLE_POSITIONS], SourceConnectionError
+    )
+
+
+async def test_a_refused_connection_is_skipped_and_recorded(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _mock_static(mock_api)
+    handle = await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=["http://127.0.0.1:1/rt"],
+        skip_failed_realtime=True,
+    )
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+    )
+
+
+async def test_upcoming_trips_fall_back_to_the_schedule(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _mock_static(mock_api, build_trip_query_gtfs_zip_bytes())
+    handle = await client.get_transit_feed_from_urls(
+        mock_api.url(STATIC_PATH),
+        trip_updates_urls=[mock_api.url(TU_PATH)],
+        skip_failed_realtime=True,
+    )
+    mock_api.get(TU_PATH, status=500)
+    [trips] = await handle.get_upcoming_trips(
+        [TripQuery("S1", "S3")], start=NOW, end=NOW + timedelta(hours=1)
+    )
+    assert [trip.trip_id for trip in trips] == ["T1"]
+    assert not trips[0].realtime
+    assert handle.realtime_errors[EntityType.TRIP_UPDATES] is not None
+
+
+async def test_a_vehicles_layer_that_recovers_clears_its_error(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    handle = await _handle(mock_api, client, skip=True, vehicles=True)
+    mock_api.get(VP_PATH, status=500)
+    await handle.get_vehicles()
+    assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is not None
+    mock_api.get(VP_PATH, body=VEHICLE_POSITIONS, content_type=PB)
+    assert await handle.get_vehicles()
     assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
