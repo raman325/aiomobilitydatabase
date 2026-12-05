@@ -207,31 +207,42 @@ def _requests_to(mock_api: MockApi, path: str) -> int:
     return sum(1 for request in mock_api.requests if request.path == path)
 
 
+def _rt_feed(
+    url: str | None,
+    auth_type: int = 0,
+    key_name: str | None = None,
+    entity_type: EntityType = EntityType.TRIP_UPDATES,
+) -> GtfsRtFeed:
+    return GtfsRtFeed(
+        id=f"rt-{entity_type.name}-{auth_type}",
+        data_type=DataType.GTFS_RT,
+        entity_types=(entity_type,),
+        source_info=SourceInfo(
+            producer_url=url,
+            authentication_type=auth_type,
+            api_key_parameter_name=key_name,
+        ),
+    )
+
+
+KeyedHandleFactory = Callable[..., TransitFeedHandle]
+
+
 @pytest.fixture
 def keyed_handle(
     client: MobilityFeedsClient, tmp_path: Path
-) -> Iterator[Callable[[str, int, str | None], TransitFeedHandle]]:
-    """Build a handle holding an api_key over one trip-updates source."""
+) -> Iterator[KeyedHandleFactory]:
+    """Build a skipping handle holding an api_key over the given sources."""
     handles: list[TransitFeedHandle] = []
 
-    def build(url: str, auth_type: int, key_name: str | None) -> TransitFeedHandle:
+    def build(*feeds: GtfsRtFeed) -> TransitFeedHandle:
         path = tmp_path / "feed.zip"
         path.write_bytes(build_gtfs_zip_bytes())
         index = StaticIndex.build(path, ":memory:", "ds", None)
-        feed = GtfsRtFeed(
-            id="rt",
-            data_type=DataType.GTFS_RT,
-            entity_types=(EntityType.TRIP_UPDATES,),
-            source_info=SourceInfo(
-                producer_url=url,
-                authentication_type=auth_type,
-                api_key_parameter_name=key_name,
-            ),
-        )
         handle = TransitFeedHandle(
             client,
             None,
-            [feed],
+            list(feeds),
             index,
             "secret",
             direct=_DirectUrls(static_url="https://e.com/g.zip", headers=None),
@@ -247,26 +258,28 @@ def keyed_handle(
 
 async def test_a_rejection_of_a_key_that_was_sent_raises(
     mock_api: MockApi,
-    keyed_handle: Callable[[str, int, str | None], TransitFeedHandle],
+    keyed_handle: KeyedHandleFactory,
 ) -> None:
-    handle = keyed_handle(mock_api.url(TU_PATH), 2, "X-Key")
+    handle = keyed_handle(_rt_feed(mock_api.url(TU_PATH), 2, "X-Key"))
     mock_api.get(TU_PATH, status=401)
     with pytest.raises(SourceAuthenticationError) as raised:
         await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    [request] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert request.headers["X-Key"] == "secret"
     assert handle.realtime_errors[EntityType.TRIP_UPDATES] is raised.value
 
 
 async def test_a_rejection_of_a_source_that_got_no_key_is_skipped(
     mock_api: MockApi,
-    keyed_handle: Callable[[str, int, str | None], TransitFeedHandle],
+    keyed_handle: KeyedHandleFactory,
 ) -> None:
-    handle = keyed_handle(mock_api.url(TU_PATH), 0, None)
+    handle = keyed_handle(_rt_feed(mock_api.url(TU_PATH), 0, None))
     mock_api.get(TU_PATH, status=403)
     [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
     assert arrivals
-    assert isinstance(
-        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
-    )
+    error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert isinstance(error, SourceAuthenticationError)
+    assert error.__traceback__ is None
 
 
 async def test_a_layer_with_one_failed_source_uses_the_other(
@@ -356,3 +369,37 @@ async def test_a_vehicles_layer_that_recovers_clears_its_error(
     mock_api.get(VP_PATH, body=VEHICLE_POSITIONS, content_type=PB)
     assert await handle.get_vehicles()
     assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
+
+
+async def test_a_failure_is_remembered_only_for_the_same_request(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory
+) -> None:
+    url = mock_api.url(TU_PATH)
+    handle = keyed_handle(
+        _rt_feed(url, 0, None, EntityType.TRIP_UPDATES),
+        _rt_feed(url, 2, "X-Key", EntityType.VEHICLE_POSITIONS),
+    )
+    mock_api.get(TU_PATH, status=401)
+    mock_api.get(TU_PATH, body=VEHICLE_POSITIONS, content_type=PB)
+    [arrivals] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW
+    )
+    assert arrivals
+    requests = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert len(requests) == 2
+    assert "X-Key" not in requests[0].headers
+    assert requests[1].headers["X-Key"] == "secret"
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceAuthenticationError
+    )
+    assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
+
+
+async def test_a_feed_without_a_producer_url_is_not_a_layer(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory
+) -> None:
+    handle = keyed_handle(
+        _rt_feed(mock_api.url(TU_PATH)),
+        _rt_feed(None, entity_type=EntityType.VEHICLE_POSITIONS),
+    )
+    assert dict(handle.realtime_errors) == {EntityType.TRIP_UPDATES: None}

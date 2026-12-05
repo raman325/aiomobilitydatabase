@@ -128,6 +128,14 @@ _CACHE_KEY_HASH_CHARS = 16
 # types simply yield nothing.
 
 
+# A call's memo of realtime fetches: a parsed message by url, or a failure by
+# (url, whether the api_key was sent), since the same url fetched with and
+# without the key can fail differently.
+_RtMemo = dict[
+    str | tuple[str, bool], gtfs_realtime_pb2.FeedMessage | MobilityFeedsError
+]
+
+
 def _require_interval(rt_min_interval: timedelta) -> None:
     """Reject a negative budget before any download or index build."""
     if rt_min_interval < timedelta(0):
@@ -2259,8 +2267,7 @@ class TransitFeedHandle:
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
-        memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError]
-        | None = None,
+        memo: _RtMemo | None = None,
     ) -> list[gtfs_realtime_pb2.FeedMessage]:
         """Fetch and parse every feed declaring ``entity_type``.
 
@@ -2277,7 +2284,9 @@ class TransitFeedHandle:
 
         A source that fails is recorded in :attr:`realtime_errors`; it then
         raises, or with ``skip_failed_realtime`` is left out of this call
-        (see :meth:`_raises`), so its layer reads as schedule only.
+        (see :meth:`_raises`), so its layer reads as schedule only. A source
+        that failed earlier in the same call, for the same request (same url
+        and key sent or not), is not retried for the next entity type.
         """
         session = self._client._get_session()
         messages = []
@@ -2292,11 +2301,22 @@ class TransitFeedHandle:
             # nothing. A memoed failure counts as this source failing again
             # for this layer, without another request (and its timeout).
             failure: MobilityFeedsError
-            if memo is not None and (memoed := memo.get(url)) is not None:
-                if not isinstance(memoed, MobilityFeedsError):
-                    messages.append(memoed)
-                    continue
-                failure = memoed
+            failed_as = (
+                url,
+                key_applies(
+                    source.authentication_type,
+                    source.api_key_parameter_name,
+                    self._api_key,
+                ),
+            )
+            memoed = None if memo is None else memo.get(url)
+            if memoed is not None and not isinstance(memoed, MobilityFeedsError):
+                messages.append(memoed)
+                continue
+            if memo is not None and isinstance(
+                remembered := memo.get(failed_as), MobilityFeedsError
+            ):
+                failure = remembered
             else:
                 try:
                     message = await self._rt_cache.get(
@@ -2322,7 +2342,7 @@ class TransitFeedHandle:
                     )
                 except MobilityFeedsError as err:
                     if memo is not None:
-                        memo[url] = err
+                        memo[failed_as] = err
                     failure = err
                 else:
                     if memo is not None:
@@ -2829,7 +2849,7 @@ class TransitFeedHandle:
         # One memo per call: a bundled feed serving both TripUpdates and
         # VehiclePositions is downloaded and parsed once, not once per type;
         # one that failed is not retried for the next type either.
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError] = {}
+        rt_memo: _RtMemo = {}
         # Detours come from the TU-declaring feeds, NOT from whatever the
         # memo happens to hold: reading the memo made a vp-declaring feed
         # that also bundles trip_modifications contribute detours only when
@@ -3210,7 +3230,7 @@ class TransitFeedHandle:
         start, end = _utc_window(start, end, grace)
         if not queries or (end is not None and end < start):
             return [[] for _ in queries]
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage | MobilityFeedsError] = {}
+        rt_memo: _RtMemo = {}
         tu_messages = await self._fetch_entity_messages(
             EntityType.TRIP_UPDATES, rt_memo
         )
