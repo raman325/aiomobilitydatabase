@@ -2293,7 +2293,8 @@ class TransitFeedHandle:
         One GTFS-RT FeedMessage can carry TripUpdates, VehiclePositions and
         Alerts together, and a feed declares every type it serves -- so a
         single producer_url is selected once per declared type. ``memo``
-        (a per-call dict keyed by url) makes a call that needs two entity
+        (a per-call :class:`_RtMemo`: parses keyed by url, failures keyed
+        by request) makes a call that needs two entity
         types off one bundled feed fetch it once; every consumer already
         filters the parsed message for its own field. Across calls the
         handle's :class:`FreshnessCache` decides: a parse still within the
