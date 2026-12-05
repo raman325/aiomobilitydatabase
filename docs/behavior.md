@@ -435,7 +435,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   can leave them behind: from the first hop to another origin on, the key
   header, the `Authorization`, `Cookie` and `Proxy-Authorization` headers
   and a URL's credentials are not sent (your other `headers` are), and any
-  redirect drops a query-parameter key. A rejection from a server they
+  redirect drops a query-parameter key unless its `Location` repeats it,
+  name and exact value (it then arrives, at any origin). A rejection from a server they
   never reached is skipped, as is one of credentials in a `producer_url`
   from the catalog or the export (data, not yours) or of a key in a URL's
   query string (indistinguishable from an ordinary parameter). The error's

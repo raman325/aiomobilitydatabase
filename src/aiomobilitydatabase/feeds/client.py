@@ -296,11 +296,12 @@ class MobilityFeedsClient:
         (``https://user:secret@host/...``). A redirect can leave them
         behind (a hop to another origin sheds the key header, the
         Authorization, Cookie and Proxy-Authorization headers and a URL's
-        credentials; any redirect, a query-parameter key), and a key in a
-        URL's query string can't be told from any other parameter: neither
-        counts (:attr:`SourceAuthenticationError.credentials_sent`). Either
-        way :attr:`TransitFeedHandle.realtime_errors` reports each layer's
-        last fetch error.
+        credentials; any redirect, a query-parameter key its Location
+        doesn't repeat with the same value), and a key in a URL's query
+        string can't be told from any other parameter: neither counts
+        (:attr:`SourceAuthenticationError.credentials_sent`). Either way
+        :attr:`TransitFeedHandle.realtime_errors` reports each layer's last
+        fetch error.
 
         ``on_progress``, if given, must not raise: it is called inline and
         is NOT wrapped in a try/except, so a raising callback aborts this

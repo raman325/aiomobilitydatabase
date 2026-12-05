@@ -45,8 +45,9 @@ class Carried:
     """Which of a request's own inputs the final hop sent.
 
     What :func:`get_withholding` was given, never what a redirect added:
-    ``params``, whether the given query parameters went out (a redirect
-    replaces the URL, so only an unredirected request sends them);
+    ``params``, whether the given query parameters went out -- each name
+    with exactly its value: a redirect replaces the URL, so after one only
+    a Location that repeats them sends them;
     ``headers``, the lowercased names of the given headers still sent (a
     hop to another origin sheds the secret and credential headers);
     ``userinfo``, whether the given URL's credentials went out (shed there
@@ -245,7 +246,14 @@ async def get_withholding(
         location = response.headers.get("Location")
         if response.status not in _REDIRECT_STATUSES or location is None:
             carried = Carried(
-                params=bool(params) and not history,
+                params=bool(params)
+                and (
+                    not history  # the first hop: sent with the URL
+                    or all(
+                        value in target.query.getall(name, ())
+                        for name, value in params.items()
+                    )
+                ),
                 headers=frozenset(name.lower() for name in sent),
                 userinfo=own_userinfo,
             )

@@ -44,7 +44,8 @@ class SourceAuthenticationError(MobilityFeedsError):
     passed. False when there were none, or a redirect left them behind (a
     hop to another origin sheds the key header, the Authorization, Cookie
     and Proxy-Authorization headers and a URL's credentials; any redirect,
-    a query-parameter key).
+    a query-parameter key, unless its Location repeats the key's name with
+    exactly its value).
     """
 
     def __init__(

@@ -731,7 +731,7 @@ async def test_a_same_origin_rejection_of_credentials_carried_there_raises(
     assert {"x-key", "authorization"} & _rejected_request(mock_api).keys()
 
 
-async def test_a_query_key_is_left_behind_by_any_redirect(
+async def test_a_query_key_is_left_behind_by_a_redirect_not_repeating_it(
     mock_api: MockApi,
     keyed_handle: KeyedHandleFactory,
     client: MobilityFeedsClient,
@@ -779,3 +779,39 @@ async def test_a_remembered_rejection_keeps_whether_credentials_went(
         error = handle.realtime_errors[layer]
         assert isinstance(error, SourceAuthenticationError)
         assert error.credentials_sent is False
+
+
+@pytest.mark.parametrize("cross_origin", [False, True])
+async def test_a_query_key_a_location_repeats_arrives_and_its_rejection_raises(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory, cross_origin: bool
+) -> None:
+    """A Location echoing the key's name and exact value sends the caller's
+    key on, to any origin: a 403 there rejects it."""
+    handle = keyed_handle(_rt_feed(mock_api.url(TU_PATH), 1, "key"))
+    target = f"{mock_api.url(CDN_PATH)}?key=secret"
+    location = _elsewhere(target) if cross_origin else f"{CDN_PATH}?key=secret"
+    mock_api.get(TU_PATH, status=302, headers={"Location": location})
+    mock_api.get(CDN_PATH, status=403)
+    with pytest.raises(SourceAuthenticationError) as raised:
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert raised.value.credentials_sent is True
+    assert [r.query for r in mock_api.requests if r.path == CDN_PATH] == [
+        {"key": "secret"}
+    ]
+
+
+@pytest.mark.parametrize("query", ["key=other", "apikey=secret", "Key=secret"])
+async def test_a_location_naming_another_key_sends_none_of_the_callers(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory, query: str
+) -> None:
+    """Only the key's exact name and value count: another value, or the
+    value under another name, is the producer's, and its 403 is skipped."""
+    handle = keyed_handle(_rt_feed(mock_api.url(TU_PATH), 1, "key"))
+    location = f"{CDN_PATH}?{query}"
+    mock_api.get(TU_PATH, status=302, headers={"Location": location})
+    mock_api.get(CDN_PATH, status=403)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert isinstance(error, SourceAuthenticationError)
+    assert error.credentials_sent is False
