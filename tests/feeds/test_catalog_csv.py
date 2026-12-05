@@ -462,3 +462,44 @@ def test_records_end_where_the_csv_module_s_strict_reader_ends_them(
 ) -> None:
     """Below the field size limit, every csv.Error is broken quoting."""
     assert _splits(text, by_csv=False) == _splits(text, by_csv=True)
+
+
+def test_gtfs_latest_urls_map_each_gtfs_feed_with_one() -> None:
+    without = {**GTFS_ROW, "id": "mdb-99", "urls.latest": ""}
+    rows = read_catalog(export(GTFS_ROW, without, GTFS_RT_ROW, GBFS_ROW))
+    assert dict(rows.gtfs_latest_urls) == {
+        "mdb-10": "https://files.mobilitydatabase.org/mdb-10/latest.zip"
+    }
+
+
+def test_gtfs_latest_urls_ignore_other_feed_types() -> None:
+    latest = "https://files.mobilitydatabase.org/other/latest.zip"
+    rows = read_catalog(
+        export(
+            {**GTFS_RT_ROW, "urls.latest": latest},
+            {**GBFS_ROW, "urls.latest": latest},
+        )
+    )
+    assert dict(rows.gtfs_latest_urls) == {}
+    assert len(rows.by_id) == 2
+
+
+def test_gtfs_latest_urls_first_record_wins() -> None:
+    later = {**GTFS_ROW, "urls.latest": "https://example.com/later.zip"}
+    kept = read_catalog(export(GTFS_ROW, later))
+    assert dict(kept.gtfs_latest_urls) == {"mdb-10": GTFS_ROW["urls.latest"]}
+
+    empty_first = {**GTFS_ROW, "urls.latest": ""}
+    absent = read_catalog(export(empty_first, later))
+    assert dict(absent.gtfs_latest_urls) == {}
+
+
+def test_gtfs_latest_urls_keys_are_catalog_feeds() -> None:
+    rows = read_catalog(export(GTFS_ROW, GTFS_RT_ROW, GBFS_ROW))
+    assert set(rows.gtfs_latest_urls) <= set(rows.by_id)
+
+
+def test_gtfs_latest_urls_is_read_only() -> None:
+    rows = read_catalog(export(GTFS_ROW))
+    with pytest.raises(TypeError):
+        rows.gtfs_latest_urls["mdb-10"] = "x"  # type: ignore[index]

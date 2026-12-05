@@ -34,19 +34,33 @@ class SourceConnectionError(MobilityFeedsError):
 
 
 class SourceAuthenticationError(MobilityFeedsError):
-    """The producer rejected the supplied credentials (401/403).
+    """The producer rejected the request's credentials, or their lack (401/403).
 
     ``status`` is that status, and ``url`` the URL asked for without its
-    credentials, query or fragment.
+    credentials, query or fragment. ``credentials_sent`` is whether the
+    request that was rejected carried the caller's credentials: the
+    ``api_key``, any of a handle's ``headers`` (the library can't tell
+    which of them are credentials), or credentials in a URL the caller
+    passed. False when there were none, or a redirect left them behind (a
+    hop to another origin sheds the key header, the Authorization, Cookie
+    and Proxy-Authorization headers and a URL's credentials; any redirect,
+    a query-parameter key, unless its Location repeats the key's name with
+    exactly its value).
     """
 
     def __init__(
-        self, message: str, *, status: int | None = None, url: str | None = None
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        url: str | None = None,
+        credentials_sent: bool = False,
     ) -> None:
-        """Initialize with a message, and the HTTP status and URL when known."""
+        """Initialize with a message, status, URL, and whether credentials went."""
         super().__init__(message)
         self.status = status
         self.url = url
+        self.credentials_sent = credentials_sent
 
 
 class FeedParseError(MobilityFeedsError):

@@ -4,7 +4,9 @@ The columns are mobility-feed-api's ``export_csv`` (documented in its
 ``docs/SpreadsheetSchemaV2.md``). Each row becomes a
 :class:`~.models.PublicGtfsFeed`, :class:`~.models.PublicGtfsRtFeed` or
 :class:`~.models.PublicGbfsFeed`: the export's columns that mean what the
-catalog API's same-named fields mean, and nothing else.
+catalog API's same-named fields mean, and nothing else. A GTFS row's
+``urls.latest`` is read too, but kept on ``CatalogRows.gtfs_latest_urls``,
+not on a model.
 """
 
 from __future__ import annotations
@@ -77,12 +79,19 @@ class CatalogRows:
     ``gtfs_rt_listed`` are the GTFS Realtime feeds the API's list returns:
     those with an entity type (its query inner-joins them), one this
     library doesn't know included.
+
+    ``gtfs_latest_urls`` maps each GTFS feed id that has a ``urls.latest``
+    to it; a feed without one is absent. It is the catalog's hosted copy of
+    the feed's latest dataset, at a URL that stays the same across datasets
+    (not the API's dataset-specific ``hosted_url``, so not a field of
+    :class:`PublicGtfsFeed`).
     """
 
     gtfs: tuple[PublicGtfsFeed, ...]
     gbfs: tuple[PublicGbfsFeed, ...]
     by_id: Mapping[str, PublicFeed]
     gtfs_rt_listed: tuple[PublicGtfsRtFeed, ...]
+    gtfs_latest_urls: Mapping[str, str]
 
 
 def read_catalog(body: bytes) -> CatalogRows:
@@ -108,6 +117,7 @@ def read_catalog(body: bytes) -> CatalogRows:
     feeds: dict[str, PublicFeed] = {}
     seen: set[str] = set()
     listed: set[str] = set()
+    latest: dict[str, str] = {}
     for record in records:
         if record is None:
             continue  # past the csv module's field size limit
@@ -122,6 +132,8 @@ def read_catalog(body: bytes) -> CatalogRows:
         if feed is None:
             continue
         feeds[feed_id] = feed
+        if isinstance(feed, PublicGtfsFeed) and (url := _cell(row, "urls.latest")):
+            latest[feed_id] = url
         if isinstance(feed, PublicGtfsRtFeed) and _split(row, "entity_type"):
             listed.add(feed_id)
     ordered = sorted(feeds.values(), key=_order)
@@ -134,6 +146,7 @@ def read_catalog(body: bytes) -> CatalogRows:
             for feed in ordered
             if isinstance(feed, PublicGtfsRtFeed) and feed.id in listed
         ),
+        gtfs_latest_urls=MappingProxyType(latest),
     )
 
 

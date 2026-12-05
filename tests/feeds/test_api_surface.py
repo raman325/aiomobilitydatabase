@@ -15,7 +15,12 @@ import pytest
 
 import aiomobilitydatabase
 from aiomobilitydatabase import MobilityDatabaseClient, feeds
-from aiomobilitydatabase.feeds import ArrivalsQuery, GbfsFeedHandle, MobilityFeedsClient
+from aiomobilitydatabase.feeds import (
+    ArrivalsQuery,
+    GbfsFeedHandle,
+    MobilityFeedsClient,
+    PublicCatalog,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 # Async methods that perform an action rather than answer a query.
@@ -23,6 +28,7 @@ _ACTIONS = {
     "close",
     "create",
     "create_from_url",
+    "create_from_public_catalog",
     "create_from_urls",
     "purge_cache",
     "refresh_static",
@@ -43,7 +49,13 @@ _QUERY_PREFIXES = ("get_", "search_")
 
 @pytest.mark.parametrize(
     "cls",
-    [TransitFeedHandle, GbfsFeedHandle, MobilityFeedsClient, MobilityDatabaseClient],
+    [
+        TransitFeedHandle,
+        GbfsFeedHandle,
+        MobilityFeedsClient,
+        MobilityDatabaseClient,
+        PublicCatalog,
+    ],
 )
 def test_async_queries_are_get_prefixed_and_sync_methods_are_not(cls: type) -> None:
     for name, member in _public_methods(cls).items():

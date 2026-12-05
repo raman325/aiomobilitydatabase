@@ -275,6 +275,7 @@ class MobilityFeedsClient:
         api_key: str | None = None,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Resolve a GTFS or GTFS-RT feed ID into a TransitFeedHandle.
 
@@ -285,6 +286,22 @@ class MobilityFeedsClient:
         interval. It never extends a declared lifetime (``no-cache``,
         ``max-age=0``, an expired ``max-age``/``Expires``) or ``no-store``.
         A negative interval raises ``ValueError``.
+
+        ``skip_failed_realtime`` makes a realtime source that fails to
+        fetch or parse drop out of that query instead of raising, so its
+        layer reads as schedule only. A rejection still raises when the
+        request that was rejected carried the caller's credentials: the
+        ``api_key``, or, for :meth:`get_transit_feed_from_urls`, any
+        ``headers`` and credentials in a realtime URL the caller passed
+        (``https://user:secret@host/...``). A redirect can leave them
+        behind (a hop to another origin sheds the key header, the
+        Authorization, Cookie and Proxy-Authorization headers and a URL's
+        credentials; any redirect, a query-parameter key its Location
+        doesn't repeat with the same value), and a key in a URL's query
+        string can't be told from any other parameter: neither counts
+        (:attr:`SourceAuthenticationError.credentials_sent`). Either way
+        :attr:`TransitFeedHandle.realtime_errors` reports each layer's last
+        fetch error.
 
         ``on_progress``, if given, must not raise: it is called inline and
         is NOT wrapped in a try/except, so a raising callback aborts this
@@ -306,6 +323,7 @@ class MobilityFeedsClient:
             api_key,
             on_progress,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
         )
 
     async def get_transit_feed_from_urls(
@@ -318,6 +336,7 @@ class MobilityFeedsClient:
         headers: Mapping[str, str] | None = None,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Build a TransitFeedHandle from user-supplied URLs (no catalog).
 
@@ -338,8 +357,9 @@ class MobilityFeedsClient:
         sha256 of the downloaded bytes.
         The on-disk cache key is ``url-<sha256(static_url)[:16]>`` (also
         exposed as the handle's ``static_feed_id``, accepted by
-        :meth:`purge_cache`). ``on_progress`` and ``rt_min_interval``
-        follow the same contracts as :meth:`get_transit_feed`.
+        :meth:`purge_cache`). ``on_progress``, ``rt_min_interval`` and
+        ``skip_failed_realtime`` follow the same contracts as
+        :meth:`get_transit_feed`.
         """
         require_caller_inputs(
             self._get_session(),
@@ -360,6 +380,7 @@ class MobilityFeedsClient:
             headers=headers,
             on_progress=on_progress,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
         )
 
     async def get_gbfs_feed(self, feed_id: str) -> GbfsFeedHandle:

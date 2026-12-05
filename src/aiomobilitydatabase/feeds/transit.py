@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import shutil
 import sqlite3
@@ -23,6 +24,7 @@ from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
@@ -44,6 +46,8 @@ from ._urls import (
 from .const import STATIC_DB_FILENAME
 from .exceptions import (
     FeedParseError,
+    MobilityFeedsError,
+    SourceAuthenticationError,
     SourceConnectionError,
     StaticDataUnavailableError,
 )
@@ -59,6 +63,8 @@ from .models import (
     OnDemandService,
     OnDemandWindow,
     PickupDropOffType,
+    PublicGtfsFeed,
+    PublicGtfsRtFeed,
     Route,
     ServiceAlert,
     StaticBuildPhase,
@@ -89,6 +95,7 @@ from .rt import (
     fetch_feed_message,
     gtfs_time,
     indexed_trip_updates,
+    key_applies,
     resolve_trip_predictions,
     stated_copy_calls,
     stops_from_message,
@@ -124,6 +131,56 @@ _CACHE_KEY_HASH_CHARS = 16
 # types simply yield nothing.
 
 
+@dataclass
+class _RtMemo:
+    """One query's realtime fetches: parses by url, failures by request."""
+
+    # One url's bytes serve every layer that declares it.
+    messages: dict[str, gtfs_realtime_pb2.FeedMessage] = field(default_factory=dict)
+    # A failure speaks only for a request sent exactly the same way; see
+    # _failure_key. TransitFeedHandle._raises weighs only the error, which
+    # records what its request carried, so a replay makes the first fetch's
+    # decision.
+    failures: dict[tuple[str, int | None, str | None], MobilityFeedsError] = field(
+        default_factory=dict
+    )
+
+
+def _failure_key(
+    source: SourceInfo, url: str, api_key: str | None
+) -> tuple[str, int | None, str | None]:
+    """Identify how a request to ``source`` is sent, for remembering failures.
+
+    The url, plus how the key is placed when it is sent at all. A request
+    without the key is the same request whatever the source's auth fields
+    say, and two sources that place the key differently are not.
+    """
+    if key_applies(source.authentication_type, source.api_key_parameter_name, api_key):
+        return url, source.authentication_type, source.api_key_parameter_name
+    return url, None, None
+
+
+def _detached(err: MobilityFeedsError) -> MobilityFeedsError:
+    """Return ``err`` as :attr:`TransitFeedHandle.realtime_errors` keeps it.
+
+    A shallow copy, its cause and context kept, without the traceback: the
+    frames would keep the handle and the parsed messages alive. ``err``
+    itself is left alone, so a caller it is raised to still gets its
+    traceback. Every feeds error copies faithfully: each passes its message
+    alone to ``Exception.__init__``, so ``args`` rebuilds it, and its other
+    fields are attributes, which the copy shares (``__notes__`` aside,
+    which gets a list of its own).
+    """
+    detached = copy.copy(err)
+    detached.__cause__ = err.__cause__
+    detached.__context__ = err.__context__
+    detached.__suppress_context__ = err.__suppress_context__
+    if (notes := getattr(err, "__notes__", None)) is not None:
+        # Its own list: a note the caller adds to ``err`` stays off the copy.
+        detached.__notes__ = list(notes)
+    return detached.with_traceback(None)
+
+
 def _require_interval(rt_min_interval: timedelta) -> None:
     """Reject a negative budget before any download or index build."""
     if rt_min_interval < timedelta(0):
@@ -142,6 +199,31 @@ def _direct_cache_key(static_url: str) -> str:
     """
     digest = hashlib.sha256(static_url.encode()).hexdigest()
     return f"url-{digest[:_CACHE_KEY_HASH_CHARS]}"
+
+
+def _public_rt_feed(feed: PublicGtfsRtFeed) -> GtfsRtFeed:
+    """Convert a public export's GTFS Realtime row to the catalog API's model.
+
+    The handle's realtime machinery reads ``GtfsRtFeed``. The public model's
+    fields mean what the API's same-named fields mean, so they carry over
+    unchanged. The export does not carry ``seasonal``, so the converted
+    record reports its default, False: the field is not meaningful for
+    public handles.
+    """
+    return GtfsRtFeed(
+        id=feed.id,
+        data_type=DataType.GTFS_RT,
+        provider=feed.provider,
+        feed_contact_email=feed.feed_contact_email,
+        source_info=feed.source_info,
+        redirects=feed.redirects,
+        status=feed.status,
+        official=feed.official,
+        feed_name=feed.feed_name,
+        note=feed.note,
+        entity_types=feed.entity_types,
+        feed_references=feed.feed_references,
+    )
 
 
 def _sha256_of_file(path: Path) -> str:
@@ -186,10 +268,16 @@ class _StaticSource:
 
 @dataclass(frozen=True)
 class _DirectUrls:
-    """A direct handle's origin, kept for refresh_static re-probing."""
+    """A URL-identified handle's origin, kept for refresh_static re-probing.
+
+    ``cache_key`` names the cache directory: None for a caller's URL (the
+    url-derived key stands in), the catalog feed id for a public-catalog
+    handle.
+    """
 
     static_url: str
     headers: Mapping[str, str] | None
+    cache_key: str | None = None
 
 
 def _shifted(when: datetime | None, seconds: int) -> datetime | None:
@@ -1688,11 +1776,14 @@ class _IndexGuard:
 class TransitFeedHandle:
     """Snapshot access to one transit feed (GTFS + its GTFS-RT siblings).
 
-    Create via :meth:`MobilityFeedsClient.get_transit_feed` — accepts a GTFS
-    or GTFS-RT feed ID and resolves the sibling relationship through the
-    catalog — or via :meth:`MobilityFeedsClient.get_transit_feed_from_urls`
-    for user-supplied URLs with no catalog involved. Construction
-    downloads/opens the static index.
+    Create via :meth:`MobilityFeedsClient.get_transit_feed`, which accepts
+    a GTFS or GTFS-RT feed ID and resolves the sibling relationship through
+    the catalog API (``create``); via
+    :meth:`MobilityFeedsClient.get_transit_feed_from_urls` for
+    user-supplied URLs with no catalog involved (``create_from_urls``), or
+    via :meth:`PublicCatalog.get_transit_feed` from the public catalog
+    export, without an account (``create_from_public_catalog``).
+    Construction downloads/opens the static index.
     """
 
     def __init__(
@@ -1704,15 +1795,23 @@ class TransitFeedHandle:
         api_key: str | None,
         *,
         direct: _DirectUrls | None = None,
+        caller_urls: bool = False,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
         snapshot: _Snapshot | None = None,
     ) -> None:
-        """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead."""
+        """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead.
+
+        ``caller_urls`` says the realtime feeds' URLs are the caller's own
+        (:meth:`create_from_urls`), so credentials in them are the caller's
+        to fix (see :meth:`_raises`); otherwise they are catalog or export
+        data, whatever they hold.
+        """
         self._client = client
         self._static_feed = static_feed
         self._direct = direct
         if direct is not None:
-            self._feed_key = _direct_cache_key(direct.static_url)
+            self._feed_key = direct.cache_key or _direct_cache_key(direct.static_url)
             self._headers: Mapping[str, str] | None = direct.headers
         else:
             # Catalog-resolved feeds always carry IDs (the API keys on them).
@@ -1720,6 +1819,16 @@ class TransitFeedHandle:
             self._feed_key = static_feed.id
             self._headers = None
         self._rt_feeds = tuple(rt_feeds)
+        self._caller_urls = caller_urls
+        self._skip_failed_realtime = skip_failed_realtime
+        # Each realtime layer the handle can fetch a source for, mapped to its last
+        # fetch's error (None: no error yet, or the last fetch succeeded).
+        self._realtime_errors: dict[EntityType, MobilityFeedsError | None] = {
+            entity_type: None
+            for feed in self._rt_feeds
+            if feed.source_info is not None and feed.source_info.producer_url
+            for entity_type in feed.entity_types or ()
+        }
         self._index = index
         self._api_key = api_key
         self._guard = _IndexGuard()
@@ -1771,30 +1880,56 @@ class TransitFeedHandle:
 
     @property
     def static_feed_id(self) -> str:
-        """Catalog ID of the static feed, or the url-derived cache key.
+        """The static feed's cache key: its catalog ID, or one made from a URL.
 
-        Direct-URL handles have no catalog identity, so they return the
-        same ``url-<sha256(static_url)[:16]>`` key that names their cache
-        directory — always safe to pass to
+        Catalog-API and public-catalog handles return the catalog ID. A
+        direct-URL handle has no catalog identity, so it returns the
+        ``url-<sha256(static_url)[:16]>`` key that names its cache
+        directory. Either is always safe to pass to
         :meth:`MobilityFeedsClient.purge_cache`.
         """
         return self._feed_key
 
     @property
     def static_dataset(self) -> LatestDataset | None:
-        """Catalog metadata for the indexed dataset (None for direct handles).
+        """Catalog metadata for the indexed dataset, or None without it.
 
         Includes downloaded_at, service date range, and hashes — for
-        consumer diagnostics entities. Direct-URL handles have no catalog
-        dataset record, so consumers must treat None as "no metadata
-        available", not as "no data".
+        consumer diagnostics entities. None for handles not made from the
+        catalog API: direct-URL and public-catalog handles have no dataset
+        record, so consumers must treat None as "no metadata available",
+        not as "no data".
         """
         return None if self._static_feed is None else self._static_feed.latest_dataset
 
     @property
     def rt_feeds(self) -> tuple[GtfsRtFeed, ...]:
-        """GTFS-RT sources this handle fetches (catalog records or synthesized)."""
+        """GTFS-RT sources this handle fetches.
+
+        Catalog API records, records converted from the public export (whose
+        ``seasonal`` is always False: the export does not carry it), or
+        feeds synthesized from caller URLs.
+        """
         return self._rt_feeds
+
+    @property
+    def realtime_errors(self) -> Mapping[EntityType, MobilityFeedsError | None]:
+        """Each realtime layer's last fetch error, or None after a success.
+
+        Keyed by every entity type the handle has a fetchable realtime
+        source for. A layer with several sources holds the error of the last
+        one that failed in its most recent fetch, so a partly working layer
+        still shows an error. Each value reflects the most recently
+        completed query that touched that layer; a layer changes only on
+        queries that use it. Updated whether or not
+        ``skip_failed_realtime`` is set; a read-only copy. Compare polls
+        with ``is None``, not by equality: every failure is a new exception
+        object. Each layer holds a copy of its own, without the traceback,
+        even when one request failed several layers; after a failure that
+        raised, a copy of the raised exception (same type, message and
+        fields), not the object the caller caught.
+        """
+        return MappingProxyType(dict(self._realtime_errors))
 
     @property
     def stops(self) -> tuple[Stop, ...]:
@@ -1840,6 +1975,7 @@ class TransitFeedHandle:
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         *,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Resolve siblings via the catalog and ensure the static index."""
         _require_interval(rt_min_interval)
@@ -1869,6 +2005,7 @@ class TransitFeedHandle:
             loaded.index,
             api_key,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
             snapshot=loaded.snapshot,
         )
 
@@ -1884,6 +2021,7 @@ class TransitFeedHandle:
         headers: Mapping[str, str] | None = None,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
         """Build a handle from user-supplied URLs, bypassing the catalog.
 
@@ -1938,7 +2076,57 @@ class TransitFeedHandle:
             loaded.index,
             None,
             direct=direct,
+            caller_urls=True,
             rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
+            snapshot=loaded.snapshot,
+        )
+
+    @classmethod
+    async def create_from_public_catalog(
+        cls,
+        client: MobilityFeedsClient,
+        static_feed: PublicGtfsFeed,
+        latest_url: str,
+        *,
+        rt_feeds: Sequence[PublicGtfsRtFeed],
+        api_key: str | None,
+        on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
+    ) -> TransitFeedHandle:
+        """Build a handle from public catalog rows, without an account.
+
+        The schedule comes from ``latest_url``, the export's hosted copy of
+        the feed's latest dataset. The export records no dataset ids, so the
+        dataset is identified as for a direct URL (a HEAD's strong ETag,
+        else the download's own ETag or sha256), under the catalog feed id
+        as cache key. ``rt_feeds`` are fetched with ``api_key`` placed as
+        each one's ``authentication_type`` says, as for a catalog handle.
+        """
+        _require_interval(rt_min_interval)
+        _require_http_url(latest_url, "hosted GTFS dataset URL")
+        direct = _DirectUrls(
+            static_url=latest_url, headers=None, cache_key=static_feed.id
+        )
+        source = _StaticSource(
+            url=latest_url,
+            cache_key=static_feed.id,
+            dataset_id=await cls._probe_direct_dataset_id(client, direct),
+            timezone_name=None,  # always sourced from agency.txt at build
+            headers=None,
+            direct=True,
+        )
+        loaded = await cls._ensure_index_from_source(client, source, on_progress)
+        return cls(
+            client,
+            None,
+            [_public_rt_feed(feed) for feed in rt_feeds],
+            loaded.index,
+            api_key,
+            direct=direct,
+            rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
             snapshot=loaded.snapshot,
         )
 
@@ -1967,7 +2155,7 @@ class TransitFeedHandle:
             total=client.timeout_seconds,
             secret=None,
             method="HEAD",  # every redirect followed, as the GET will be
-        ) as (resp, _history):
+        ) as (resp, _history, _carried):
             if resp.status in _DATASET_STATUSES and (
                 etag := _strong_etag(resp.headers)
             ):
@@ -2110,7 +2298,7 @@ class TransitFeedHandle:
             total=None,
             secret=None,
             sock_read=client.timeout_seconds,
-        ) as (resp, _history):
+        ) as (resp, _history, _carried):
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -2200,26 +2388,55 @@ class TransitFeedHandle:
             if feed.entity_types and entity_type in feed.entity_types
         ]
 
+    def _raises(self, err: MobilityFeedsError) -> bool:
+        """Whether a failed realtime fetch propagates rather than being skipped.
+
+        Without ``skip_failed_realtime`` every failure raises. With it, only
+        a rejection of the caller's credentials raises, and only when the
+        request that was rejected carried them: the caller can fix those.
+        The fetch records that on the error
+        (:attr:`SourceAuthenticationError.credentials_sent`): the
+        ``api_key``, any ``headers`` (the library can't tell an auth header
+        from an Accept header), or credentials in a URL the caller supplied
+        (:meth:`create_from_urls`). A ``producer_url`` from catalog or export
+        data is data, credentials in it included, and a key in a URL's query
+        string can't be told from any other parameter: neither counts. Nor
+        do credentials a redirect left behind, so a rejection from another
+        origin they never reached is skipped, like an outage or an
+        undecodable feed.
+        """
+        if not self._skip_failed_realtime:
+            return True
+        return isinstance(err, SourceAuthenticationError) and err.credentials_sent
+
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
-        memo: dict[str, gtfs_realtime_pb2.FeedMessage] | None = None,
+        memo: _RtMemo | None = None,
     ) -> list[gtfs_realtime_pb2.FeedMessage]:
         """Fetch and parse every feed declaring ``entity_type``.
 
         One GTFS-RT FeedMessage can carry TripUpdates, VehiclePositions and
         Alerts together, and a feed declares every type it serves -- so a
         single producer_url is selected once per declared type. ``memo``
-        (a per-call dict keyed by url) makes a call that needs two entity
-        types off one bundled feed fetch it once; every consumer already
-        filters the parsed message for its own field. Across calls the
-        handle's :class:`FreshnessCache` decides: a parse still within the
+        (a per-call :class:`_RtMemo`: parses keyed by url, failures keyed
+        by request) makes a call that needs two entity types off one
+        bundled feed fetch it once; every consumer already filters the
+        parsed message for its own field. Across calls the handle's
+        :class:`FreshnessCache` decides: a parse still within the
         producer's declared freshness costs no request, an expired one is
         revalidated with its ETag/Last-Modified (an unchanged feed costs a
         304, not a re-download), and concurrent calls share one request.
+
+        A source that fails is recorded in :attr:`realtime_errors`; it then
+        raises, or with ``skip_failed_realtime`` is left out of this call
+        (see :meth:`_raises`), so its layer reads as schedule only. A source
+        that failed earlier in the same call, for the same request (the URL, and
+        how the key is sent), is not retried for the next entity type.
         """
         session = self._client._get_session()
         messages = []
+        error: MobilityFeedsError | None = None
         for feed in self._rt_feeds_for(entity_type):
             source = feed.source_info
             if source is None or not source.producer_url:
@@ -2227,34 +2444,62 @@ class TransitFeedHandle:
             url = source.producer_url
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn
-            # nothing.
-            if memo is not None and (memoed := memo.get(url)) is not None:
+            # nothing. A memoed failure counts as this source failing again
+            # for this layer, without another request (and its timeout),
+            # but only for a request sent the same way.
+            failure: MobilityFeedsError
+            failed_as = _failure_key(source, url, self._api_key)
+            if memo is not None and (memoed := memo.messages.get(url)) is not None:
                 messages.append(memoed)
                 continue
-            message = await self._rt_cache.get(
-                url,
-                partial(
-                    fetch_feed_message,
-                    session,
-                    url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                    timeout_seconds=self._client.timeout_seconds,
-                ),
-                request_fields=feed_request_fields(
-                    session,
-                    url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                ),
-            )
-            if memo is not None:
-                memo[url] = message
-            messages.append(message)
+            if (
+                memo is not None
+                and (remembered := memo.failures.get(failed_as)) is not None
+            ):
+                failure = remembered
+            else:
+                try:
+                    message = await self._rt_cache.get(
+                        url,
+                        partial(
+                            fetch_feed_message,
+                            session,
+                            url,
+                            auth_type=source.authentication_type,
+                            api_key_name=source.api_key_parameter_name,
+                            api_key=self._api_key,
+                            headers=self._headers,
+                            timeout_seconds=self._client.timeout_seconds,
+                            caller_url=self._caller_urls,
+                        ),
+                        request_fields=feed_request_fields(
+                            session,
+                            url,
+                            auth_type=source.authentication_type,
+                            api_key_name=source.api_key_parameter_name,
+                            api_key=self._api_key,
+                            headers=self._headers,
+                        ),
+                    )
+                except MobilityFeedsError as err:
+                    if memo is not None:
+                        memo.failures[failed_as] = err
+                    failure = err
+                else:
+                    if memo is not None:
+                        memo.messages[url] = message
+                    messages.append(message)
+                    continue
+            if self._raises(failure):
+                if entity_type in self._realtime_errors:
+                    self._realtime_errors[entity_type] = _detached(failure)
+                raise failure
+            # Each layer its own copy, without the traceback (see
+            # _detached): a failure replayed from the memo for another
+            # layer is the same object.
+            error = _detached(failure)
+        if entity_type in self._realtime_errors:
+            self._realtime_errors[entity_type] = error
         return messages
 
     async def _matched_realtime(
@@ -2294,9 +2539,10 @@ class TransitFeedHandle:
         TripUpdates from every TU-capable sibling feed then merge: a
         cancellation or deletion anywhere wins, and of several updates for
         one run the most explicit reference wins, then the later feed in
-        catalog order (no freshness reconciliation). Returns the matched
-        TripUpdates and the vehicles parsed from ``vp_messages``, indexed
-        by the run each claims. Caller holds the reader guard.
+        catalog (or public export) order (no freshness reconciliation).
+        Returns the matched TripUpdates and the vehicles parsed from
+        ``vp_messages``, indexed by the run each claims. Caller holds the
+        reader guard.
         """
         descriptor = gtfs_realtime_pb2.TripDescriptor
         removals = (descriptor.CANCELED, descriptor.DELETED)
@@ -2744,8 +2990,10 @@ class TransitFeedHandle:
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
         # One memo per call: a bundled feed serving both TripUpdates and
-        # VehiclePositions is downloaded and parsed once, not once per type.
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage] = {}
+        # VehiclePositions is downloaded and parsed once, not once per type;
+        # one that failed is not retried for the next type either, when the
+        # request would be sent the same way.
+        rt_memo = _RtMemo()
         # Detours come from the TU-declaring feeds, NOT from whatever the
         # memo happens to hold: reading the memo made a vp-declaring feed
         # that also bundles trip_modifications contribute detours only when
@@ -3126,7 +3374,7 @@ class TransitFeedHandle:
         start, end = _utc_window(start, end, grace)
         if not queries or (end is not None and end < start):
             return [[] for _ in queries]
-        rt_memo: dict[str, gtfs_realtime_pb2.FeedMessage] = {}
+        rt_memo = _RtMemo()
         tu_messages = await self._fetch_entity_messages(
             EntityType.TRIP_UPDATES, rt_memo
         )
@@ -3759,7 +4007,10 @@ class TransitFeedHandle:
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
         handles re-probe the URL's HTTP validators (falling back to
-        re-downloading and hashing when the server offers none). Returns
+        re-downloading and hashing when the server offers none);
+        public-catalog handles re-probe ``urls.latest`` the way direct
+        handles do. No handle re-reads its realtime siblings: create a new
+        handle to pick up added or removed realtime feeds. Returns
         True if the index was rebuilt. Stale-while-revalidate: the old
         index keeps serving until the new one is ready, then swaps.
 

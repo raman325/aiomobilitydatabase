@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -26,13 +27,20 @@ from ._catalog_csv import (
     read_catalog,
 )
 from ._documents import cached_document
+from ._extra import load_transit_handle
 from ._freshness import FreshnessCache
-from ._urls import redact
-from .exceptions import FeedParseError
-from .models import PublicGbfsFeed, PublicGtfsFeed, PublicGtfsRtFeed
+from ._urls import redact, require_caller_inputs
+from .exceptions import FeedParseError, StaticDataUnavailableError
+from .models import (
+    PublicGbfsFeed,
+    PublicGtfsFeed,
+    PublicGtfsRtFeed,
+    StaticBuildProgress,
+)
 
 if TYPE_CHECKING:
     from .client import MobilityFeedsClient
+    from .transit import TransitFeedHandle
 
 # The API's paging bounds (mobility-feed-api, feeds_api.py: ``limit`` is
 # ``Query(N, ge=0, le=N)``, ``offset`` ``ge=0``): each endpoint's default
@@ -148,6 +156,108 @@ class PublicCatalog:
         rows = await self._rows()
         _gbfs(rows, self._url)
         return _find(rows, key, PublicGbfsFeed)
+
+    async def get_transit_feed(
+        self,
+        feed_id: str,
+        *,
+        api_key: str | None = None,
+        on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
+    ) -> TransitFeedHandle:
+        """Resolve a GTFS or GTFS Realtime feed id into a TransitFeedHandle.
+
+        The token-free counterpart of
+        :meth:`MobilityFeedsClient.get_transit_feed`, from the export's rows.
+        A GTFS Realtime id stands for the static feed its first
+        ``feed_references`` entry names, first in the export's order: for
+        a realtime feed referencing several, that can differ from the
+        catalog API's order, and so from the static feed
+        :meth:`MobilityFeedsClient.get_transit_feed` picks. The handle
+        fetches every realtime feed whose ``feed_references`` name that
+        static feed, placing ``api_key`` as each feed's
+        ``authentication_type`` says.
+
+        The schedule is the export's hosted copy of the latest dataset
+        (``urls.latest``). The export records no dataset ids, so the dataset
+        is identified as for a direct URL, and ``static_dataset`` is None.
+        ``purge_cache(feed_id)`` takes the static feed's id.
+
+        The realtime feeds are in the export's row order, which decides
+        equal-explicitness conflicts when TripUpdates merge (the later feed
+        wins). A public handle and a catalog-API handle for the same feed
+        share ``<cache_dir>/<feed_id>``, but label their dataset
+        differently (``etag:`` or ``sha256:`` versus the catalog's dataset
+        id), so neither reuses the other's index: switching between them
+        rebuilds.
+
+        Raises :class:`MobilityDatabaseNotFoundError` for an id no feed has,
+        ``ValueError`` for a GBFS id, and
+        :class:`StaticDataUnavailableError` when the static feed has no
+        hosted dataset or a realtime feed references none, or names a
+        GTFS Realtime or GBFS feed first. A realtime id whose first
+        reference names a feed absent from the export raises
+        :class:`MobilityDatabaseNotFoundError` naming that static id. A
+        malformed ``urls.latest`` raises :class:`SourceConnectionError`.
+        ``on_progress``, ``rt_min_interval`` and ``skip_failed_realtime``
+        follow :meth:`MobilityFeedsClient.get_transit_feed`.
+        """
+        key = _require_id(feed_id)
+        require_caller_inputs(self._client._get_session(), api_key=api_key)
+        handle_type = load_transit_handle()
+        # Importable now: load_transit_handle() raised if protobuf is absent.
+        from .transit import _require_interval  # noqa: PLC0415
+
+        _require_interval(rt_min_interval)
+        rows = await self._rows()
+        feed = rows.by_id.get(key)
+        if isinstance(feed, PublicGbfsFeed):
+            raise ValueError(f"Feed {key} is GBFS; use get_gbfs_feed_from_url()")
+        if isinstance(feed, PublicGtfsRtFeed):
+            if not feed.feed_references:
+                raise StaticDataUnavailableError(
+                    f"GTFS-RT feed {key} has no feed_references to a static feed"
+                )
+            static_id = feed.feed_references[0]
+            referenced = rows.by_id.get(static_id)
+            if referenced is not None and not isinstance(referenced, PublicGtfsFeed):
+                kind = "GTFS-RT" if isinstance(referenced, PublicGtfsRtFeed) else "GBFS"
+                raise StaticDataUnavailableError(
+                    f"Feed {key} references {static_id}, which is a {kind} "
+                    "feed, not GTFS"
+                )
+        else:
+            static_id = key
+        try:
+            static_feed = _find(rows, static_id, PublicGtfsFeed)
+        except MobilityDatabaseNotFoundError:
+            if static_id == key:
+                raise
+            raise MobilityDatabaseNotFoundError(
+                f"Feed {static_id} (referenced by {key}) not found"
+            ) from None
+        latest_url = rows.gtfs_latest_urls.get(static_feed.id)
+        if latest_url is None:
+            raise StaticDataUnavailableError("The feed has no hosted static dataset")
+        # Mirrors the API's feed.gtfs_rt_feeds relationship, which does not
+        # drop rows without entity types (only the list endpoint does).
+        rt_feeds = [
+            candidate
+            for candidate in rows.by_id.values()
+            if isinstance(candidate, PublicGtfsRtFeed)
+            and static_feed.id in candidate.feed_references
+        ]
+        return await handle_type.create_from_public_catalog(
+            self._client,
+            static_feed,
+            latest_url,
+            rt_feeds=rt_feeds,
+            api_key=api_key,
+            on_progress=on_progress,
+            rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
+        )
 
     @_typed
     async def get_gtfs_feeds(

@@ -366,7 +366,7 @@ async def test_a_document_that_isnt_json_is_a_parse_error(
     offset=st.integers(-(23 * 60 + 59), 23 * 60 + 59),
 )
 def test_an_rfc3339_timestamp_reads_as_utc(when: datetime, offset: int) -> None:
-    """Every feeds-layer timestamp is tz-aware UTC (README): a 3.0
+    """Every feeds-layer timestamp is tz-aware UTC (docs/behavior.md): a 3.0
     last_reported keeps its instant but not its offset."""
     aware = when.replace(tzinfo=timezone(timedelta(minutes=offset)))
     reported = _reported_at(aware.isoformat())

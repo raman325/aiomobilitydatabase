@@ -119,6 +119,21 @@ _RESERVED_HEADERS = frozenset(
 )
 
 
+def key_applies(
+    auth_type: int | None, api_key_name: str | None, api_key: str | None
+) -> bool:
+    """Whether a request to a source with this auth carries ``api_key``.
+
+    The key goes out only when there is one, the source names where it
+    belongs, and its authentication type is a query parameter or a header.
+    """
+    return (
+        api_key is not None
+        and bool(api_key_name)
+        and auth_type in (_AUTH_TYPE_QUERY_PARAM, _AUTH_TYPE_HEADER)
+    )
+
+
 def _feed_request(
     auth_type: int | None,
     api_key_name: str | None,
@@ -131,7 +146,8 @@ def _feed_request(
     """
     params: dict[str, str] = {}
     req_headers: dict[str, str] = dict(headers) if headers else {}
-    if api_key is not None and api_key_name:
+    if key_applies(auth_type, api_key_name, api_key):
+        assert api_key is not None and api_key_name
         # The name is catalog data, and a bad one doesn't always raise: yarl
         # drops a lone surrogate from a query name, and compiled aiohttp from
         # a header name (or sends X:Key, which the server reads as X) -- a
@@ -186,6 +202,7 @@ async def fetch_feed_message(
     headers: Mapping[str, str] | None = None,
     timeout_seconds: float = 30.0,
     validators: Validators | None = None,
+    caller_url: bool = False,
 ) -> Response[gtfs_realtime_pb2.FeedMessage]:
     """GET a GTFS-RT producer URL and parse the protobuf FeedMessage.
 
@@ -204,6 +221,12 @@ async def fetch_feed_message(
     back as a :class:`Response` with no value. The response's header
     fields and request/receipt instants ride along: the freshness cache
     derives freshness and validators from them (RFC 9111).
+
+    A 401 or 403 raises :class:`SourceAuthenticationError`, whose
+    ``credentials_sent`` says whether the rejected request carried the
+    caller's credentials: the key, any ``headers``, or -- when
+    ``caller_url`` says ``url`` is the caller's own, not catalog data --
+    credentials in ``url``.
     """
     _require_http_url(url, "GTFS-RT producer URL")
     params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
@@ -219,13 +242,19 @@ async def fetch_feed_message(
         secret=secret,
         conditional=None if validators is None else validators.request_headers(),
         conditional_url=None if validators is None else validators.url,
-    ) as (resp, history):
+    ) as (resp, history, carried):
         received_at = datetime.now(UTC)
         if resp.status in _AUTH_STATUSES:
+            # params hold only the key; headers, the caller's and the key.
             raise SourceAuthenticationError(
                 f"Producer rejected credentials ({resp.status})",
                 status=resp.status,
                 url=shown,
+                credentials_sent=(
+                    carried.params
+                    or bool(carried.headers)
+                    or (carried.userinfo and caller_url)
+                ),
             )
         fields = header_fields(resp.headers)
         # 304 is the producer confirming the bytes are unchanged, so
