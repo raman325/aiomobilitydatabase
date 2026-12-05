@@ -128,12 +128,31 @@ _CACHE_KEY_HASH_CHARS = 16
 # types simply yield nothing.
 
 
-# A call's memo of realtime fetches: a parsed message by url, or a failure by
-# (url, whether the api_key was sent), since the same url fetched with and
-# without the key can fail differently.
-_RtMemo = dict[
-    str | tuple[str, bool], gtfs_realtime_pb2.FeedMessage | MobilityFeedsError
-]
+@dataclass
+class _RtMemo:
+    """One query's realtime fetches: parses by url, failures by request."""
+
+    # One url's bytes serve every layer that declares it.
+    messages: dict[str, gtfs_realtime_pb2.FeedMessage] = field(default_factory=dict)
+    # A failure speaks only for a request sent exactly the same way; see
+    # _failure_key.
+    failures: dict[tuple[str, int | None, str | None], MobilityFeedsError] = field(
+        default_factory=dict
+    )
+
+
+def _failure_key(
+    source: SourceInfo, url: str, api_key: str | None
+) -> tuple[str, int | None, str | None]:
+    """Identify how a request to ``source`` is sent, for remembering failures.
+
+    The url, plus how the key is placed when it is sent at all. A request
+    without the key is the same request whatever the source's auth fields
+    say, and two sources that place the key differently are not.
+    """
+    if key_applies(source.authentication_type, source.api_key_parameter_name, api_key):
+        return url, source.authentication_type, source.api_key_parameter_name
+    return url, None, None
 
 
 def _require_interval(rt_min_interval: timedelta) -> None:
@@ -2285,8 +2304,8 @@ class TransitFeedHandle:
         A source that fails is recorded in :attr:`realtime_errors`; it then
         raises, or with ``skip_failed_realtime`` is left out of this call
         (see :meth:`_raises`), so its layer reads as schedule only. A source
-        that failed earlier in the same call, for the same request (same url
-        and key sent or not), is not retried for the next entity type.
+        that failed earlier in the same call, for the same request (the URL, and
+        how the key is sent), is not retried for the next entity type.
         """
         session = self._client._get_session()
         messages = []
@@ -2299,22 +2318,16 @@ class TransitFeedHandle:
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn
             # nothing. A memoed failure counts as this source failing again
-            # for this layer, without another request (and its timeout).
+            # for this layer, without another request (and its timeout),
+            # but only for a request sent the same way.
             failure: MobilityFeedsError
-            failed_as = (
-                url,
-                key_applies(
-                    source.authentication_type,
-                    source.api_key_parameter_name,
-                    self._api_key,
-                ),
-            )
-            memoed = None if memo is None else memo.get(url)
-            if memoed is not None and not isinstance(memoed, MobilityFeedsError):
+            failed_as = _failure_key(source, url, self._api_key)
+            if memo is not None and (memoed := memo.messages.get(url)) is not None:
                 messages.append(memoed)
                 continue
-            if memo is not None and isinstance(
-                remembered := memo.get(failed_as), MobilityFeedsError
+            if (
+                memo is not None
+                and (remembered := memo.failures.get(failed_as)) is not None
             ):
                 failure = remembered
             else:
@@ -2342,11 +2355,11 @@ class TransitFeedHandle:
                     )
                 except MobilityFeedsError as err:
                     if memo is not None:
-                        memo[failed_as] = err
+                        memo.failures[failed_as] = err
                     failure = err
                 else:
                     if memo is not None:
-                        memo[url] = message
+                        memo.messages[url] = message
                     messages.append(message)
                     continue
             if self._raises(failure, source):
@@ -2848,8 +2861,9 @@ class TransitFeedHandle:
             return [[] for _ in queries]
         # One memo per call: a bundled feed serving both TripUpdates and
         # VehiclePositions is downloaded and parsed once, not once per type;
-        # one that failed is not retried for the next type either.
-        rt_memo: _RtMemo = {}
+        # one that failed is not retried for the next type either, when the
+        # request would be sent the same way.
+        rt_memo = _RtMemo()
         # Detours come from the TU-declaring feeds, NOT from whatever the
         # memo happens to hold: reading the memo made a vp-declaring feed
         # that also bundles trip_modifications contribute detours only when
@@ -3230,7 +3244,7 @@ class TransitFeedHandle:
         start, end = _utc_window(start, end, grace)
         if not queries or (end is not None and end < start):
             return [[] for _ in queries]
-        rt_memo: _RtMemo = {}
+        rt_memo = _RtMemo()
         tu_messages = await self._fetch_entity_messages(
             EntityType.TRIP_UPDATES, rt_memo
         )

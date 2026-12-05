@@ -403,3 +403,25 @@ async def test_a_feed_without_a_producer_url_is_not_a_layer(
         _rt_feed(None, entity_type=EntityType.VEHICLE_POSITIONS),
     )
     assert dict(handle.realtime_errors) == {EntityType.TRIP_UPDATES: None}
+
+
+async def test_a_failure_does_not_speak_for_a_differently_sent_request(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory
+) -> None:
+    url = mock_api.url(TU_PATH)
+    handle = keyed_handle(
+        # "Host" can't carry a key, so building this request fails locally.
+        _rt_feed(url, 2, "Host", EntityType.TRIP_UPDATES),
+        _rt_feed(url, 2, "X-Key", EntityType.VEHICLE_POSITIONS),
+    )
+    mock_api.get(TU_PATH, body=VEHICLE_POSITIONS, content_type=PB)
+    [arrivals] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW
+    )
+    assert arrivals
+    [request] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert request.headers["X-Key"] == "secret"
+    assert isinstance(
+        handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+    )
+    assert handle.realtime_errors[EntityType.VEHICLE_POSITIONS] is None
