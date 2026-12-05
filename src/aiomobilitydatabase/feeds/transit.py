@@ -182,7 +182,9 @@ def _public_rt_feed(feed: PublicGtfsRtFeed) -> GtfsRtFeed:
 
     The handle's realtime machinery reads ``GtfsRtFeed``. The public model's
     fields mean what the API's same-named fields mean, so they carry over
-    unchanged.
+    unchanged. The export does not carry ``seasonal``, so the converted
+    record reports its default, False: the field is not meaningful for
+    public handles.
     """
     return GtfsRtFeed(
         id=feed.id,
@@ -1752,9 +1754,12 @@ class TransitFeedHandle:
 
     Create via :meth:`MobilityFeedsClient.get_transit_feed` — accepts a GTFS
     or GTFS-RT feed ID and resolves the sibling relationship through the
-    catalog — or via :meth:`MobilityFeedsClient.get_transit_feed_from_urls`
-    for user-supplied URLs with no catalog involved. Construction
-    downloads/opens the static index.
+    catalog API (``create``) —, via
+    :meth:`MobilityFeedsClient.get_transit_feed_from_urls` for
+    user-supplied URLs with no catalog involved (``create_from_urls``), or
+    via :meth:`PublicCatalog.get_transit_feed` from the public catalog
+    export, without an account (``create_from_public_catalog``).
+    Construction downloads/opens the static index.
     """
 
     def __init__(
@@ -1843,35 +1848,36 @@ class TransitFeedHandle:
 
     @property
     def static_feed_id(self) -> str:
-        """Catalog ID of the static feed, or the url-derived cache key.
+        """The static feed's cache key: its catalog ID, or one made from a URL.
 
-        Public-catalog handles have the catalog ID; for a caller's URL it is
-        the url-derived key.
-
-        Direct-URL handles have no catalog identity, so they return the
-        same ``url-<sha256(static_url)[:16]>`` key that names their cache
-        directory — always safe to pass to
+        Catalog-API and public-catalog handles return the catalog ID. A
+        direct-URL handle has no catalog identity, so it returns the
+        ``url-<sha256(static_url)[:16]>`` key that names its cache
+        directory. Either is always safe to pass to
         :meth:`MobilityFeedsClient.purge_cache`.
         """
         return self._feed_key
 
     @property
     def static_dataset(self) -> LatestDataset | None:
-        """Catalog metadata for the indexed dataset.
-
-        None for handles not made from the catalog API: direct-URL and
-        public-catalog handles have no dataset record.
+        """Catalog metadata for the indexed dataset, or None without it.
 
         Includes downloaded_at, service date range, and hashes — for
-        consumer diagnostics entities. Direct-URL handles have no catalog
-        dataset record, so consumers must treat None as "no metadata
-        available", not as "no data".
+        consumer diagnostics entities. None for handles not made from the
+        catalog API: direct-URL and public-catalog handles have no dataset
+        record, so consumers must treat None as "no metadata available",
+        not as "no data".
         """
         return None if self._static_feed is None else self._static_feed.latest_dataset
 
     @property
     def rt_feeds(self) -> tuple[GtfsRtFeed, ...]:
-        """GTFS-RT sources this handle fetches (catalog records or synthesized)."""
+        """GTFS-RT sources this handle fetches.
+
+        Catalog API records, records converted from the public export (whose
+        ``seasonal`` is always False: the export does not carry it), or
+        feeds synthesized from caller URLs.
+        """
         return self._rt_feeds
 
     @property
@@ -2041,15 +2047,15 @@ class TransitFeedHandle:
         )
 
     @classmethod
-    async def create_from_public_catalog(  # noqa: PLR0917
+    async def create_from_public_catalog(
         cls,
         client: MobilityFeedsClient,
         static_feed: PublicGtfsFeed,
         latest_url: str,
+        *,
         rt_feeds: Sequence[PublicGtfsRtFeed],
         api_key: str | None,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
-        *,
         rt_min_interval: timedelta = timedelta(0),
         skip_failed_realtime: bool = False,
     ) -> TransitFeedHandle:
@@ -3963,7 +3969,10 @@ class TransitFeedHandle:
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
         handles re-probe the URL's HTTP validators (falling back to
-        re-downloading and hashing when the server offers none). Returns
+        re-downloading and hashing when the server offers none);
+        public-catalog handles re-probe ``urls.latest`` the way direct
+        handles do. No handle re-reads its realtime siblings: create a new
+        handle to pick up added or removed realtime feeds. Returns
         True if the index was rebuilt. Stale-while-revalidate: the old
         index keeps serving until the new one is ready, then swaps.
 

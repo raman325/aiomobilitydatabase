@@ -180,16 +180,32 @@ class PublicCatalog:
         is identified as for a direct URL, and ``static_dataset`` is None.
         ``purge_cache(feed_id)`` takes the static feed's id.
 
+        The realtime feeds are in the export's row order, which decides
+        equal-explicitness conflicts when TripUpdates merge (the later feed
+        wins). A public handle and a catalog-API handle for the same feed
+        share ``<cache_dir>/<feed_id>``, but label their dataset
+        differently (``etag:`` or ``sha256:`` versus the catalog's dataset
+        id), so neither reuses the other's index: switching between them
+        rebuilds.
+
         Raises :class:`MobilityDatabaseNotFoundError` for an id no feed has,
         ``ValueError`` for a GBFS id, and
         :class:`StaticDataUnavailableError` when the static feed has no
-        hosted dataset or a realtime feed references none. ``on_progress``,
+        hosted dataset or a realtime feed references none. A realtime id
+        whose first reference names a feed absent from the export raises
+        :class:`MobilityDatabaseNotFoundError` naming that static id. A
+        malformed ``urls.latest`` raises :class:`SourceConnectionError`.
+        ``on_progress``,
         ``rt_min_interval`` and ``skip_failed_realtime`` follow
         :meth:`MobilityFeedsClient.get_transit_feed`.
         """
         key = _require_id(feed_id)
         require_caller_inputs(self._client._get_session(), api_key=api_key)
         handle_type = load_transit_handle()
+        # Importable now: load_transit_handle() raised if protobuf is absent.
+        from .transit import _require_interval  # noqa: PLC0415
+
+        _require_interval(rt_min_interval)
         rows = await self._rows()
         feed = rows.by_id.get(key)
         if isinstance(feed, PublicGbfsFeed):
@@ -202,26 +218,30 @@ class PublicCatalog:
             static_id = feed.feed_references[0]
         else:
             static_id = key
-        static_feed = _find(rows, static_id, PublicGtfsFeed)
+        try:
+            static_feed = _find(rows, static_id, PublicGtfsFeed)
+        except MobilityDatabaseNotFoundError:
+            if static_id == key:
+                raise
+            raise MobilityDatabaseNotFoundError(
+                f"Feed {static_id} (referenced by {key}) not found"
+            ) from None
         latest_url = rows.gtfs_latest_urls.get(static_feed.id)
         if latest_url is None:
             raise StaticDataUnavailableError("The feed has no hosted static dataset")
-        rt_feeds = sorted(
-            (
-                candidate
-                for candidate in rows.by_id.values()
-                if isinstance(candidate, PublicGtfsRtFeed)
-                and static_feed.id in candidate.feed_references
-            ),
-            key=lambda candidate: candidate.id,
-        )
+        rt_feeds = [
+            candidate
+            for candidate in rows.by_id.values()
+            if isinstance(candidate, PublicGtfsRtFeed)
+            and static_feed.id in candidate.feed_references
+        ]
         return await handle_type.create_from_public_catalog(
             self._client,
             static_feed,
             latest_url,
-            rt_feeds,
-            api_key,
-            on_progress,
+            rt_feeds=rt_feeds,
+            api_key=api_key,
+            on_progress=on_progress,
             rt_min_interval=rt_min_interval,
             skip_failed_realtime=skip_failed_realtime,
         )

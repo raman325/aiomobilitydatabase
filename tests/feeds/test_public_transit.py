@@ -11,13 +11,24 @@ import pytest
 from aiomobilitydatabase import EntityType
 from aiomobilitydatabase.exceptions import MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import MobilityFeedsClient
+from aiomobilitydatabase.feeds._catalog_csv import read_catalog
 from aiomobilitydatabase.feeds.exceptions import (
+    FeedParseError,
     SourceAuthenticationError,
     StaticDataUnavailableError,
 )
-from aiomobilitydatabase.feeds.models import ArrivalsQuery
+from aiomobilitydatabase.feeds.models import (
+    ArrivalsQuery,
+    PublicGtfsRtFeed,
+    StaticBuildProgress,
+)
+from aiomobilitydatabase.feeds.transit import _public_rt_feed
 
-from tests.feeds.fixtures import TRIP_UPDATES_T1_DELAYED, build_gtfs_zip_bytes
+from tests.feeds.fixtures import (
+    TRIP_UPDATES_T1_DELAYED,
+    build_gtfs_zip_bytes,
+    build_sample_feed_zip_bytes,
+)
 from tests.feeds.public_catalog_data import GBFS_ROW, GTFS_ROW, GTFS_RT_ROW, export
 from tests.mock_server import MockApi
 
@@ -197,3 +208,109 @@ async def test_refresh_with_an_unchanged_etag_does_not_download(
     mock_api.head(LATEST_PATH, headers={"ETag": '"d1"'})
     assert await handle.refresh_static() is False
     assert _gets(mock_api, LATEST_PATH) == 1
+
+
+def _rt(feed_id: str, *references: str, **cells: str) -> dict[str, str]:
+    return {
+        **GTFS_RT_ROW,
+        "id": feed_id,
+        "static_reference": "|".join(references),
+        "urls.direct_download": f"https://rt.example.com/{feed_id}",
+        **cells,
+    }
+
+
+def _serve_rows(mock_api: MockApi, *rows: dict[str, str]) -> None:
+    mock_api.get(CSV_PATH, body=export(*rows), content_type="text/csv")
+
+
+async def test_a_negative_rt_min_interval_is_refused_before_any_request(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    with pytest.raises(ValueError, match="rt_min_interval"):
+        await client.public_catalog.get_transit_feed(
+            "mdb-10", rt_min_interval=timedelta(seconds=-1)
+        )
+    assert mock_api.requests == []
+
+
+async def test_siblings_keep_export_order_and_follow_their_references(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    static = {**GTFS_ROW, "urls.latest": mock_api.url(LATEST_PATH)}
+    _serve_rows(
+        mock_api,
+        static,
+        _rt("mdb-20", "mdb-13", "mdb-10"),  # lists the static feed second
+        _rt("mdb-100", "mdb-10"),
+        _rt("mdb-30", "mdb-13"),  # another static feed's
+    )
+    _serve_zip(mock_api)
+    handle = await client.public_catalog.get_transit_feed("mdb-10")
+    assert [feed.id for feed in handle.rt_feeds] == ["mdb-20", "mdb-100"]
+
+
+async def test_a_dangling_reference_names_the_missing_static_feed(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _serve_rows(mock_api, GTFS_ROW, _rt("mdb-20", "mdb-X", "mdb-10"))
+    with pytest.raises(MobilityDatabaseNotFoundError, match=r"mdb-X.*mdb-20"):
+        await client.public_catalog.get_transit_feed("mdb-20")
+
+
+async def test_refresh_with_a_changed_etag_rebuilds(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _serve(mock_api)
+    _serve_zip(mock_api)
+    handle = await client.public_catalog.get_transit_feed("mdb-10")
+    old_stops = {stop.id for stop in handle.stops}
+    new_zip = build_sample_feed_zip_bytes()
+    mock_api.head(LATEST_PATH, headers={"ETag": '"d2"'})
+    mock_api.get(
+        LATEST_PATH,
+        body=new_zip,
+        content_type="application/zip",
+        headers={"ETag": '"d2"'},
+    )
+    assert await handle.refresh_static() is True
+    new_stops = {stop.id for stop in handle.stops}
+    assert new_stops and new_stops != old_stops
+
+
+async def test_on_progress_receives_build_progress(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _serve(mock_api)
+    _serve_zip(mock_api)
+    events: list[StaticBuildProgress] = []
+    await client.public_catalog.get_transit_feed("mdb-10", on_progress=events.append)
+    assert {event.phase for event in events} == {"download", "index"}
+
+
+def test_the_public_rt_conversion_carries_the_record_over() -> None:
+    row = _rt(
+        "mdb-20",
+        "mdb-10",
+        **{"redirect.id": "mdb-21", "redirect.comment": "moved", "status": "inactive"},
+    )
+    public = read_catalog(export(GTFS_ROW, row)).by_id["mdb-20"]
+    assert isinstance(public, PublicGtfsRtFeed)
+    converted = _public_rt_feed(public)
+    assert converted.source_info == public.source_info
+    assert converted.feed_references == public.feed_references == ("mdb-10",)
+    assert converted.status == public.status is not None
+    assert converted.redirects == public.redirects != ()
+    assert converted.entity_types == public.entity_types
+    assert converted.seasonal is False
+
+
+async def test_an_export_id_escaping_the_cache_dir_is_refused(
+    mock_api: MockApi, cached_client: MobilityFeedsClient
+) -> None:
+    _serve_rows(
+        mock_api, {**GTFS_ROW, "id": "../x", "urls.latest": mock_api.url(LATEST_PATH)}
+    )
+    _serve_zip(mock_api)
+    with pytest.raises(FeedParseError):
+        await cached_client.public_catalog.get_transit_feed("../x")
