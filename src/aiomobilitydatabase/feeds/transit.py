@@ -62,6 +62,8 @@ from .models import (
     OnDemandService,
     OnDemandWindow,
     PickupDropOffType,
+    PublicGtfsFeed,
+    PublicGtfsRtFeed,
     Route,
     ServiceAlert,
     StaticBuildPhase,
@@ -175,6 +177,29 @@ def _direct_cache_key(static_url: str) -> str:
     return f"url-{digest[:_CACHE_KEY_HASH_CHARS]}"
 
 
+def _public_rt_feed(feed: PublicGtfsRtFeed) -> GtfsRtFeed:
+    """Convert a public export's GTFS Realtime row to the catalog API's model.
+
+    The handle's realtime machinery reads ``GtfsRtFeed``. The public model's
+    fields mean what the API's same-named fields mean, so they carry over
+    unchanged.
+    """
+    return GtfsRtFeed(
+        id=feed.id,
+        data_type=DataType.GTFS_RT,
+        provider=feed.provider,
+        feed_contact_email=feed.feed_contact_email,
+        source_info=feed.source_info,
+        redirects=feed.redirects,
+        status=feed.status,
+        official=feed.official,
+        feed_name=feed.feed_name,
+        note=feed.note,
+        entity_types=feed.entity_types,
+        feed_references=feed.feed_references,
+    )
+
+
 def _sha256_of_file(path: Path) -> str:
     """Hash a downloaded zip (synchronous: call via ``asyncio.to_thread``)."""
     digest = hashlib.sha256()
@@ -217,10 +242,16 @@ class _StaticSource:
 
 @dataclass(frozen=True)
 class _DirectUrls:
-    """A direct handle's origin, kept for refresh_static re-probing."""
+    """A URL-identified handle's origin, kept for refresh_static re-probing.
+
+    ``cache_key`` names the cache directory: None for a caller's URL (the
+    url-derived key stands in), the catalog feed id for a public-catalog
+    handle.
+    """
 
     static_url: str
     headers: Mapping[str, str] | None
+    cache_key: str | None = None
 
 
 def _shifted(when: datetime | None, seconds: int) -> datetime | None:
@@ -1744,7 +1775,7 @@ class TransitFeedHandle:
         self._static_feed = static_feed
         self._direct = direct
         if direct is not None:
-            self._feed_key = _direct_cache_key(direct.static_url)
+            self._feed_key = direct.cache_key or _direct_cache_key(direct.static_url)
             self._headers: Mapping[str, str] | None = direct.headers
         else:
             # Catalog-resolved feeds always carry IDs (the API keys on them).
@@ -1814,6 +1845,9 @@ class TransitFeedHandle:
     def static_feed_id(self) -> str:
         """Catalog ID of the static feed, or the url-derived cache key.
 
+        Public-catalog handles have the catalog ID; for a caller's URL it is
+        the url-derived key.
+
         Direct-URL handles have no catalog identity, so they return the
         same ``url-<sha256(static_url)[:16]>`` key that names their cache
         directory — always safe to pass to
@@ -1823,7 +1857,10 @@ class TransitFeedHandle:
 
     @property
     def static_dataset(self) -> LatestDataset | None:
-        """Catalog metadata for the indexed dataset (None for direct handles).
+        """Catalog metadata for the indexed dataset.
+
+        None for handles not made from the catalog API: direct-URL and
+        public-catalog handles have no dataset record.
 
         Includes downloaded_at, service date range, and hashes — for
         consumer diagnostics entities. Direct-URL handles have no catalog
@@ -1997,6 +2034,54 @@ class TransitFeedHandle:
             rt_feeds,
             loaded.index,
             None,
+            direct=direct,
+            rt_min_interval=rt_min_interval,
+            skip_failed_realtime=skip_failed_realtime,
+            snapshot=loaded.snapshot,
+        )
+
+    @classmethod
+    async def create_from_public_catalog(  # noqa: PLR0917
+        cls,
+        client: MobilityFeedsClient,
+        static_feed: PublicGtfsFeed,
+        latest_url: str,
+        rt_feeds: Sequence[PublicGtfsRtFeed],
+        api_key: str | None,
+        on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        *,
+        rt_min_interval: timedelta = timedelta(0),
+        skip_failed_realtime: bool = False,
+    ) -> TransitFeedHandle:
+        """Build a handle from public catalog rows, without an account.
+
+        The schedule comes from ``latest_url``, the export's hosted copy of
+        the feed's latest dataset. The export records no dataset ids, so the
+        dataset is identified as for a direct URL (a HEAD's strong ETag,
+        else the download's own ETag or sha256), under the catalog feed id
+        as cache key. ``rt_feeds`` are fetched with ``api_key`` placed as
+        each one's ``authentication_type`` says, as for a catalog handle.
+        """
+        _require_interval(rt_min_interval)
+        _require_http_url(latest_url, "hosted GTFS dataset URL")
+        direct = _DirectUrls(
+            static_url=latest_url, headers=None, cache_key=static_feed.id
+        )
+        source = _StaticSource(
+            url=latest_url,
+            cache_key=static_feed.id,
+            dataset_id=await cls._probe_direct_dataset_id(client, direct),
+            timezone_name=None,  # always sourced from agency.txt at build
+            headers=None,
+            direct=True,
+        )
+        loaded = await cls._ensure_index_from_source(client, source, on_progress)
+        return cls(
+            client,
+            None,
+            [_public_rt_feed(feed) for feed in rt_feeds],
+            loaded.index,
+            api_key,
             direct=direct,
             rt_min_interval=rt_min_interval,
             skip_failed_realtime=skip_failed_realtime,
