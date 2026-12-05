@@ -101,6 +101,9 @@ async def main() -> None:
         stations = await bikes.get_stations(zone=home)
         free_vehicles = await bikes.get_vehicles(zone=home)
 
+        # The client's close() leaves transit handles open: close each one.
+        transit.close()
+
 
 asyncio.run(main())
 ```
@@ -128,6 +131,7 @@ async def main() -> None:
             headers={"Authorization": "Bearer PRODUCER_TOKEN"},  # optional
         )
         [arrivals] = await transit.get_arrivals([ArrivalsQuery([transit.stops[0].id])])
+        transit.close()  # the client's close() leaves it open
 
         bikes = await client.get_gbfs_feed_from_url(
             "https://bikes.example/gbfs/gbfs.json"
