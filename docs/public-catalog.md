@@ -75,7 +75,9 @@ carries no GBFS feeds at all, for a GBFS lookup (until mobility-feed-api's
 GBFS export is deployed), since then no answer would be true. An id no feed
 of the asked type has is `MobilityDatabaseNotFoundError`. `get_transit_feed`
 also raises `ValueError` for a GBFS id, and `StaticDataUnavailableError` when
-the static feed has no hosted dataset or a realtime feed references none.
+the static feed has no hosted dataset or a realtime feed references none, or
+first references a GTFS Realtime or GBFS feed rather than a GTFS one; a first
+reference to a feed the export lacks is `MobilityDatabaseNotFoundError`.
 
 ```python
 import asyncio

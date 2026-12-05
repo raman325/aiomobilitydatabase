@@ -258,6 +258,28 @@ async def test_a_dangling_reference_names_the_missing_static_feed(
         await client.public_catalog.get_transit_feed("mdb-20")
 
 
+@pytest.mark.parametrize(
+    ("referenced", "kind"), [("mdb-21", "GTFS-RT"), ("gbfs-citibike", "GBFS")]
+)
+async def test_a_reference_to_a_feed_that_is_not_gtfs_names_its_kind(
+    mock_api: MockApi, client: MobilityFeedsClient, referenced: str, kind: str
+) -> None:
+    """The referenced feed exists, so "not found" would mislead."""
+    _serve_rows(
+        mock_api,
+        GTFS_ROW,
+        _rt("mdb-20", referenced, "mdb-10"),
+        _rt("mdb-21", "mdb-10"),
+        GBFS_ROW,
+    )
+    with pytest.raises(
+        StaticDataUnavailableError,
+        match=rf"^Feed mdb-20 references {referenced}, which is a {kind} feed, "
+        "not GTFS$",
+    ):
+        await client.public_catalog.get_transit_feed("mdb-20")
+
+
 async def test_refresh_with_a_changed_etag_rebuilds(
     mock_api: MockApi, client: MobilityFeedsClient
 ) -> None:

@@ -195,8 +195,9 @@ class PublicCatalog:
         Raises :class:`MobilityDatabaseNotFoundError` for an id no feed has,
         ``ValueError`` for a GBFS id, and
         :class:`StaticDataUnavailableError` when the static feed has no
-        hosted dataset or a realtime feed references none. A realtime id
-        whose first reference names a feed absent from the export raises
+        hosted dataset or a realtime feed references none, or names a
+        GTFS Realtime or GBFS feed first. A realtime id whose first
+        reference names a feed absent from the export raises
         :class:`MobilityDatabaseNotFoundError` naming that static id. A
         malformed ``urls.latest`` raises :class:`SourceConnectionError`.
         ``on_progress``, ``rt_min_interval`` and ``skip_failed_realtime``
@@ -219,6 +220,13 @@ class PublicCatalog:
                     f"GTFS-RT feed {key} has no feed_references to a static feed"
                 )
             static_id = feed.feed_references[0]
+            referenced = rows.by_id.get(static_id)
+            if referenced is not None and not isinstance(referenced, PublicGtfsFeed):
+                kind = "GTFS-RT" if isinstance(referenced, PublicGtfsRtFeed) else "GBFS"
+                raise StaticDataUnavailableError(
+                    f"Feed {key} references {static_id}, which is a {kind} "
+                    "feed, not GTFS"
+                )
         else:
             static_id = key
         try:
