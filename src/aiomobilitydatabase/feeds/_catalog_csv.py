@@ -4,7 +4,9 @@ The columns are mobility-feed-api's ``export_csv`` (documented in its
 ``docs/SpreadsheetSchemaV2.md``). Each row becomes a
 :class:`~.models.PublicGtfsFeed`, :class:`~.models.PublicGtfsRtFeed` or
 :class:`~.models.PublicGbfsFeed`: the export's columns that mean what the
-catalog API's same-named fields mean, and nothing else.
+catalog API's same-named fields mean, and nothing else. A GTFS row's
+``urls.latest`` is read too, but kept on ``CatalogRows.gtfs_latest_urls``,
+not on a model.
 """
 
 from __future__ import annotations
@@ -78,10 +80,11 @@ class CatalogRows:
     those with an entity type (its query inner-joins them), one this
     library doesn't know included.
 
-    ``gtfs_latest_urls`` maps each GTFS feed id to its ``urls.latest``: the
-    catalog's hosted copy of the feed's latest dataset, at a URL that stays
-    the same across datasets (not the API's dataset-specific
-    ``hosted_url``, so not a field of :class:`PublicGtfsFeed`).
+    ``gtfs_latest_urls`` maps each GTFS feed id that has a ``urls.latest``
+    to it; a feed without one is absent. It is the catalog's hosted copy of
+    the feed's latest dataset, at a URL that stays the same across datasets
+    (not the API's dataset-specific ``hosted_url``, so not a field of
+    :class:`PublicGtfsFeed`).
     """
 
     gtfs: tuple[PublicGtfsFeed, ...]

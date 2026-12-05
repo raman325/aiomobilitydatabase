@@ -2294,10 +2294,10 @@ class TransitFeedHandle:
         Alerts together, and a feed declares every type it serves -- so a
         single producer_url is selected once per declared type. ``memo``
         (a per-call :class:`_RtMemo`: parses keyed by url, failures keyed
-        by request) makes a call that needs two entity
-        types off one bundled feed fetch it once; every consumer already
-        filters the parsed message for its own field. Across calls the
-        handle's :class:`FreshnessCache` decides: a parse still within the
+        by request) makes a call that needs two entity types off one
+        bundled feed fetch it once; every consumer already filters the
+        parsed message for its own field. Across calls the handle's
+        :class:`FreshnessCache` decides: a parse still within the
         producer's declared freshness costs no request, an expired one is
         revalidated with its ETag/Last-Modified (an unchanged feed costs a
         304, not a re-download), and concurrent calls share one request.
