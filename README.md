@@ -72,8 +72,9 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
 
-Every endpoint, its filters, and the feed models:
+More on the catalog client and its feed models:
 [docs/catalog.md](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/catalog.md).
 
 ## Quick start — feeds
@@ -93,15 +94,26 @@ async def main() -> None:
     async with MobilityFeedsClient(cache_dir="/path/to/cache") as client:
         home = Circle(latitude=45.52, longitude=-122.68, radius_m=800)
 
-        # A transit feed from the public catalog: schedule plus realtime.
-        transit = await client.public_catalog.get_transit_feed("mdb-100")
-        station = transit.stations_in(home)[0]
-        [arrivals] = await transit.get_arrivals(
-            [ArrivalsQuery(station.stop_ids, limit=3)]
+        # A transit feed from the public catalog: schedule plus whatever
+        # realtime is reachable.
+        transit = await client.public_catalog.get_transit_feed(
+            "mdb-100", skip_failed_realtime=True
         )
-        for arrival in arrivals:
-            live = "live" if arrival.realtime else "scheduled"
-            print(arrival.route_id, arrival.headsign, arrival.effective_departure, live)
+        try:
+            station = transit.stations_in(home)[0]
+            [arrivals] = await transit.get_arrivals(
+                [ArrivalsQuery(station.stop_ids, limit=3)]
+            )
+            for arrival in arrivals:
+                live = "live" if arrival.realtime else "scheduled"
+                print(
+                    arrival.route_id,
+                    arrival.headsign,
+                    arrival.effective_departure,
+                    live,
+                )
+        finally:
+            transit.close()
 
         # A bike share system from its GBFS URL.
         bikes = await client.get_gbfs_feed_from_url("https://gbfs.example.com/gbfs.json")
@@ -114,9 +126,9 @@ asyncio.run(main())
 
 ## Documentation
 
-- [Feeds: transit and GBFS](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/feeds.md): the full tour, catalog feed IDs, and direct URLs.
+- [Feeds: transit and GBFS](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/feeds.md): the full tour, catalog feed IDs, and direct URLs. The public catalog covers account-free lookups.
 - [Public catalog](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/public-catalog.md): finding feeds without an account.
-- [Catalog client](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/catalog.md): every catalog endpoint.
+- [Catalog client](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/catalog.md): the catalog client.
 - [How it works](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/behavior.md): caching, freshness, time windows, realtime matching, and what is left out.
 - [Error handling](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/errors.md).
 - [Session injection](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/sessions.md).

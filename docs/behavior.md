@@ -425,7 +425,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   Home Assistant's `DataUpdateCoordinator`).
 - **Realtime outages**: by default a realtime source that fails raises out
   of the query. With `skip_failed_realtime=True` (on `get_transit_feed`,
-  `get_transit_feed_from_urls` and `public_catalog.get_transit_feed`) it
+  `get_transit_feed_from_urls` and [`public_catalog.get_transit_feed`](public-catalog.md)) it
   drops out of that query instead, and its layer reads as schedule only.
   A rejection of credentials you supplied still raises, since only you can
   fix it: the `api_key` when that source was sent it, and any `headers`
@@ -456,7 +456,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   lists them. A redirect never carries a header key to another origin: from
   the first redirect that leaves the feed's origin on, it is left off, along
   with credentials in the URL. (A session carrying credentials of its own,
-  which couldn't be left off, is refused when the handle is made; see below.)
+  which couldn't be left off, is refused when the handle is made; see [Error handling](errors.md).)
 - **Zones are circles** (matching Home Assistant zone entities); GBFS vehicle
   filtering happens client-side because GBFS feeds are full-system dumps by
   design, with no server-side geo-query.

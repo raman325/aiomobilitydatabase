@@ -1,6 +1,6 @@
 # Testing methodology
 
-How the test suite combines example-based, property-based and conformance testing.
+What each kind of test in the suite pins down.
 
 The suite combines example-based, property-based, and conformance testing:
 

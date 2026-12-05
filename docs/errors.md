@@ -27,7 +27,7 @@ client: a `200` or `203` whose body isn't the documented JSON -- including a
 value of the wrong JSON type, which is refused rather than converted -- is a
 `MobilityDatabaseConnectionError`. The deliberate exceptions are caller
 mistakes rather than feed problems, and raise builtins: `purge_cache()`
-raises `ValueError` for a `feed_id` it will not accept (see above), and a
+raises `ValueError` for a `feed_id` it will not accept (see [How it works](behavior.md)), and a
 catalog method raises `ValueError` for an id of `""`, `"."` or `".."`, which
 no URL can carry as one path segment (`TypeError` for an id that isn't a
 `str`), or for a query value or `license_url` holding a lone surrogate (no

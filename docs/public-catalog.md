@@ -19,9 +19,9 @@ same-named fields mean, holding the API's values. GTFS: `id`, `provider`,
 rt_min_interval=timedelta(0), skip_failed_realtime=False)` builds a
 `TransitFeedHandle` from the export, without an account: the token-free
 counterpart of `MobilityFeedsClient.get_transit_feed`. A GTFS Realtime id
-stands for the static feed it references. The handle fetches every realtime
-feed that references the static feed, in the export's row order (which decides
-which feed wins when two disagree), placing `api_key` as each
+stands for the first static feed it references. The handle fetches every realtime
+feed that references the static feed, in the export's row order (which breaks
+ties between equally explicit trip updates), placing `api_key` as each
 one's `authentication_type` says. The schedule is the catalog's hosted copy
 of the latest dataset (the export's `urls.latest`). The export records no
 dataset ids, so the dataset is identified as for a direct URL (a strong
@@ -67,7 +67,7 @@ As in the API, `get_gbfs_feeds(limit=0)` returns every system (the GTFS lists
 return none), and `get_gtfs_rt_feeds` leaves out a feed without entity types,
 which `get_gtfs_rt_feed` still returns.
 
-Errors are the feeds layer's: `SourceConnectionError` (with `.status`) when
+Errors are [the feeds layer's](errors.md): `SourceConnectionError` (with `.status`) when
 the export can't be fetched, `FeedParseError` when it is no export -- or
 carries no GBFS feeds at all, for a GBFS lookup (until mobility-feed-api's
 GBFS export is deployed), since then no answer would be true. An id no feed

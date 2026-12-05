@@ -2,6 +2,8 @@
 
 The `feeds` layer: turning a catalog feed ID or a plain feed URL into a handle for schedules, realtime, vehicles, alerts and GBFS data.
 
+A transit handle can also be built from the [public catalog](public-catalog.md) without an account.
+
 ## Example
 
 `MobilityFeedsClient` resolves a feed ID (GTFS, GTFS-RT, or GBFS) into a handle
