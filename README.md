@@ -126,9 +126,9 @@ asyncio.run(main())
 
 ## Documentation
 
-- [Feeds: transit and GBFS](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/feeds.md): the full tour, catalog feed IDs, and direct URLs. The public catalog covers account-free lookups.
-- [Public catalog](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/public-catalog.md): finding feeds without an account.
-- [Catalog client](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/catalog.md): the catalog client.
+- [Feeds: transit and GBFS](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/feeds.md): the full tour, catalog feed IDs, and direct URLs.
+- [Public catalog](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/public-catalog.md): finding feeds and building transit handles without an account.
+- [Catalog client](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/catalog.md): querying the catalog and its feed models.
 - [How it works](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/behavior.md): caching, freshness, time windows, realtime matching, and what is left out.
 - [Error handling](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/errors.md).
 - [Session injection](https://github.com/raman325/aiomobilitydatabase/blob/main/docs/sessions.md).
