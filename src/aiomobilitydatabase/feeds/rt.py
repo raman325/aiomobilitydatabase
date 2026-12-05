@@ -202,6 +202,7 @@ async def fetch_feed_message(
     headers: Mapping[str, str] | None = None,
     timeout_seconds: float = 30.0,
     validators: Validators | None = None,
+    caller_url: bool = False,
 ) -> Response[gtfs_realtime_pb2.FeedMessage]:
     """GET a GTFS-RT producer URL and parse the protobuf FeedMessage.
 
@@ -220,6 +221,12 @@ async def fetch_feed_message(
     back as a :class:`Response` with no value. The response's header
     fields and request/receipt instants ride along: the freshness cache
     derives freshness and validators from them (RFC 9111).
+
+    A 401 or 403 raises :class:`SourceAuthenticationError`, whose
+    ``credentials_sent`` says whether the rejected request carried the
+    caller's credentials: the key, any ``headers``, or -- when
+    ``caller_url`` says ``url`` is the caller's own, not catalog data --
+    credentials in ``url``.
     """
     _require_http_url(url, "GTFS-RT producer URL")
     params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
@@ -235,13 +242,19 @@ async def fetch_feed_message(
         secret=secret,
         conditional=None if validators is None else validators.request_headers(),
         conditional_url=None if validators is None else validators.url,
-    ) as (resp, history):
+    ) as (resp, history, carried):
         received_at = datetime.now(UTC)
         if resp.status in _AUTH_STATUSES:
+            # params hold only the key; headers, the caller's and the key.
             raise SourceAuthenticationError(
                 f"Producer rejected credentials ({resp.status})",
                 status=resp.status,
                 url=shown,
+                credentials_sent=(
+                    carried.params
+                    or bool(carried.headers)
+                    or (carried.userinfo and caller_url)
+                ),
             )
         fields = header_fields(resp.headers)
         # 304 is the producer confirming the bytes are unchanged, so

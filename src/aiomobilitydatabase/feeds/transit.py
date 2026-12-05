@@ -28,7 +28,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
-from yarl import URL
 
 from ..models import (
     DataType,
@@ -42,7 +41,6 @@ from ._freshness import FreshnessCache, _etag, header_fields
 from ._redirects import get_withholding, network
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
-    has_credentials,
     redact,
 )
 from .const import STATIC_DB_FILENAME
@@ -140,8 +138,9 @@ class _RtMemo:
     # One url's bytes serve every layer that declares it.
     messages: dict[str, gtfs_realtime_pb2.FeedMessage] = field(default_factory=dict)
     # A failure speaks only for a request sent exactly the same way; see
-    # _failure_key. Everything TransitFeedHandle._raises weighs is fixed by
-    # that key and the handle, so a replay makes the first fetch's decision.
+    # _failure_key. TransitFeedHandle._raises weighs only the error, which
+    # records what its request carried, so a replay makes the first fetch's
+    # decision.
     failures: dict[tuple[str, int | None, str | None], MobilityFeedsError] = field(
         default_factory=dict
     )
@@ -1796,17 +1795,17 @@ class TransitFeedHandle:
         api_key: str | None,
         *,
         direct: _DirectUrls | None = None,
-        caller_credential_urls: Collection[str] = (),
+        caller_urls: bool = False,
         rt_min_interval: timedelta = timedelta(0),
         skip_failed_realtime: bool = False,
         snapshot: _Snapshot | None = None,
     ) -> None:
         """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead.
 
-        ``caller_credential_urls`` are the realtime URLs the caller supplied
-        with credentials in them (:meth:`create_from_urls`); see
-        :meth:`_raises`. A ``producer_url`` from catalog or export data is
-        never one of them, whatever it holds.
+        ``caller_urls`` says the realtime feeds' URLs are the caller's own
+        (:meth:`create_from_urls`), so credentials in them are the caller's
+        to fix (see :meth:`_raises`); otherwise they are catalog or export
+        data, whatever they hold.
         """
         self._client = client
         self._static_feed = static_feed
@@ -1820,7 +1819,7 @@ class TransitFeedHandle:
             self._feed_key = static_feed.id
             self._headers = None
         self._rt_feeds = tuple(rt_feeds)
-        self._caller_credential_urls = frozenset(caller_credential_urls)
+        self._caller_urls = caller_urls
         self._skip_failed_realtime = skip_failed_realtime
         # Each realtime layer the handle can fetch a source for, mapped to its last
         # fetch's error (None: no error yet, or the last fetch succeeded).
@@ -2059,10 +2058,6 @@ class TransitFeedHandle:
             )
             for rt_url, types in url_types.items()
         ]
-        # _require_http_url above has parsed every one of them.
-        caller_credential_urls = [
-            rt_url for rt_url in url_types if has_credentials(URL(rt_url))
-        ]
         direct = _DirectUrls(static_url=static_url, headers=headers)
         source = _StaticSource(
             url=static_url,
@@ -2080,7 +2075,7 @@ class TransitFeedHandle:
             loaded.index,
             None,
             direct=direct,
-            caller_credential_urls=caller_credential_urls,
+            caller_urls=True,
             rt_min_interval=rt_min_interval,
             skip_failed_realtime=skip_failed_realtime,
             snapshot=loaded.snapshot,
@@ -2159,7 +2154,7 @@ class TransitFeedHandle:
             total=client.timeout_seconds,
             secret=None,
             method="HEAD",  # every redirect followed, as the GET will be
-        ) as (resp, _history):
+        ) as (resp, _history, _carried):
             if resp.status in _DATASET_STATUSES and (
                 etag := _strong_etag(resp.headers)
             ):
@@ -2302,7 +2297,7 @@ class TransitFeedHandle:
             total=None,
             secret=None,
             sock_read=client.timeout_seconds,
-        ) as (resp, _history):
+        ) as (resp, _history, _carried):
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -2392,32 +2387,26 @@ class TransitFeedHandle:
             if feed.entity_types and entity_type in feed.entity_types
         ]
 
-    def _raises(self, err: MobilityFeedsError, source: SourceInfo) -> bool:
+    def _raises(self, err: MobilityFeedsError) -> bool:
         """Whether a failed realtime fetch propagates rather than being skipped.
 
         Without ``skip_failed_realtime`` every failure raises. With it, only
-        a rejection of credentials the caller supplied and this request
-        carried raises: the caller can fix those. That is the ``api_key``
-        when ``source`` calls for it, any ``headers`` (they go to every
-        request, and the library can't tell an auth header from an Accept
-        header), or credentials in the source's URL when the caller supplied
-        that URL (:meth:`create_from_urls`). A ``producer_url`` from catalog
-        or export data is data, credentials in it included, and a key in a
-        URL's query string can't be told from any other parameter: neither
-        counts. A rejection without credentials, like an outage or an
-        undecodable feed, is skipped.
+        a rejection of the caller's credentials raises, and only when the
+        request that was rejected carried them: the caller can fix those.
+        The fetch records that on the error
+        (:attr:`SourceAuthenticationError.credentials_sent`): the
+        ``api_key``, any ``headers`` (the library can't tell an auth header
+        from an Accept header), or credentials in a URL the caller supplied
+        (:meth:`create_from_urls`). A ``producer_url`` from catalog or export
+        data is data, credentials in it included, and a key in a URL's query
+        string can't be told from any other parameter: neither counts. Nor
+        do credentials a redirect left behind, so a rejection from another
+        origin they never reached is skipped, like an outage or an
+        undecodable feed.
         """
         if not self._skip_failed_realtime:
             return True
-        return isinstance(err, SourceAuthenticationError) and (
-            key_applies(
-                source.authentication_type,
-                source.api_key_parameter_name,
-                self._api_key,
-            )
-            or bool(self._headers)
-            or source.producer_url in self._caller_credential_urls
-        )
+        return isinstance(err, SourceAuthenticationError) and err.credentials_sent
 
     async def _fetch_entity_messages(
         self,
@@ -2480,6 +2469,7 @@ class TransitFeedHandle:
                             api_key=self._api_key,
                             headers=self._headers,
                             timeout_seconds=self._client.timeout_seconds,
+                            caller_url=self._caller_urls,
                         ),
                         request_fields=feed_request_fields(
                             session,
@@ -2499,7 +2489,7 @@ class TransitFeedHandle:
                         memo.messages[url] = message
                     messages.append(message)
                     continue
-            if self._raises(failure, source):
+            if self._raises(failure):
                 if entity_type in self._realtime_errors:
                     self._realtime_errors[entity_type] = _detached(failure)
                 raise failure

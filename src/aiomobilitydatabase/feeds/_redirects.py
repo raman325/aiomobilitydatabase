@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from http import HTTPStatus
 from time import monotonic
 
@@ -37,6 +38,24 @@ from .exceptions import MobilityFeedsError, SourceConnectionError
 # aiohttp's own redirect limit: the tenth redirect raises.
 _MAX_REDIRECTS = 10
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+@dataclass(frozen=True)
+class Carried:
+    """Which of a request's own inputs the final hop sent.
+
+    What :func:`get_withholding` was given, never what a redirect added:
+    ``params``, whether the given query parameters went out (a redirect
+    replaces the URL, so only an unredirected request sends them);
+    ``headers``, the lowercased names of the given headers still sent (a
+    hop to another origin sheds the secret and credential headers);
+    ``userinfo``, whether the given URL's credentials went out (shed there
+    too, and replaced by any a Location carries, which are not these).
+    """
+
+    params: bool
+    headers: frozenset[str]
+    userinfo: bool
 
 
 async def network[T](awaitable: Awaitable[T], url: str) -> T:
@@ -148,8 +167,13 @@ async def get_withholding(
     conditional_url: str | None = None,
     method: str = "GET",
     sock_read: float | None = None,
-) -> AsyncIterator[tuple[aiohttp.ClientResponse, Sequence[aiohttp.ClientResponse]]]:
-    """Request ``url``; yield the final response and the redirects followed.
+) -> AsyncIterator[
+    tuple[aiohttp.ClientResponse, Sequence[aiohttp.ClientResponse], Carried]
+]:
+    """Request ``url``; yield the final response, redirects and what it carried.
+
+    What the final hop carried of the given ``params``, ``headers`` and
+    URL credentials is a :class:`Carried`.
 
     Every redirect is followed here (see the module docstring), up to
     aiohttp's own limit. From the first hop to another origin on, the
@@ -190,6 +214,7 @@ async def get_withholding(
     # stripped of them: whether aiohttp derives auth from a URL (3.10 skips a
     # password without a user; 3.14 deprecates its auth) no longer decides.
     userinfo = (target.user, target.password) if has_credentials(target) else None
+    own_userinfo = userinfo is not None
     target = target.with_user(None)
     while True:
         remaining = _remaining(deadline, url)
@@ -219,8 +244,13 @@ async def get_withholding(
         )
         location = response.headers.get("Location")
         if response.status not in _REDIRECT_STATUSES or location is None:
+            carried = Carried(
+                params=bool(params) and not history,
+                headers=frozenset(name.lower() for name in sent),
+                userinfo=own_userinfo,
+            )
             try:
-                yield response, history
+                yield response, history, carried
             finally:
                 response.release()
             return
@@ -233,9 +263,11 @@ async def get_withholding(
         if origin != _origin(response.url):
             sent = {k: v for k, v in sent.items() if k.lower() not in withheld}
             userinfo = None
+            own_userinfo = False
         if has_credentials(following):
             # Credentials the Location gives are addressed to its origin.
             userinfo = (following.user, following.password)
+            own_userinfo = False
             following = following.with_user(None)
         if response.status == HTTPStatus.SEE_OTHER and method != "HEAD":
             method = "GET"

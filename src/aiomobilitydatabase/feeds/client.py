@@ -289,12 +289,16 @@ class MobilityFeedsClient:
 
         ``skip_failed_realtime`` makes a realtime source that fails to
         fetch or parse drop out of that query instead of raising, so its
-        layer reads as schedule only. A rejection of credentials the caller
-        supplied still raises: the ``api_key`` when that source was sent
-        it, or, for :meth:`get_transit_feed_from_urls`, any ``headers`` and
-        credentials in a realtime URL the caller passed
-        (``https://user:secret@host/...``). A key in a URL's query string
-        can't be told from any other parameter, so it doesn't count. Either
+        layer reads as schedule only. A rejection still raises when the
+        request that was rejected carried the caller's credentials: the
+        ``api_key``, or, for :meth:`get_transit_feed_from_urls`, any
+        ``headers`` and credentials in a realtime URL the caller passed
+        (``https://user:secret@host/...``). A redirect can leave them
+        behind (a hop to another origin sheds the key header, the
+        Authorization, Cookie and Proxy-Authorization headers and a URL's
+        credentials; any redirect, a query-parameter key), and a key in a
+        URL's query string can't be told from any other parameter: neither
+        counts (:attr:`SourceAuthenticationError.credentials_sent`). Either
         way :attr:`TransitFeedHandle.realtime_errors` reports each layer's
         last fetch error.
 

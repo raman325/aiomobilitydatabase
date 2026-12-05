@@ -99,7 +99,7 @@ async def _fetch_document[T](
         secret=None,
         conditional=None if validators is None else validators.request_headers(),
         conditional_url=None if validators is None else validators.url,
-    ) as (resp, history):
+    ) as (resp, history, _carried):
         received_at = datetime.now(UTC)
         fields = header_fields(resp.headers)
         if resp.status == HTTPStatus.NOT_MODIFIED:

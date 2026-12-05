@@ -596,6 +596,8 @@ def test_every_feeds_error_is_kept_faithfully(
         original.status = 401
     if hasattr(original, "url"):
         original.url = "http://example.com/rt"
+    if hasattr(original, "credentials_sent"):
+        original.credentials_sent = True
     detached = _detached(original)
     assert type(detached) is error_type
     assert detached is not original
@@ -609,3 +611,140 @@ def test_every_feeds_error_is_kept_faithfully(
     # A note the caller adds afterwards stays off the stored copy.
     original.add_note("a later note")
     assert detached.__notes__ == ["a note"]
+
+
+CDN_PATH = "/cdn/rt/trip_updates"
+
+
+def _elsewhere(url: str) -> str:
+    """The same mock server under another origin (another host name)."""
+    assert "127.0.0.1" in url
+    return url.replace("127.0.0.1", "localhost")
+
+
+def _redirect_to_a_rejection(mock_api: MockApi, *, cross_origin: bool) -> None:
+    target = mock_api.url(CDN_PATH)
+    location = _elsewhere(target) if cross_origin else CDN_PATH
+    mock_api.get(TU_PATH, status=302, headers={"Location": location})
+    mock_api.get(CDN_PATH, status=403)
+
+
+async def _keyed_rejection_handle(
+    mock_api: MockApi,
+    keyed_handle: KeyedHandleFactory,
+    client: MobilityFeedsClient,
+    credential: str,
+) -> TransitFeedHandle:
+    """A skipping handle whose one realtime source sends ``credential``."""
+    url = mock_api.url(TU_PATH)
+    if credential == "header key":
+        return keyed_handle(_rt_feed(url, 2, "X-Key"))
+    if credential == "query key":
+        return keyed_handle(_rt_feed(url, 1, "key"))
+    if credential == "headers":
+        _mock_static(mock_api)
+        return await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[url],
+            headers={"Authorization": "Bearer abc123"},
+            skip_failed_realtime=True,
+        )
+    assert credential == "url credentials"
+    return await _url_handle(mock_api, client, _with_userinfo(url))
+
+
+def _rejected_request(mock_api: MockApi) -> dict[str, str]:
+    [request] = [r for r in mock_api.requests if r.path == CDN_PATH]
+    return {name.lower(): value for name, value in request.headers.items()}
+
+
+CREDENTIALS = ["header key", "query key", "headers", "url credentials"]
+
+
+@pytest.mark.parametrize("credential", CREDENTIALS)
+async def test_a_rejection_from_another_origin_the_credentials_never_reached_is_skipped(
+    mock_api: MockApi,
+    keyed_handle: KeyedHandleFactory,
+    client: MobilityFeedsClient,
+    credential: str,
+) -> None:
+    """A hop to another origin sheds the caller's credentials, so its 403
+    is no rejection of them: the caller can't fix it by changing them."""
+    handle = await _keyed_rejection_handle(mock_api, keyed_handle, client, credential)
+    _redirect_to_a_rejection(mock_api, cross_origin=True)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    rejected = _rejected_request(mock_api)
+    assert not {"x-key", "authorization"} & rejected.keys()
+    assert [r.query for r in mock_api.requests if r.path == CDN_PATH] == [{}]
+    error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert isinstance(error, SourceAuthenticationError)
+    assert error.status == 403
+    assert error.credentials_sent is False
+
+
+@pytest.mark.parametrize("credential", ["header key", "headers", "url credentials"])
+async def test_a_same_origin_rejection_of_credentials_carried_there_raises(
+    mock_api: MockApi,
+    keyed_handle: KeyedHandleFactory,
+    client: MobilityFeedsClient,
+    credential: str,
+) -> None:
+    """Within their origin a redirect keeps header credentials and a URL's,
+    so a 403 there rejects them."""
+    handle = await _keyed_rejection_handle(mock_api, keyed_handle, client, credential)
+    _redirect_to_a_rejection(mock_api, cross_origin=False)
+    with pytest.raises(SourceAuthenticationError) as raised:
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert raised.value.credentials_sent is True
+    assert {"x-key", "authorization"} & _rejected_request(mock_api).keys()
+
+
+async def test_a_query_key_is_left_behind_by_any_redirect(
+    mock_api: MockApi,
+    keyed_handle: KeyedHandleFactory,
+    client: MobilityFeedsClient,
+) -> None:
+    """A Location replaces the URL, query and key with it: a 403 from the
+    same origin rejects a request that carried no key, and is skipped."""
+    handle = await _keyed_rejection_handle(mock_api, keyed_handle, client, "query key")
+    _redirect_to_a_rejection(mock_api, cross_origin=False)
+    [arrivals] = await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert arrivals
+    [first] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert first.query == {"key": "secret"}
+    assert [r.query for r in mock_api.requests if r.path == CDN_PATH] == [{}]
+    error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+    assert isinstance(error, SourceAuthenticationError)
+    assert error.credentials_sent is False
+
+
+async def test_a_query_key_sent_and_rejected_raises(
+    mock_api: MockApi, keyed_handle: KeyedHandleFactory
+) -> None:
+    handle = keyed_handle(_rt_feed(mock_api.url(TU_PATH), 1, "key"))
+    mock_api.get(TU_PATH, status=401)
+    with pytest.raises(SourceAuthenticationError) as raised:
+        await handle.get_arrivals([ArrivalsQuery(["S1"])], **WINDOW)
+    assert raised.value.credentials_sent is True
+    [request] = [r for r in mock_api.requests if r.path == TU_PATH]
+    assert request.query == {"key": "secret"}
+
+
+async def test_a_remembered_rejection_keeps_whether_credentials_went(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    """A failure replayed for the next layer carries the flag the request
+    recorded: a cross-origin 403 left both layers skipped, on one fetch."""
+    url = _with_userinfo(mock_api.url(TU_PATH))
+    handle = await _url_handle(mock_api, client, url, vehicles=True)
+    _redirect_to_a_rejection(mock_api, cross_origin=True)
+    [arrivals] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, **WINDOW
+    )
+    assert arrivals
+    assert _requests_to(mock_api, TU_PATH) == 1
+    for layer in (EntityType.TRIP_UPDATES, EntityType.VEHICLE_POSITIONS):
+        error = handle.realtime_errors[layer]
+        assert isinstance(error, SourceAuthenticationError)
+        assert error.credentials_sent is False

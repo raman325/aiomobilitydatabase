@@ -15,7 +15,7 @@ each define their own subtree beneath it, so you can catch broadly
 | `MobilityDatabaseApiError` | catalog | Any other 4xx/5xx (carries `.status` and `.body`) |
 | `MobilityFeedsError` | feeds | Base class for all feeds errors (subclasses `MobilityDatabaseError`) |
 | `SourceConnectionError` | feeds | Producer/GBFS endpoint or public catalog export unreachable or errored (`.status` when HTTP, `.url`) |
-| `SourceAuthenticationError` | feeds | Producer rejected the feed's `api_key` |
+| `SourceAuthenticationError` | feeds | Producer answered 401/403 (`.status`, `.url`; `.credentials_sent` when the rejected request carried your `api_key`, `headers` or URL credentials) |
 | `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset (or, rarely and passingly, concurrent builds of another dataset kept replacing its index: retry later) |
 
@@ -68,9 +68,14 @@ in `headers=`).
 
 Exception messages are written by the library alone: never a URL, a response
 body, or another library's error text, any of which can carry a credential.
-`SourceConnectionError` and `FeedParseError` carry the URL asked for on
-`.url` (without credentials, query or fragment), and the HTTP status on
-`.status`. Every redirect is followed by the library, each target checked
+`SourceConnectionError`, `SourceAuthenticationError` and `FeedParseError`
+carry the URL asked for on `.url` (without credentials, query or fragment),
+and the first two the HTTP status on `.status`.
+`SourceAuthenticationError.credentials_sent` is whether the request the
+producer rejected carried your credentials -- the `api_key`, any `headers=`
+(the library can't tell which are credentials), or credentials in a URL you
+passed -- rather than a redirect having left them behind (see below); it is
+what `skip_failed_realtime` decides by (see [How it works](behavior.md)). Every redirect is followed by the library, each target checked
 like the first URL (a `Location` with a scheme of its own is taken as
 written, RFC 3986 section 5.2.2, so `http:///x` names no host rather than
 the current one); a hop to another origin sheds the request's credentials.
