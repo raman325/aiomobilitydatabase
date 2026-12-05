@@ -584,3 +584,63 @@ async def test_a_gbfs_body_that_isnt_utf_8_is_a_parse_error(
     mock_api.get("/gbfs/gbfs.json", body=body, content_type="application/json")
     with pytest.raises(FeedParseError, match="Malformed GBFS JSON"):
         await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+
+
+# -- Published files ---------------------------------------------------------------
+
+
+async def test_file_names_are_the_files_discovery_lists(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """Whether a file is published is the discovery table's answer: an empty
+    getter can't tell it (a dockless system with every vehicle rented)."""
+    feeds = [
+        {"name": "system_information", "url": mock_api.url("/gbfs/si.json")},
+        {"name": "vehicle_status", "url": mock_api.url("/gbfs/vs.json")},
+    ]
+    mock_api.get(
+        "/gbfs/gbfs.json", payload={**_doc({"feeds": feeds}), "version": "3.0"}
+    )
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert await handle.get_file_names() == frozenset(
+        {"system_information", "vehicle_status"}
+    )
+
+
+async def test_a_failed_discovery_re_read_keeps_the_last_file_names(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """The names come from the table a failed re-read keeps, so asking for
+    them doesn't raise once the handle exists."""
+    feeds = [{"name": "system_information", "url": mock_api.url("/gbfs/si.json")}]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"feeds": feeds}, ttl=0))
+    mock_api.get("/gbfs/gbfs.json", status=503, body=b"", content_type="text/plain")
+    mock_api.get("/gbfs/gbfs.json", payload={"data": {}})  # parses to no feeds
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert await handle.get_file_names() == frozenset({"system_information"})
+    assert await handle.get_file_names() == frozenset({"system_information"})
+    hits = [r.path for r in mock_api.requests if r.path == "/gbfs/gbfs.json"]
+    assert len(hits) == 3  # created, then both failed re-reads
+
+
+async def test_file_names_of_a_catalog_handle_are_the_catalogs_endpoints(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    (version,) = GBFS_FEED["versions"]
+    assert await handle.get_file_names() == frozenset(
+        endpoint["name"] for endpoint in version["endpoints"]
+    )
+
+
+async def test_file_names_of_a_catalog_handle_without_endpoints_are_none(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    mock_api.get(
+        "/v1/gbfs_feeds/gbfs-300",
+        payload=with_base({**GBFS_FEED, "versions": []}, mock_api.url()),
+    )
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    assert await handle.get_file_names() == frozenset()

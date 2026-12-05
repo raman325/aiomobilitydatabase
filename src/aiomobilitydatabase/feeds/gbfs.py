@@ -702,6 +702,24 @@ class GbfsFeedHandle:
                 return []
             raise
 
+    async def get_file_names(self) -> frozenset[str]:
+        """Names of the files the system publishes, such as ``vehicle_status``.
+
+        For a handle from :meth:`create_from_url`, the feeds ``gbfs.json``
+        lists (for 2.x, the language block the handle reads), re-read once
+        its ttl lapses; a re-read that fails keeps the last list, so a
+        source failure doesn't make this raise once the handle exists (a
+        getter reports the system being unreachable). For a handle from
+        :meth:`create`, the files the catalog records for the highest
+        version that has any, fixed for the handle's life: none when the
+        catalog records no endpoints.
+
+        It answers whether a file is published, which an empty getter
+        can't: a dockless system with every vehicle rented has no vehicles
+        to list.
+        """
+        return frozenset(await self._endpoint_table())
+
     async def get_vehicle_types(self) -> list[GbfsVehicleType]:
         """Vehicle types, resolving the ids stations and vehicles reference."""
         types: list[GbfsVehicleType] = []

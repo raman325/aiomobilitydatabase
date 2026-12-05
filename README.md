@@ -618,6 +618,10 @@ asyncio.run(main())
   against `calendar_dates` exceptions, removals winning when a producer
   lists both types for one date — and every row carries its `service_id`,
   so "does this trip run next Tuesday" needs no second arrivals query.
+- **Published files are listed**: `get_file_names()` returns the names of the
+  files a GBFS system publishes (`vehicle_status`, `station_information`,
+  ...), so "does it publish vehicles" doesn't depend on whether any are
+  available right now.
 - **GBFS ids resolve**: `get_vehicle_types()`, `get_pricing_plans()`,
   `get_regions()`, and `get_alerts()` turn the `vehicle_type_id`,
   `pricing_plan_id`, and `region_id` on stations and vehicles into records.
