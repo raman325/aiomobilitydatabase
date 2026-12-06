@@ -658,7 +658,8 @@ def _received(fields: Fields, received_at: datetime) -> Fields:
     304 lacking one replaces the stored Date instead of leaving it to age.
     """
     received_at = received_at.astimezone(UTC)
-    pinned = dict(fields)
+    # Tuples: a stored response's fields never share a list with a caller.
+    pinned = {name: tuple(values) for name, values in fields.items()}
     for name in ("date", "expires", "last-modified"):
         value = _first(fields, name)
         # IMF-fixdate text, a leap second's :60 included: an IMF-fixdate as
@@ -725,6 +726,21 @@ class _Entry[T]:
     # kept apart: its request was the original one, the predicted one.
     hop_vary: tuple[str, ...] = ()
     first_hop_vary: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Stored[T]:
+    """A stored response, as :meth:`FreshnessCache.stored` reports it.
+
+    ``fields`` are the stored header fields (304s merged in), read-only;
+    ``url`` the resource that answered; ``redirected`` whether redirects
+    led there.
+    """
+
+    value: T
+    fields: Fields
+    url: str | None
+    redirected: bool
 
 
 def _hop_freshness(response: Response[object]) -> list[Freshness]:
@@ -904,6 +920,88 @@ class FreshnessCache[T]:
         # every waiter abandoned).
         await asyncio.wait((task,))
         return task.result()
+
+    def remaining(self, key: str) -> float | None:
+        """Return how long the stored response for ``key`` stays fresh (seconds).
+
+        None when nothing is stored, zero once stale. Counts the stored
+        response's own lifetime only: a request whose Vary-nominated fields
+        differ is not answered by it even while this is positive.
+        """
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        return max(0.0, entry.lifetime - (self._clock() - entry.stored_at))
+
+    def stored(self, key: str) -> Stored[T] | None:
+        """Return the stored response for ``key``, or None."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        return Stored(
+            value=entry.value,
+            fields=MappingProxyType(dict(entry.fields)),
+            url=entry.url,
+            redirected=entry.redirected,
+        )
+
+    def seed(self, key: str, value: T, fields: Fields, url: str | None) -> bool:
+        """Store ``value`` as a stale response for ``key``; False if not stored.
+
+        For a response kept elsewhere (on disk): stale, so the next
+        :meth:`get` revalidates it with the validators in ``fields``, and a
+        selecting 304 makes it fresh as any stored response. Its request
+        fields are unknown (None), which only matters once a 304 has
+        replaced them. ``url`` is the resource that answered, which alone
+        may be asked with its validators.
+
+        Not stored when a response is stored already, or ``fields`` forbid
+        storing it (``no-store``, ``Vary: *``). Field names are read in any
+        case, and dates are read as on receipt (see :func:`_received`): a
+        Last-Modified that is no HTTP-date validates nothing.
+        """
+        if key in self._entries:
+            return False
+        named: dict[str, list[str]] = {}
+        for name, values in fields.items():
+            named.setdefault(name.lower(), []).extend(values)
+        now = datetime.now(UTC)
+        pinned = _received(named, now)
+        if not freshness_of(pinned, requested_at=now, received_at=now).storable:
+            return False
+        self._entries[key] = _Entry(
+            value=value,
+            fields=pinned,
+            stored_at=self._clock(),
+            lifetime=0.0,
+            request_fields=None,
+            url=url,
+        )
+        return True
+
+    def discard(self, key: str) -> None:
+        """Forget the stored response for ``key``, validators and all."""
+        self._entries.pop(key, None)
+
+    async def discard_if_stale(self, key: str, value: T) -> bool:
+        """Forget the stored response for ``key`` if it is ``value`` and stale.
+
+        Returns whether it did. Takes the key's lock first: a fetch of the
+        key holds it while its request is out, so a revalidation in flight
+        finishes before the check, and one that made the entry fresh again
+        keeps it. For a timer dropping an entry when its freshness ends.
+        """
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        async with lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.value is not value:
+                return False
+            if self._clock() - entry.stored_at < entry.lifetime:
+                return False
+            del self._entries[key]
+            return True
 
     def _finished(self, slot: _Slot, task: asyncio.Task[T]) -> None:
         # Normally _refresh already left _in_flight; this covers a task
