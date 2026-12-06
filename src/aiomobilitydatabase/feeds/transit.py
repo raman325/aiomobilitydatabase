@@ -4630,9 +4630,10 @@ class TransitFeedHandle:
         Each layer in :attr:`realtime_layers` is fetched as a query would
         fetch it, through the handle's cache: a source still fresh costs no
         request, an expired one is revalidated, and a feed serving several
-        layers is fetched once. Failures follow ``skip_failed_realtime``:
-        without it the first failure raises (recorded first); with it each
-        is recorded and the rest are still fetched. For a connection check
+        layers is fetched once. Failures are handled as a query handles
+        them (see ``skip_failed_realtime``): one that raises is recorded
+        first and ends the refresh; any other is recorded and the rest are
+        still fetched. For a connection check
         or a first refresh; :attr:`realtime_source_errors` maps a failure
         back to its source.
 
@@ -4946,9 +4947,12 @@ class TransitFeedHandle:
         and never under a read. Any read asked for afterwards, by a query
         already running or a new one, raises ``sqlite3.ProgrammingError``.
 
-        A refresh running meanwhile stops and publishes nothing (it returns
-        False): a body read in progress is aborted, from any thread, and
-        its transfer or build stops at its next read or checkpoint.
+        A :meth:`refresh_static` running meanwhile stops and publishes
+        nothing (it returns False): a body read in progress is aborted,
+        from any thread, and its transfer or build stops at its next read
+        or checkpoint. A :meth:`refresh_realtime` sends no further request
+        and records nothing more; one already out (shared with concurrent
+        queries through the handle's cache) isn't aborted.
         """
         self._closing.set()
         self._closed = True
