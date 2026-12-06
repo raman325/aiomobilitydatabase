@@ -373,27 +373,40 @@ async def test_a_failing_leave_still_raises_the_cancellation(
     def work() -> str:
         entered.set()
         assert release.wait(10)
-        return "index"
+        raise BuildCancelledError  # an abandoned failure nobody raises
 
-    caught: list[asyncio.CancelledError] = []
+    # Types only: an exception kept here would keep _worker's frame, and the
+    # abandoned future with it, from being collected and reported.
+    caught: list[tuple[type[BaseException], type[BaseException] | None]] = []
 
     async def awaiting() -> str:
         try:
             return await _worker(work, lambda _result: None)
         except asyncio.CancelledError as err:
-            caught.append(err)
+            context = err.__context__
+            caught.append((type(err), None if context is None else type(context)))
             raise
 
-    task = asyncio.create_task(awaiting())
-    assert await asyncio.to_thread(entered.wait, 10)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    release.set()
-    await _workers_settled()
-    # The cancellation propagates; the failure stays visible as its context.
-    assert len(caught) == 1
-    assert isinstance(caught[0].__context__, RuntimeError)
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        task = asyncio.create_task(awaiting())
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        await asyncio.wait((task,))
+        assert task.cancelled()
+        del task
+        release.set()
+        await _workers_settled()
+        gc.collect()  # an unretrieved failure is reported when collected
+    finally:
+        loop.set_exception_handler(previous)
+    # The cancellation propagates; the failure stays visible as its context,
+    # and the abandoned work's failure was marked seen before leave() ran.
+    assert caught == [(asyncio.CancelledError, RuntimeError)]
+    assert reported == []
 
 
 def test_gated_progress_drops_every_call_after_the_end() -> None:
