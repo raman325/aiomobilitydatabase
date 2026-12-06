@@ -282,7 +282,10 @@ def _column_types() -> dict[str, type]:
             for _cid, name, declared, *_rest in conn.execute(
                 f"PRAGMA table_info({table})"
             ).fetchall():
-                assert found.setdefault(name, kinds[declared]) is kinds[declared]
+                # Not an assert: ``python -O`` would strip the setdefault.
+                kind = kinds[declared]
+                if found.setdefault(name, kind) is not kind:
+                    raise RuntimeError(f"column {name} has two types")
         return found
     finally:
         conn.close()
