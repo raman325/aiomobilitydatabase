@@ -316,6 +316,22 @@ class StationGroup:
 
 
 @dataclass(frozen=True)
+class NearbyStation:
+    """A station near a point: its nearest boarding stop and how far it is.
+
+    ``station`` is the group :meth:`TransitFeedHandle.stations_in` returns
+    for the same zone (its ``stop_ids`` are the boarding stops inside it).
+    ``stop_id`` is the one of them nearest the zone's centre (ties by stop
+    id); ``distance_m`` its great-circle distance from the centre, in
+    meters, as :func:`great_circle_m` measures it (never past the radius).
+    """
+
+    station: StationGroup
+    stop_id: str
+    distance_m: float
+
+
+@dataclass(frozen=True)
 class Route:
     """A transit route from the static GTFS index.
 

@@ -88,7 +88,11 @@ from aiomobilitydatabase.feeds.static_index import (
     _strict_int,
     parse_gtfs_time,
 )
-from aiomobilitydatabase.feeds.transit import TransitFeedHandle, group_stations
+from aiomobilitydatabase.feeds.transit import (
+    TransitFeedHandle,
+    _Snapshot,
+    group_stations,
+)
 
 from tests.feeds.fixtures import (
     _FILES,
@@ -3251,7 +3255,7 @@ def test_generated_feeds_end_to_end_totality(
         # dropped coordinate-null check) would be caught here).
         zone = Circle(latitude=34.05, longitude=-118.25, radius_m=500_000.0)
         handle = TransitFeedHandle.__new__(TransitFeedHandle)
-        handle._stops = all_stops
+        handle._snapshot = _Snapshot.of(index)
         returned = handle.stops_in(zone)
         assert all(
             s.latitude is not None

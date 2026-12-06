@@ -107,6 +107,78 @@ def _longitude_half_width(latitude_deg: float, radius_m: float) -> float | None:
     return None if ratio >= 1 else math.degrees(math.asin(ratio))
 
 
+# PointGrid's cells: 0.05 degrees (about 5.5 km of latitude) on a side.
+_GRID_CELL_DEG = 0.05
+_GRID_ROWS = 3600  # 180 degrees of latitude
+_GRID_COLUMNS = 7200  # 360 degrees of longitude, wrapping
+
+
+def _grid_row(latitude: float) -> int:
+    """Return the cell row of a latitude, clamped to the grid (poles included)."""
+    row = math.floor((latitude + 90.0) / _GRID_CELL_DEG)
+    return min(max(row, 0), _GRID_ROWS - 1)
+
+
+def _grid_column(longitude: float) -> int:
+    """Return the cell column of a longitude, any longitude wrapped onto the grid."""
+    return math.floor((longitude + _HALF_TURN_DEG) / _GRID_CELL_DEG) % _GRID_COLUMNS
+
+
+class PointGrid:
+    """Points bucketed into 0.05-degree cells: a circle's candidates, fast.
+
+    Built once (off the event loop) from points given in order; a circle's
+    candidates are the positions of the points in the cells covering the
+    padded bounding box :func:`in_circle` prefilters with, so every point
+    the circle holds is among them. A point with a non-finite coordinate
+    is in no cell: it is in no circle either.
+    """
+
+    def __init__(self, points: Iterable[tuple[float, float]]) -> None:
+        """Bucket ``points``; their positions are their indexes in the iterable."""
+        cells: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+        for position, (latitude, longitude) in enumerate(points):
+            if math.isfinite(latitude) and math.isfinite(longitude):
+                cells[_grid_row(latitude), _grid_column(longitude)].append(position)
+        self._cells = {cell: tuple(found) for cell, found in cells.items()}
+
+    def candidates(self, zone: Circle) -> list[int] | None:
+        """Return the positions of the points ``zone`` may hold, ascending.
+
+        None (scan every point) when the zone holds a pole (its box spans
+        every longitude), its values aren't finite, or it covers more cells
+        than hold a point -- reading every point is then no slower. The box
+        is widened by a cell on each side, so rounding at a cell's edge (or
+        a longitude given past 180) loses nothing.
+        """
+        padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
+        if not all(map(math.isfinite, (zone.latitude, zone.longitude, padded_m))):
+            return None
+        dlon_deg = _longitude_half_width(zone.latitude, padded_m)
+        if dlon_deg is None:
+            return None
+        dlat_deg = padded_m / _M_PER_DEG_LAT
+        rows = range(
+            _grid_row(zone.latitude - dlat_deg) - 1,
+            _grid_row(zone.latitude + dlat_deg) + 2,
+        )
+        first = math.floor(
+            (zone.longitude - dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG
+        )
+        last = math.floor((zone.longitude + dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
+        columns = {column % _GRID_COLUMNS for column in range(first - 1, last + 2)}
+        if len(rows) * len(columns) > len(self._cells):
+            return None
+        found = [
+            position
+            for row in rows
+            for column in columns
+            for position in self._cells.get((row, column), ())
+        ]
+        found.sort()
+        return found
+
+
 # -- Circle and polygon overlap ------------------------------------------------
 
 type _Plane = tuple[float, float]

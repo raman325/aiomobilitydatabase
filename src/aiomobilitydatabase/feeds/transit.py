@@ -56,7 +56,13 @@ from .exceptions import (
     StaticDataUnavailableError,
     WrongFeedTypeError,
 )
-from .geo import Circle, in_circle, polygon_overlaps_circle
+from .geo import (
+    Circle,
+    PointGrid,
+    great_circle_m,
+    in_circle,
+    polygon_overlaps_circle,
+)
 from .models import (
     Agency,
     ArrivalsQuery,
@@ -65,6 +71,7 @@ from .models import (
     FeedInfo,
     FlexLocation,
     LocationGroup,
+    NearbyStation,
     OnDemandService,
     OnDemandWindow,
     PickupDropOffType,
@@ -2032,7 +2039,9 @@ def _select_arrivals(
     return selected[: query.limit]
 
 
-def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
+def group_stations(
+    stops: Sequence[Stop], parents: Mapping[str, Stop] | None = None
+) -> list[StationGroup]:
     """Group boarding stops into logical stations, sorted by name then id.
 
     GTFS models stations as hierarchies: platforms (location_type 0, or
@@ -2042,12 +2051,14 @@ def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
     consumers can offer "Metro Center" instead of every platform; a stop
     without one is a station of its own -- GTFS relates stops only through
     ``parent_station``, so two stops that merely share a name stay apart.
+
+    A group is named after its parent station, looked up in ``parents``
+    (every stop of the dataset, so the name doesn't depend on whether the
+    station's own coordinates fall in a zone, or exist), or among
+    ``stops`` when None; a parent not found there, or not a station, gives
+    the first platform's name, else the parent id.
     """
-    stations = {
-        stop.id: stop
-        for stop in stops
-        if stop.location_type is StopLocationType.STATION
-    }
+    lookup = {stop.id: stop for stop in stops} if parents is None else parents
     names: dict[str, str] = {}
     members: dict[str, list[str]] = {}
     for stop in stops:
@@ -2055,8 +2066,11 @@ def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
             continue
         if stop.parent_station:
             key = stop.parent_station
-            station = stations.get(stop.parent_station)
-            name = (station.name if station else None) or stop.name or key
+            parent = lookup.get(key)
+            if parent is not None and parent.location_type is StopLocationType.STATION:
+                name = parent.name or stop.name or key
+            else:
+                name = stop.name or key
         else:
             key = stop.id
             name = stop.name or stop.id
@@ -2138,12 +2152,22 @@ class _Snapshot:
     flex: _FlexRecords
     stops_by_id: Mapping[str, Stop]
     routes_by_id: Mapping[str, Route]
+    # Every stop with coordinates, in stops' order, and their grid (the
+    # build refuses a coordinate that isn't finite). The grid is derived
+    # from ``located``, so two snapshots compare by their records alone.
+    located: tuple[tuple[Stop, float, float], ...]
+    grid: PointGrid = field(compare=False)
 
     @classmethod
     def of(cls, index: StaticIndex) -> _Snapshot:
         """Read the snapshot (synchronous: call via ``asyncio.to_thread``)."""
         stops = tuple(index.stops())
         routes = tuple(index.routes())
+        located = tuple(
+            (stop, stop.latitude, stop.longitude)
+            for stop in stops
+            if stop.latitude is not None and stop.longitude is not None
+        )
         return cls(
             stops,
             routes,
@@ -2152,6 +2176,8 @@ class _Snapshot:
             _FlexRecords.of(index),
             MappingProxyType({stop.id: stop for stop in stops}),
             MappingProxyType({route.id: route for route in routes}),
+            located,
+            PointGrid((lat, lon) for _stop, lat, lon in located),
         )
 
 
@@ -5050,14 +5076,22 @@ class TransitFeedHandle:
         return True
 
     def stops_in(self, zone: Circle) -> list[Stop]:
-        """Return stops within a circular zone (config-flow stop picker)."""
-        return [
-            stop
-            for stop in self.stops
-            if stop.latitude is not None
-            and stop.longitude is not None
-            and in_circle(zone, stop.latitude, stop.longitude)
-        ]
+        """Return stops within a circular zone (config-flow stop picker).
+
+        In :attr:`stops`' order, each one :func:`in_circle` holds. Only the
+        stops in the grid cells around the zone are measured (the grid is
+        built with the snapshot, off the event loop); a zone holding a
+        pole, or larger than the occupied cells, measures every stop.
+        """
+        return [stop for stop, _lat, _lon in self._located_in(zone)]
+
+    def _located_in(self, zone: Circle) -> list[tuple[Stop, float, float]]:
+        """Return the located stops in ``zone``, with their coordinates, in order."""
+        snapshot = self._snapshot
+        located = snapshot.located
+        candidates = snapshot.grid.candidates(zone)
+        pool = located if candidates is None else [located[i] for i in candidates]
+        return [entry for entry in pool if in_circle(zone, entry[1], entry[2])]
 
     def locations_in(self, zone: Circle) -> list[FlexLocation]:
         """Return the GTFS-Flex zones overlapping a circular zone (a picker).
@@ -5229,9 +5263,41 @@ class TransitFeedHandle:
 
         The presentation-ready companion to :meth:`stops_in`: station
         hierarchies collapse to one entry per station and entrances or
-        pathway nodes never appear.
+        pathway nodes never appear. A station is listed when one of its
+        boarding stops is inside the zone, and named after its parent
+        station wherever that station's own coordinates are (or without
+        any).
         """
-        return group_stations(self.stops_in(zone))
+        return group_stations(self.stops_in(zone), self._snapshot.stops_by_id)
+
+    def stations_near(
+        self, zone: Circle, *, limit: int | None = None
+    ) -> list[NearbyStation]:
+        """Return the stations within a zone, nearest first (nearby stations).
+
+        Membership as :meth:`stations_in`: boarding stops inside the zone,
+        grouped. Each station comes with its boarding stop nearest the
+        zone's centre and that stop's great-circle distance (ties by stop
+        id); stations are ordered by that distance, then by station id, and
+        cut to ``limit`` (None: all). Synchronous and cheap: it reads the
+        snapshot's grid, like :meth:`stops_in`.
+        """
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        inside = self._located_in(zone)
+        distances = {
+            stop.id: great_circle_m(zone.latitude, zone.longitude, lat, lon)
+            for stop, lat, lon in inside
+        }
+        near: list[NearbyStation] = []
+        stations = group_stations(
+            [stop for stop, _lat, _lon in inside], self._snapshot.stops_by_id
+        )
+        for station in stations:
+            stop_id = min(station.stop_ids, key=lambda sid: (distances[sid], sid))
+            near.append(NearbyStation(station, stop_id, distances[stop_id]))
+        near.sort(key=lambda item: (item.distance_m, item.station.id))
+        return near[:limit]
 
     async def get_routes_serving(self, stop_id: str) -> list[Route]:
         """Routes with scheduled service at the stop (route-filter picker)."""
