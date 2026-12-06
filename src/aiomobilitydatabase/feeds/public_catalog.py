@@ -26,7 +26,7 @@ from ..client import _require_id, _typed
 from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
-from ._cache_dirs import EXPORT_DIR, DirectoryPurgedError, run, ticket
+from ._cache_dirs import EXPORT_DIR, DirectoryPurgedError, Ticket, run, ticket
 from ._catalog_csv import (
     CatalogFormatError,
     CatalogRows,
@@ -36,7 +36,7 @@ from ._catalog_csv import (
 )
 from ._documents import cached_document
 from ._extra import load_transit_handle
-from ._freshness import Fields, FreshnessCache, Validators
+from ._freshness import Fields, FreshnessCache, Stored, Validators
 from ._urls import redact, require_caller_inputs
 from .exceptions import (
     FeedParseError,
@@ -74,7 +74,8 @@ class _Export:
     written there. ``sha256`` identifies the body, so a damaged copy is
     never read back. ``written`` are the header fields last written with
     the copy (see :data:`_PERSISTED_FIELDS`): a 304 that changes them has
-    them written again.
+    them written again. ``held`` is the ticket taken before the request
+    that brought the body, so a purge from then on stops its copy.
     """
 
     rows: CatalogRows | None
@@ -82,6 +83,7 @@ class _Export:
     raw: bytes | None = None
     path: Path | None = None
     written: dict[str, tuple[str, ...]] | None = None
+    held: Ticket | None = None
 
 
 class PublicCatalog:
@@ -180,7 +182,8 @@ class PublicCatalog:
         the body is kept on disk with its validators, so the parse is
         released when its freshness ends, and this client, or any client
         after a restart, revalidates instead of downloading: a 304 reads
-        the copy back.
+        the copy back. The copy follows the stored response (see
+        :meth:`_mirror`).
         """
         self._closed = False  # a catalog kept past close() is used again
         async with self._seed_lock:
@@ -188,6 +191,7 @@ class PublicCatalog:
                 await self._seed_from_disk()
                 self._seeded = True
         for _attempt in range(3):
+            held = await self._ticket_for_fetch()
             export = await cached_document(
                 self._cache,
                 self._client,
@@ -195,26 +199,25 @@ class PublicCatalog:
                 headers={},
                 label="Public catalog",
                 missing="an export",
-                parse=self._parse,
+                parse=partial(self._parse, held),
             )
             rows = export.rows
             raw, export.raw = export.raw, None
-            if raw is not None:
-                await self._persist(export, raw)
-                del raw
-            elif export.path is not None:
-                await self._rewrite_fields(export, export.path)
+            reloaded = False
             if rows is None and export.path is not None:
                 rows = await self._reload(export.path, export.sha256)
-            if rows is not None:
-                export.rows = rows
-                if export.path is not None:
-                    # A copy just written or read back: _parse's _keep ran
-                    # before it existed. The timer releases the parse when
-                    # its freshness ends.
-                    self._keep()
-                return rows
-            self._forget(export)
+                reloaded = rows is not None
+            if rows is None:
+                self._forget(export)
+                continue
+            export.rows = rows
+            await self._mirror(export, raw)
+            del raw
+            if reloaded:
+                # Read back from the copy: the timer releases the parse
+                # again when its freshness ends.
+                self._keep()
+            return rows
         # Reached only if the export is released, and its copy unusable,
         # between each of three fetches and this check.
         raise FeedParseError(
@@ -234,33 +237,102 @@ class PublicCatalog:
         seeded = _Export(None, digest, path=body, written=fields)
         self._cache.seed(self._url, seeded, fields, answered)
 
-    async def _persist(self, export: _Export, raw: bytes) -> None:
-        """Keep a newly fetched export on disk, if it can ever be revalidated.
+    async def _ticket_for_fetch(self) -> Ticket | None:
+        """Take a ticket for the copy before a request that may bring a body.
 
-        Only a stored, unredirected response with a validator: a copy
-        can't record the freshness of each hop of a redirect. Best effort:
-        an OSError, or a purge of the cache meanwhile, leaves it in memory
-        only.
+        A purge from here on stops the copy of what the request brings
+        (:func:`_write_copy` refuses a stale ticket at once). A ticket is
+        only a stamp of each directory's generation: holding one blocks no
+        purge, which waits only for a write in progress. None without
+        ``cache_dir``, or while the stored export is fresh and no request
+        is expected (one sent anyway takes its ticket when it writes).
         """
         root = self._client.cache_dir
-        if root is None:
+        if root is None or self._cache.remaining(self._url):
+            return None
+        return await asyncio.to_thread(ticket, root, root / EXPORT_DIR)
+
+    async def _mirror(self, export: _Export, raw: bytes | None) -> None:
+        """Make the copy on disk follow the stored response, after a lookup.
+
+        A new body (``raw``) is written when the stored response can be
+        revalidated from a copy (see :meth:`_persist`); otherwise any
+        older copy is removed, since the cache now holds a response no
+        copy can stand for (or none). An export with a copy that the cache
+        let go (a 304 forbidding storage: ``no-store``, ``Vary: *``) has
+        its copy removed: in memory the next request is unconditional, and
+        so must it be after a restart. One still stored has its header
+        fields written again if a 304 changed them. A closed catalog
+        leaves the copy as it is: the close let the entry go, not the
+        producer. An export replaced since its fetch is the newer
+        lookup's to mirror.
+        """
+        root = self._client.cache_dir
+        if root is None or self._closed:
             return
         stored = self._cache.stored(self._url)
-        if stored is None or stored.value is not export or stored.redirected:
+        if stored is not None and stored.value is not export:
             return
-        if stored.url is None or Validators.from_fields(stored.fields) is None:
-            return
+        if raw is not None:
+            if stored is not None and _copyable(stored):
+                await self._persist(export, raw, root, stored)
+            else:
+                await self._remove_copy(root, None)
+        elif export.path is not None:
+            if stored is None:
+                await self._remove_copy(root, export.sha256)
+                export.path = None
+            else:
+                await self._rewrite_fields(export, export.path, stored)
+
+    async def _persist(
+        self, export: _Export, raw: bytes, root: Path, stored: Stored[_Export]
+    ) -> None:
+        """Keep a newly fetched export on disk (``stored`` answers with it).
+
+        Best effort: an OSError, or a purge of the cache since the request
+        was sent, leaves it in memory only. The outcome is recorded by
+        :meth:`_written` when the write ends, even if this lookup is
+        cancelled first: the write goes on in its thread regardless, and a
+        copy on disk unknown to the export would never be revalidated or
+        rewritten.
+        """
         fields = _persisted(stored.fields)
         meta = _copy_meta(self._url, stored.url, export.sha256, fields)
+        held, export.held = export.held, None
+        write = asyncio.get_running_loop().create_task(
+            asyncio.to_thread(_write_copy, root, self._url, raw, meta, held),
+            name="public catalog copy",
+        )
+        write.add_done_callback(partial(self._written, export, fields))
+        await asyncio.wait((write,))
         try:
-            export.path = await asyncio.to_thread(
-                _write_copy, root, self._url, raw, meta
-            )
+            write.result()
         except (OSError, DirectoryPurgedError):
             return
-        export.written = fields
 
-    async def _rewrite_fields(self, export: _Export, body: Path) -> None:
+    def _written(
+        self,
+        export: _Export,
+        fields: dict[str, tuple[str, ...]],
+        write: asyncio.Task[Path],
+    ) -> None:
+        """Record a finished copy (a done callback, on the loop).
+
+        A failed write leaves the export in memory only. A written one
+        gets its path and fields, and :meth:`_keep` sets the timer that
+        releases its parse -- none after ``close()``, or for an export the
+        cache has let go meanwhile.
+        """
+        if write.cancelled() or write.exception() is not None:
+            return
+        export.path = write.result()
+        export.written = fields
+        self._keep()
+
+    async def _rewrite_fields(
+        self, export: _Export, body: Path, stored: Stored[_Export]
+    ) -> None:
         """Write the copy's header fields again when a 304 changed them.
 
         A 304's fields replace the stored ones (RFC 9111 section 4.3.4),
@@ -273,21 +345,28 @@ class PublicCatalog:
         meanwhile deleted the copy: the export is then kept in memory
         only, as one never written.
         """
-        stored = self._cache.stored(self._url)
-        if stored is None or stored.value is not export:
-            return
+        # A 304 reached through a redirect back to this URL is harmless
+        # here: a seed is always stale, and these are the target's own
+        # fields; each hop is read again from the response that revalidates.
         fields = _persisted(stored.fields)
         if fields == export.written:
             return
         export.written = fields
         meta = _copy_meta(self._url, stored.url, export.sha256, fields)
         try:
-            await asyncio.to_thread(_write_fields, body, meta)
+            await asyncio.to_thread(_write_fields, body, meta, export.sha256)
         except OSError:
             return
         except DirectoryPurgedError:
             export.path = None
             self._keep()  # cancels the timer: kept as an export never written
+
+    async def _remove_copy(self, root: Path, digest: str | None) -> None:
+        """Remove the copy for this URL, best effort (see :func:`_drop_copy`)."""
+        try:
+            await asyncio.to_thread(_drop_copy, root, self._url, digest)
+        except (OSError, DirectoryPurgedError):
+            return
 
     @staticmethod
     async def _reload(path: Path, digest: str) -> CatalogRows | None:
@@ -303,15 +382,20 @@ class PublicCatalog:
         except (OSError, CatalogFormatError):
             return None
 
-    async def _parse(self, raw: bytes, shown: str | None) -> _Export:
+    async def _parse(
+        self, held: Ticket | None, raw: bytes, shown: str | None
+    ) -> _Export:
         """Read a fetched export, and set its timer once the cache stores it.
 
         The cache stores the export in the same step this returns to, so
         the callback runs after it: the timer is set even when every
         lookup waiting for the fetch was cancelled meanwhile, and one that
-        isn't stored (``no-store``) sets none.
+        isn't stored (``no-store``) sets none. ``held`` is the ticket the
+        lookup that sent the request took before it (see
+        :meth:`_ticket_for_fetch`), kept on the export for its copy.
         """
         export = await _read(raw, shown)
+        export.held = held
         asyncio.get_running_loop().call_soon(self._keep)
         return export
 
@@ -408,6 +492,7 @@ class PublicCatalog:
         Waits for each drop it cancels, so none is left pending.
         """
         self._closed = True
+        self._seeded = False  # a catalog used past close() seeds again
         if self._release_timer is not None:
             self._release_timer.cancel()
             self._release_timer = None
@@ -668,16 +753,34 @@ def _replace(path: Path, data: bytes) -> None:
         raise
 
 
-def _write_copy(root: Path, url: str, raw: bytes, meta: dict[str, object]) -> Path:
+def _copyable(stored: Stored[_Export]) -> bool:
+    """Whether a copy can stand for ``stored``: unredirected, with a validator.
+
+    A copy can't record the freshness of each hop of a redirect, and one
+    without a validator could never be revalidated.
+    """
+    return (
+        not stored.redirected
+        and stored.url is not None
+        and Validators.from_fields(stored.fields) is not None
+    )
+
+
+def _write_copy(
+    root: Path, url: str, raw: bytes, meta: dict[str, object], held: Ticket | None
+) -> Path:
     """Write the export's copy under the purge registry (worker thread).
 
     The body first, then the metadata naming its SHA-256: a reader racing
-    a writer sees a digest that doesn't match and reads no copy. A purge
-    of the cache meanwhile raises :class:`DirectoryPurgedError` (it waits
-    for the write, then deletes what was written).
+    a writer sees a digest that doesn't match and reads no copy. ``held``
+    is the ticket taken before the body was requested (None: take one
+    now). A purge since raises :class:`DirectoryPurgedError` at once; one
+    meanwhile, once the write ends (it waits for the write, then deletes
+    what was written).
     """
     body, meta_path = _copy_paths(root, url)
-    held = ticket(root, body.parent)
+    if held is None:
+        held = ticket(root, body.parent)
 
     def write() -> Path:
         body.parent.mkdir(parents=True, exist_ok=True)
@@ -688,20 +791,24 @@ def _write_copy(root: Path, url: str, raw: bytes, meta: dict[str, object]) -> Pa
     return run(held, write)
 
 
-def _write_fields(body: Path, meta: dict[str, object]) -> None:
+def _write_fields(body: Path, meta: dict[str, object], digest: str) -> None:
     """Write a copy's metadata again, under the purge registry (worker thread).
 
-    The body at ``body`` stays as it is. The directory is never made:
-    metadata without its body is no copy. The write is atomic, so a reader
-    sees the old metadata or the new; one that fails removes the old, so
-    no restart seeds fields a 304 has since replaced. A purge of the cache
-    meanwhile raises :class:`DirectoryPurgedError` (it waits for the
-    write, then deletes the copy).
+    The body at ``body`` stays as it is. Only metadata naming ``digest``
+    is replaced: any other is another client's copy on this cache_dir,
+    and none at all means the copy is gone (metadata without its body is
+    no copy, so the directory is never made either). The write is atomic,
+    so a reader sees the old metadata or the new; one that fails removes
+    the old, so no restart seeds fields a 304 has since replaced. A purge
+    of the cache meanwhile raises :class:`DirectoryPurgedError` (it waits
+    for the write, then deletes the copy).
     """
     meta_path = body.with_suffix(".json")
     held = ticket(body.parent.parent, body.parent)
 
     def write() -> None:
+        if _copy_digest(meta_path) != digest:
+            return
         try:
             _replace(meta_path, json.dumps(meta).encode())
         except OSError:
@@ -709,6 +816,35 @@ def _write_fields(body: Path, meta: dict[str, object]) -> None:
             raise
 
     run(held, write)
+
+
+def _drop_copy(root: Path, url: str, digest: str | None) -> None:
+    """Remove the copy for ``url``, under the purge registry (worker thread).
+
+    The metadata first, so no reader finds metadata without its body, then
+    the body: without its metadata no client can use it, and it is
+    megabytes. With ``digest``, only a copy whose metadata names it (any
+    other is another client's).
+    """
+    body, meta_path = _copy_paths(root, url)
+    held = ticket(root, body.parent)
+
+    def drop() -> None:
+        if digest is not None and _copy_digest(meta_path) != digest:
+            return
+        meta_path.unlink(missing_ok=True)
+        body.unlink(missing_ok=True)
+
+    run(held, drop)
+
+
+def _copy_digest(meta_path: Path) -> object:
+    """Return what a copy's metadata names as its SHA-256; None if unreadable."""
+    try:
+        meta = json.loads(meta_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return meta.get("sha256") if isinstance(meta, dict) else None
 
 
 def _read_copy(
