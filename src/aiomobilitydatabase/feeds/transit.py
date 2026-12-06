@@ -40,6 +40,7 @@ from ..models import (
 )
 from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
 from ._freshness import FreshnessCache, _etag, header_fields
+from ._realtime_sources import fetched, is_live, key_applies
 from ._redirects import get_withholding, network
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
@@ -99,7 +100,6 @@ from .rt import (
     fetch_feed_message,
     gtfs_time,
     indexed_trip_updates,
-    key_applies,
     resolve_trip_predictions,
     stated_copy_calls,
     stops_from_message,
@@ -2164,7 +2164,7 @@ class TransitFeedHandle:
         self._realtime_errors: dict[EntityType, MobilityFeedsError | None] = {
             entity_type: None
             for feed in self._rt_feeds
-            if feed.source_info is not None and feed.source_info.producer_url
+            if fetched(feed)
             for entity_type in feed.entity_types or ()
         }
         self._index = index
@@ -2251,6 +2251,10 @@ class TransitFeedHandle:
         Catalog API records, records converted from the public export (whose
         ``seasonal`` is always False: the export does not carry it), or
         feeds synthesized from caller URLs.
+
+        Only live siblings: a factory leaves out one the catalog marks
+        deprecated, inactive, in development or future, or redirects to a
+        replacement.
         """
         return self._rt_feeds
 
@@ -2341,6 +2345,9 @@ class TransitFeedHandle:
             raise WrongFeedTypeError(
                 f"Feed {feed_id} is {feed.data_type}; use get_gbfs_feed()"
             )
+        # Only siblings the catalog still maintains (see _realtime_sources):
+        # a realtime id that is itself retired still names its schedule.
+        rt_feeds = [rt for rt in rt_feeds if is_live(rt)]
         loaded = await cls._ensure_index(client, static_feed, on_progress)
         return cls(
             client,
@@ -2855,7 +2862,7 @@ class TransitFeedHandle:
         return [
             feed
             for feed in self.rt_feeds
-            if feed.entity_types and entity_type in feed.entity_types
+            if fetched(feed) and entity_type in (feed.entity_types or ())
         ]
 
     def _raises(self, err: MobilityFeedsError) -> bool:
@@ -2909,8 +2916,8 @@ class TransitFeedHandle:
         error: MobilityFeedsError | None = None
         for feed in self._rt_feeds_for(entity_type):
             source = feed.source_info
-            if source is None or not source.producer_url:
-                continue
+            # _rt_feeds_for yields only fetched siblings: each has a URL.
+            assert source is not None and source.producer_url
             url = source.producer_url
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn

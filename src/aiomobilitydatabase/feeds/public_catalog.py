@@ -37,6 +37,7 @@ from ._catalog_csv import (
 from ._documents import cached_document
 from ._extra import load_transit_handle
 from ._freshness import Fields, FreshnessCache, Stored, Validators
+from ._realtime_sources import is_live
 from ._urls import redact, require_caller_inputs
 from .exceptions import (
     FeedParseError,
@@ -556,8 +557,9 @@ class PublicCatalog:
         a realtime feed referencing several, that can differ from the
         catalog API's order, and so from the static feed
         :meth:`MobilityFeedsClient.get_transit_feed` picks. The handle
-        fetches every realtime feed whose ``feed_references`` name that
-        static feed, placing ``api_key`` as each feed's
+        fetches every live realtime feed (status unset or active, not
+        redirected) whose ``feed_references`` name that static feed,
+        placing ``api_key`` as each feed's
         ``authentication_type`` says.
 
         The schedule is the export's hosted copy of the latest dataset
@@ -1002,6 +1004,7 @@ def _transit_sources(
         for candidate in rows.by_id.values()
         if isinstance(candidate, PublicGtfsRtFeed)
         and static_feed.id in candidate.feed_references
+        and is_live(candidate)
     ]
     return static_feed, latest_url, rt_feeds
 

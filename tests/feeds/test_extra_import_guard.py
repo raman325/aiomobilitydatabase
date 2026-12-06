@@ -101,3 +101,14 @@ def test_transit_handle_resolves_to_transit_module_with_extra() -> None:
 
 def test_feed_url_problem_works_without_extra(feeds_without_extra: ModuleType) -> None:
     assert feeds_without_extra.feed_url_problem("https://example.com/gbfs.json") is None
+
+
+@pytest.mark.usefixtures("feeds_without_extra")
+def test_realtime_sources_import_without_extra() -> None:
+    # The fixture's __import__ refuses protobuf, so importing is the check.
+    from aiomobilitydatabase import GtfsRtFeed  # noqa: PLC0415
+
+    sources = importlib.import_module("aiomobilitydatabase.feeds._realtime_sources")
+    feed = GtfsRtFeed.from_dict({"id": "x", "data_type": "gtfs_rt"})
+    assert sources.is_live(feed) is True
+    assert sources.fetched(feed) is False
