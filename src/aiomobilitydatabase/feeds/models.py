@@ -401,16 +401,18 @@ class TripQuery:
     set of stops (``origin_stop_ids``, ``destination_stop_ids``: a
     station's platforms, say), exactly one form per end. With sets, every
     origin-destination pair is queried and the journeys merged: nearest
-    effective origin departure first, then earliest arrival, each run
-    (``trip_id`` and ``service_date``) once at its best journey. A row
-    with no ``service_date`` (a NEW trip realtime names no day for) is one
-    run with the other undated rows of its trip, never with a dated one;
-    a row with no ``trip_id`` has no identity and is never merged. Each
-    pair is cut to ``limit`` before the merge, so a loop trip serving one
-    pair twice can leave the result shorter than ``limit`` though more
-    runs exist (a larger ``limit`` returns them). An empty set asks for
-    nothing. A query whose sets give one pair answers
-    exactly as the single-id query.
+    effective origin departure first, then earliest arrival. One boarding
+    (a run -- ``trip_id`` and ``service_date`` -- at one origin call) that
+    reaches several destination stops is one row, its earliest arrival;
+    two boardings of one run (a loop trip calling at the origins twice)
+    are two rows, as in a single-id query. The origin call is the origin
+    stop and scheduled departure; a realtime-only call without a
+    scheduled time is named by its own predicted times. A row with no
+    ``service_date`` (a NEW trip realtime names no day for) merges only
+    with the other undated rows of its trip, never with a dated one; a
+    row with no ``trip_id`` has no identity and is never merged. An empty
+    set asks for nothing. A query whose sets give one pair answers exactly
+    as the single-id query.
 
     ``limit`` caps this query's result, nearest effective origin departure
     first; ``None`` means unlimited (only allowed with an explicit ``end``)

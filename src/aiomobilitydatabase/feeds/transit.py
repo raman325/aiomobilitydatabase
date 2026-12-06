@@ -1687,24 +1687,64 @@ def _trip_pairs(query: TripQuery) -> list[tuple[str, str]]:
     ]
 
 
+# A journey's boarding: its run (trip_id, service day), then its origin
+# call (stop, scheduled departure; else the call's own predicted departure
+# and arrival).
+_Boarding = tuple[
+    str, date | None, str, datetime | None, datetime | None, datetime | None
+]
+
+
+def _boarding(trip: UpcomingTrip) -> _Boarding:
+    """Return the run and origin call a journey boards at.
+
+    ``UpcomingTrip`` names no stop_sequence, so the call is its stop and
+    scheduled departure, which every scheduled journey has. A realtime-only
+    call without a ``scheduled_time`` has no schedule: its own predicted
+    departure and arrival name it, the same in every pair built from one
+    fetch (each pair reads the same call). A prediction applied to a
+    scheduled call never enters the key.
+    """
+    if trip.scheduled_departure is not None:
+        return (
+            trip.trip_id,
+            trip.service_date,
+            trip.origin_stop_id,
+            trip.scheduled_departure,
+            None,
+            None,
+        )
+    return (
+        trip.trip_id,
+        trip.service_date,
+        trip.origin_stop_id,
+        None,
+        trip.predicted_departure,
+        trip.origin_predicted_arrival,
+    )
+
+
 def _merged_pairs(
     found: Sequence[Sequence[UpcomingTrip]], limit: int | None, start: datetime
 ) -> list[UpcomingTrip]:
     """Merge a stop-set query's per-pair journeys into its one result.
 
     Nearest effective departure first, then earliest arrival (an unknown
-    arrival last), then the stops' ids; each run -- ``trip_id`` and
-    ``service_date`` -- kept once, at its first journey in that order; cut
-    to ``limit``. An undated row (a NEW trip realtime names no day for) is
-    one run with its trip's other undated rows, never with a dated row of
-    its trip_id, so neither hides the other. A row without a trip_id has
-    no identity to merge on (as in ``_extra_trips``): each is kept.
+    arrival last), then the stops' ids; each boarding (see
+    :func:`_boarding`) kept once, at its first journey in that order --
+    one boarding reaching two destination stops is one row, its earliest
+    arrival; cut to ``limit``. Two boardings of one run (a loop trip
+    calling at the origins twice) are two journeys, as in a one-pair
+    query. An undated row (a NEW trip realtime names no day for) is one
+    run with its trip's other undated rows, never with a dated row of its
+    trip_id, so neither hides the other. A row without a trip_id has no
+    identity to merge on (as in ``_extra_trips``): each is kept.
 
-    Each pair's rows were already cut to ``limit``. While they are
-    distinct runs that loses nothing: a run past one pair's cut has
-    ``limit`` other runs before it in that pair alone. A loop trip serving
-    a pair twice takes two of its rows, so the result can be shorter than
-    ``limit`` though more runs exist; never out of order.
+    Each pair's rows were already cut to ``limit``, which loses nothing: a
+    pair has one row per boarding (a scheduled trip's first call at the
+    destination after the origin call, a realtime-only trip's next one),
+    so a boarding past one pair's cut has ``limit`` other boardings before
+    it in that pair alone.
     """
 
     def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
@@ -1718,11 +1758,11 @@ def _merged_pairs(
         )
 
     kept: list[UpcomingTrip] = []
-    seen: set[tuple[str, date | None]] = set()
+    seen: set[_Boarding] = set()
     for trip in sorted((trip for rows in found for trip in rows), key=order):
-        run = (trip.trip_id, trip.service_date)
-        if not trip.trip_id or run not in seen:
-            seen.add(run)
+        boarding = _boarding(trip)
+        if not trip.trip_id or boarding not in seen:
+            seen.add(boarding)
             kept.append(trip)
     return kept[:limit]
 

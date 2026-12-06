@@ -93,13 +93,18 @@ async def test_a_run_reaching_either_destination_is_kept_once_at_its_earliest_ar
     ]
 
 
-async def test_a_run_boarding_at_either_origin_is_kept_once_at_its_earliest_departure(
+async def test_a_run_boarding_at_two_origins_is_two_journeys(
     handle: TransitFeedHandle,
 ) -> None:
+    """Two origin calls are two boardings, kept as two single-id queries
+    would show them, earliest departure first."""
     [trips] = await handle.get_upcoming_trips(
         [TripQuery(origin_stop_ids=["S2", "S1"], destination_stop_id="S3")], **WINDOW
     )
-    assert [(trip.trip_id, trip.origin_stop_id) for trip in trips] == [("T1", "S1")]
+    assert [(trip.trip_id, trip.origin_stop_id) for trip in trips] == [
+        ("T1", "S1"),
+        ("T1", "S2"),
+    ]
 
 
 async def test_an_empty_set_asks_for_nothing(handle: TransitFeedHandle) -> None:
@@ -126,37 +131,91 @@ async def test_merged_pairs_orders_dedupes_and_cuts(handle: TransitFeedHandle) -
         )
 
     early = at("A", 10, 30)
-    same_run_later = at("A", 20, 40, origin_stop_id="S2")
+    # The same boarding (run and origin call) reached through another pair:
+    # one row, the earliest arrival.
+    same_boarding_later = at("A", 10, 40, destination_stop_id="S2")
+    # Another boarding of the same run stays, as in a one-pair query.
+    other_boarding = at("A", 20, 40, origin_stop_id="S2")
     same_trip_next_day = at("A", 15, 35, service_date=date(2026, 7, 31))
     faster = at("B", 10, 25)
     later = at("C", 50, 60)
     merged = _merged_pairs(
-        [[early, same_run_later, later], [same_trip_next_day, faster]], 3, NOW
+        [[early, other_boarding, later], [same_boarding_later, same_trip_next_day]],
+        4,
+        NOW,
     )
-    assert merged == [faster, early, same_trip_next_day]
+    assert merged == [early, same_trip_next_day, other_boarding, later]
+    assert _merged_pairs([[same_boarding_later, faster], [early]], 2, NOW) == [
+        faster,
+        early,
+    ]
     assert _merged_pairs([[early], [later]], None, NOW) == [early, later]
     assert _merged_pairs([[early], [later]], 0, NOW) == []
+    # The origin call is its stop and scheduled departure: a boarding at
+    # another stop at the same time, or at the same stop at another time,
+    # is another boarding.
+    twin_stop = at("A", 10, 30, origin_stop_id="S2")
+    assert _merged_pairs([[early], [twin_stop]], None, NOW) == [early, twin_stop]
+    again_later = at("A", 25, 45)
+    assert _merged_pairs([[early, again_later], [same_boarding_later]], None, NOW) == [
+        early,
+        again_later,
+    ]
+
+    # Without a scheduled time (a realtime-only call), the call's own
+    # predicted times name it: the same in every pair built from one fetch.
+    def unscheduled(depart: int, arrive: int, **changes: object) -> UpcomingTrip:
+        return dataclasses.replace(
+            at("R", depart, arrive),
+            scheduled_departure=None,
+            scheduled_arrival=None,
+            predicted_departure=NOW + depart * minute,
+            predicted_arrival=NOW + arrive * minute,
+            **changes,
+        )
+
+    boarding = unscheduled(12, 30)
+    same_boarding_further = unscheduled(12, 40, destination_stop_id="S2")
+    next_boarding = unscheduled(22, 40)
+    other_stop = unscheduled(12, 30, origin_stop_id="S2")
+    assert _merged_pairs([[boarding], [other_stop]], None, NOW) == [
+        boarding,
+        other_stop,
+    ]
+    assert _merged_pairs(
+        [[boarding, next_boarding], [same_boarding_further]], None, NOW
+    ) == [boarding, next_boarding]
+    arrived_only = dataclasses.replace(
+        unscheduled(12, 30), predicted_departure=None, origin_predicted_arrival=NOW
+    )
+    arrived_later = dataclasses.replace(
+        arrived_only, origin_predicted_arrival=NOW + minute
+    )
+    assert _merged_pairs([[arrived_only], [arrived_later]], None, NOW) == [
+        arrived_only,
+        arrived_later,
+    ]
 
     # A run realtime names no day for (a NEW trip without start_date) is
     # still one run across pairs, but never the same run as a dated row of
     # its trip_id: neither merges into nor hides the other.
     undated = at("N", 12, 32, service_date=None)
-    undated_later = at("N", 14, 34, service_date=None, origin_stop_id="S2")
-    dated = at("N", 16, 36)
-    assert _merged_pairs([[undated, dated], [undated_later]], None, NOW) == [
+    undated_further = at("N", 12, 34, service_date=None, destination_stop_id="S2")
+    dated = at("N", 12, 36)
+    assert _merged_pairs([[undated, dated], [undated_further]], None, NOW) == [
         undated,
         dated,
     ]
-    assert _merged_pairs([[dated], [undated_later]], None, NOW) == [
-        undated_later,
+    assert _merged_pairs([[dated], [undated_further]], None, NOW) == [
+        undated_further,
         dated,
     ]
     # A trip without a trip_id has no identity: its rows never merge.
     anonymous = at("", 12, 32, service_date=None)
-    other_anonymous = at("", 14, 34, service_date=None, origin_stop_id="S2")
-    assert _merged_pairs([[anonymous], [other_anonymous]], None, NOW) == [
+    same_call_anonymous = at("", 12, 34, service_date=None, destination_stop_id="S2")
+    assert _merged_pairs([[anonymous], [same_call_anonymous]], None, NOW) == [
         anonymous,
-        other_anonymous,
+        same_call_anonymous,
     ]
 
     # An unknown arrival sorts after a known one; ties left after the times
@@ -218,8 +277,9 @@ def test_an_undated_new_trip_is_one_journey_across_pairs() -> None:
 def test_a_set_naming_one_pair_keeps_a_loop_trips_journeys_as_the_single_id_query() -> (
     None
 ):
-    """A loop trip serving a pair twice is two journeys on that pair, as in
-    the single-id query; a stop listed twice in a set is one stop."""
+    """A loop trip boarding at the origin twice is two journeys, as in the
+    single-id query, however many pairs the sets give; a stop listed twice
+    in a set is one stop."""
     descriptor = gtfs_realtime_pb2.TripDescriptor
     message = _descriptor_message(
         {
@@ -255,17 +315,22 @@ def test_a_set_naming_one_pair_keeps_a_loop_trips_journeys_as_the_single_id_quer
                     destination_stop_ids=["S1", "S1"],
                     limit=None,
                 ),
+                TripQuery("S0", destination_stop_ids=["S2", "S1"], limit=None),
             ],
             start=_EIGHT + timedelta(minutes=20),
             end=_EIGHT + timedelta(hours=1),
         )
 
-    single, sets, repeated = _run_feeds(_DIRECTED, body, [message])
+    single, sets, repeated, pairs = _run_feeds(_DIRECTED, body, [message])
     assert [
         (trip.trip_id, trip.effective_departure) for trip in single if trip.realtime
     ] == [("L", _at(30)), ("", _at(32)), ("L", _at(41))]
     assert sets == single
     assert repeated == single
+    # Two pairs: each boarding still once, both of them.
+    assert [
+        (trip.trip_id, trip.effective_departure) for trip in pairs if trip.realtime
+    ] == [("L", _at(30)), ("", _at(32)), ("L", _at(41))]
 
 
 def test_stop_sets_follow_a_detour_to_a_replacement_stop() -> None:
@@ -291,4 +356,40 @@ def test_stop_sets_follow_a_detour_to_a_replacement_stop() -> None:
     assert [(trip.trip_id, trip.destination_stop_id) for trip in single] == [
         ("T", "S3")
     ]
+    assert sets == single
+
+
+def test_a_one_pair_set_keeps_the_single_id_querys_order() -> None:
+    """Journeys leaving together keep the single-id query's order (by
+    trip) when the sets give one pair, not the merge's (by arrival)."""
+    descriptor = gtfs_realtime_pb2.TripDescriptor
+    message = _descriptor_message(
+        *(
+            {
+                "trip_id": trip_id,
+                "start_date": "20260730",
+                "relationship": descriptor.NEW,
+                "calls": [
+                    ("S0", None, _at(30), False),
+                    ("S1", _at(arrive), None, False),
+                ],
+            }
+            for trip_id, arrive in (("A", 50), ("B", 40))
+        )
+    )
+
+    async def body(handle: TransitFeedHandle) -> list[list[UpcomingTrip]]:
+        return await handle.get_upcoming_trips(
+            [
+                TripQuery("S0", "S1", limit=None),
+                TripQuery(
+                    origin_stop_ids=["S0"], destination_stop_ids=["S1"], limit=None
+                ),
+            ],
+            start=_EIGHT + timedelta(minutes=20),
+            end=_EIGHT + timedelta(hours=1),
+        )
+
+    single, sets = _run_feeds(_DIRECTED, body, [message])
+    assert [trip.trip_id for trip in single if trip.realtime] == ["A", "B"]
     assert sets == single
