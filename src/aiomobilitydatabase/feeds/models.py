@@ -1100,6 +1100,13 @@ class GbfsVehicle:
     ``rental_uris`` passes through the vehicle's deep-link table as
     provided (keys ``android``/``ios``/``web`` per the spec, any string
     key kept); None when the document omits it.
+
+    ``available_until`` (GBFS 2.3+) is when any rental of the vehicle must
+    be over; None when the document omits it or leaves it empty, which
+    GBFS reads as "available indefinitely". A value stated but unreadable
+    (no offset, so no instant; not a Datetime string at all) is None too,
+    and is then named in ``unreadable_fields``, so None alone keeps its
+    spec meaning.
     """
 
     id: str
@@ -1115,28 +1122,39 @@ class GbfsVehicle:
     home_station_id: str | None
     pricing_plan_id: str | None
     rental_uris: Mapping[str, str] | None
+    available_until: datetime | None = None
+    unreadable_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze the mapping field when given as a plain dict."""
         _freeze_mappings(self, "rental_uris")
 
-    @property
-    def is_available(self) -> bool | None:
-        """Whether GBFS lists the vehicle as rentable: neither reserved nor disabled.
+    def is_available(self, at: datetime) -> bool | None:
+        """Return whether GBFS lists the vehicle as rentable at the given instant.
 
-        False when either flag is True; None when neither is True but one
-        is unknown (GBFS requires both, but a feed can leave one out or
-        send a value this library can't read); True when both are False.
-        Docked or free-floating is ``station_id``'s to say.
+        False when it is reserved or disabled, or when its
+        ``available_until`` is at or before ``at`` (a rental would have to
+        be over before it began). Otherwise None when a flag is unknown
+        (GBFS requires both, but a feed can leave one out or send a value
+        this library can't read) or ``available_until`` is stated but
+        unreadable (it may have passed). True otherwise: neither flag set
+        and no deadline reached. Docked or free-floating is
+        ``station_id``'s to say.
 
-        This reads the vehicle's own flags only. GBFS 3.0 keeps
+        This reads the vehicle's own fields only. GBFS 3.0 keeps
         ``is_disabled`` False for a vehicle that is rentable but for the
         system being closed, and a docked vehicle is also subject to its
         station's ``is_renting``; neither is weighed here.
         """
         if self.is_reserved or self.is_disabled:
             return False
-        if self.is_reserved is None or self.is_disabled is None:
+        if self.available_until is not None and self.available_until <= at:
+            return False
+        if (
+            self.is_reserved is None
+            or self.is_disabled is None
+            or "available_until" in self.unreadable_fields
+        ):
             return None
         return True
 
