@@ -465,6 +465,16 @@ def _gated(
     return emit
 
 
+def _stop_if(stopped: Callable[[], bool]) -> None:
+    """Raise :class:`BuildCancelledError` once ``stopped()`` says so.
+
+    The acquisition's own checkpoints, raising what a build's raise: one
+    call each, so they add no branches to the steps they guard.
+    """
+    if stopped():
+        raise BuildCancelledError
+
+
 def _open_loaded(db_path: Path, dataset_id: str) -> _Loaded | None:
     """Open the cached index and its snapshot (worker thread); None: a miss.
 
@@ -2536,17 +2546,15 @@ class TransitFeedHandle:
             held = feed_ticket
             db_path = feed_dir / STATIC_DB_FILENAME
             if source.dataset_id is not None:
-                if stopped():
-                    # The handle closed while its catalog record or HEAD was
-                    # read: no cached index is opened only to be closed.
-                    raise BuildCancelledError
+                # The handle closed while its catalog record or HEAD was
+                # read: no cached index is opened only to be closed.
+                _stop_if(stopped)
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        if stopped():
-            # The handle closed while its catalog record, HEAD or cache was
-            # read: nothing is downloaded (converted like a stopped build).
-            raise BuildCancelledError
+        # The handle closed while its catalog record, HEAD or cache was
+        # read: nothing is downloaded (converted like a stopped build).
+        _stop_if(stopped)
 
         def halted() -> bool:
             # What stops a build (see _build_index) stops the transfer too.
@@ -2570,10 +2578,9 @@ class TransitFeedHandle:
                     partial(_sha256_of_file, zip_path), lambda _sha: None, scratch
                 )
                 dataset_id = f"sha256:{sha}"
-            if stopped():
-                # Closed during the transfer's end or the hash: no cached
-                # index is opened, nor a build started, only to be closed.
-                raise BuildCancelledError
+            # Closed during the transfer's end or the hash: no cached index
+            # is opened, nor a build started, only to be closed.
+            _stop_if(stopped)
             if (
                 dataset_id != source.dataset_id
                 and db_path is not None
@@ -2673,8 +2680,7 @@ class TransitFeedHandle:
             )
             try:
                 while True:
-                    if stopped():
-                        raise BuildCancelledError
+                    _stop_if(stopped)
                     chunk = await network(resp.content.read(1 << 16), source.url)
                     if not chunk:
                         break
