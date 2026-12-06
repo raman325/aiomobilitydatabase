@@ -260,6 +260,10 @@ class MobilityFeedsClient:
     ) -> TransitFeedHandle:
         """Resolve a GTFS or GTFS-RT feed ID into a TransitFeedHandle.
 
+        The handle fetches the live realtime siblings (status unset or
+        active, not redirected); a realtime id that is itself not live
+        still resolves its static feed.
+
         Realtime responses are reused only as the producer allows (its
         declared HTTP freshness, or a 304). ``rt_min_interval`` is an
         opt-in request budget for producers that declare no freshness at

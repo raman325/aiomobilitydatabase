@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from aiomobilitydatabase import GtfsRtFeed
+from aiomobilitydatabase import GtfsRtFeed, MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import MobilityFeedsClient
 from aiomobilitydatabase.feeds._catalog_csv import read_catalog
 from aiomobilitydatabase.feeds._realtime_sources import fetched, is_live
 from aiomobilitydatabase.feeds.models import PublicGtfsFeed, PublicGtfsRtFeed
-from aiomobilitydatabase.feeds.transit import TransitFeedHandle
+from aiomobilitydatabase.feeds.public_catalog import _transit_sources
+from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _DirectUrls
 
 from tests.feeds.fixtures import (
     GTFS_FEED,
@@ -50,6 +53,9 @@ def _api(**changes: Any) -> GtfsRtFeed:
             True,
             id="redirect-without-target",
         ),
+        pytest.param(
+            {"redirects": [{"target_id": ""}]}, True, id="redirect-with-empty-target"
+        ),
     ],
 )
 def test_live_is_active_or_unset_and_not_redirected(
@@ -64,6 +70,9 @@ def test_live_is_active_or_unset_and_not_redirected(
         pytest.param({}, True, id="active"),
         pytest.param({"status": ""}, True, id="no-status"),
         pytest.param({"status": "deprecated"}, False, id="deprecated"),
+        # A word this library doesn't know reads as None: no evidence the
+        # catalog stopped maintaining the feed.
+        pytest.param({"status": "retired"}, True, id="unknown-status"),
         pytest.param({"redirect.id": "mdb-22"}, False, id="redirected"),
     ],
 )
@@ -181,8 +190,8 @@ async def test_a_public_handle_drops_siblings_that_are_not_live(
 async def test_the_handle_itself_never_fetches_a_sibling_that_is_not_live(
     mock_api: MockApi,
 ) -> None:
-    # Handed one directly, past the factories' filter: its layers are not
-    # the handle's, and no query requests it.
+    # Handed one directly, past PublicCatalog's filter: the handle's own
+    # factory leaves it out too, and no query requests it.
     static = {**GTFS_ROW, "urls.latest": mock_api.url(LATEST_PATH)}
     retired = {
         **GTFS_RT_ROW,
@@ -210,10 +219,114 @@ async def test_the_handle_itself_never_fetches_a_sibling_that_is_not_live(
             api_key="secret",
         )
         try:
-            assert [feed.id for feed in handle.rt_feeds] == ["mdb-20"]
+            assert handle.rt_feeds == ()
             assert dict(handle.realtime_errors) == {}
             assert await handle.get_alerts() == []
             assert await handle.get_vehicles() == []
+            assert not [r for r in mock_api.requests if r.path == "/rt/old"]
+        finally:
+            handle.close()
+
+
+async def test_the_handle_never_fetches_a_source_it_cannot_fetch(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    # Live, so kept in rt_feeds, but one has no producer_url and the other
+    # declares no entity types: neither is a layer, and no query requests it.
+    no_url = copy.deepcopy(GTFS_RT_FEED)
+    no_url["id"] = "mdb-201"
+    no_url["source_info"] = {**no_url["source_info"], "producer_url": None}
+    _mock_catalog(mock_api, no_url, _sibling("mdb-202", "/rt/untyped", entity_types=[]))
+    handle = await feeds_client.get_transit_feed("mdb-100", api_key="secret")
+    try:
+        assert [feed.id for feed in handle.rt_feeds] == ["mdb-201", "mdb-202"]
+        assert dict(handle.realtime_errors) == {}
+        assert await handle.get_alerts() == []
+        assert await handle.get_vehicles() == []
+        assert not [r for r in mock_api.requests if r.path.startswith("/rt/")]
+    finally:
+        handle.close()
+
+
+async def test_a_public_realtime_id_that_is_not_live_still_resolves_its_schedule(
+    mock_api: MockApi,
+) -> None:
+    static = {**GTFS_ROW, "urls.latest": mock_api.url(LATEST_PATH)}
+    retired = {
+        **GTFS_RT_ROW,
+        "id": "mdb-21",
+        "static_reference": "mdb-10",
+        "status": "deprecated",
+    }
+    mock_api.get(CSV_PATH, body=export(static, retired), content_type="text/csv")
+    mock_api.head(LATEST_PATH, headers={"ETag": '"d1"'})
+    mock_api.get(
+        LATEST_PATH,
+        body=build_gtfs_zip_bytes(),
+        content_type="application/zip",
+        headers={"ETag": '"d1"'},
+    )
+    async with MobilityFeedsClient(public_catalog_url=mock_api.url(CSV_PATH)) as client:
+        handle = await client.public_catalog.get_transit_feed("mdb-21")
+        try:
+            assert handle.static_feed_id == "mdb-10"
+            assert handle.rt_feeds == ()
+        finally:
+            handle.close()
+
+
+async def test_a_public_realtime_id_that_is_not_live_names_its_missing_schedule(
+    mock_api: MockApi,
+) -> None:
+    retired = {
+        **GTFS_RT_ROW,
+        "id": "mdb-21",
+        "static_reference": "mdb-10",
+        "status": "deprecated",
+    }
+    mock_api.get(CSV_PATH, body=export(retired), content_type="text/csv")
+    async with MobilityFeedsClient(public_catalog_url=mock_api.url(CSV_PATH)) as client:
+        with pytest.raises(
+            MobilityDatabaseNotFoundError,
+            match=r"^Feed mdb-10 \(referenced by mdb-21\) not found$",
+        ):
+            await client.public_catalog.get_transit_feed("mdb-21")
+
+
+def test_the_export_lookup_hands_on_only_live_siblings() -> None:
+    live = {**GTFS_RT_ROW, "id": "mdb-20", "static_reference": "mdb-10"}
+    retired = {**live, "id": "mdb-21", "status": "deprecated"}
+    moved = {**live, "id": "mdb-22", "redirect.id": "mdb-20"}
+    found = _transit_sources(
+        read_catalog(export(GTFS_ROW, live, retired, moved)), "mdb-10"
+    )
+    assert not isinstance(found, Exception)
+    _static, _latest, rt_feeds = found
+    assert [feed.id for feed in rt_feeds] == ["mdb-20"]
+
+
+async def test_a_handle_given_a_sibling_that_is_not_live_has_no_layer_for_it(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    # Constructed directly, past every factory's filter: the handle's own
+    # rule still leaves the sibling's layers out and never requests it.
+    zip_path = tmp_path / "feed.zip"
+    zip_path.write_bytes(build_gtfs_zip_bytes())
+    retired = with_base(
+        _sibling("mdb-201", "/rt/old", status="deprecated"), mock_api.url()
+    )
+    async with MobilityFeedsClient() as client:
+        handle = TransitFeedHandle(
+            client,
+            None,
+            [GtfsRtFeed.from_dict(retired)],
+            StaticIndex.build(zip_path, ":memory:", "ds", None),
+            "secret",
+            direct=_DirectUrls(static_url="https://e.com/g.zip", headers=None),
+        )
+        try:
+            assert dict(handle.realtime_errors) == {}
+            assert await handle.get_alerts() == []
             assert not [r for r in mock_api.requests if r.path == "/rt/old"]
         finally:
             handle.close()

@@ -2252,7 +2252,7 @@ class TransitFeedHandle:
         ``seasonal`` is always False: the export does not carry it), or
         feeds synthesized from caller URLs.
 
-        Only live siblings: a factory leaves out one the catalog marks
+        Only live siblings: every factory leaves out one the catalog marks
         deprecated, inactive, in development or future, or redirects to a
         replacement.
         """
@@ -2452,8 +2452,9 @@ class TransitFeedHandle:
         the feed's latest dataset. The export records no dataset ids, so the
         dataset is identified as for a direct URL (a HEAD's strong ETag,
         else the download's own ETag or sha256), under the catalog feed id
-        as cache key. ``rt_feeds`` are fetched with ``api_key`` placed as
-        each one's ``authentication_type`` says, as for a catalog handle.
+        as cache key. The live ones of ``rt_feeds`` (see :attr:`rt_feeds`)
+        are kept and fetched with ``api_key`` placed as each one's
+        ``authentication_type`` says, as for a catalog handle.
         """
         _require_interval(rt_min_interval)
         _require_http_url(latest_url, "hosted GTFS dataset URL")
@@ -2472,7 +2473,8 @@ class TransitFeedHandle:
         return cls(
             client,
             None,
-            [_public_rt_feed(feed) for feed in rt_feeds],
+            # Only live siblings, as every factory keeps (see _realtime_sources).
+            [_public_rt_feed(feed) for feed in rt_feeds if is_live(feed)],
             loaded.index,
             api_key,
             direct=direct,
