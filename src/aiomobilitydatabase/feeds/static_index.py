@@ -1177,6 +1177,60 @@ def _timepoint_exact(stored: int | None) -> bool | None:
     return None if stored is None else bool(stored)
 
 
+class BuildCancelledError(Exception):
+    """A build stopped because its ``cancelled`` check said so.
+
+    A plain Exception, outside ``_READ_ERRORS``: the CSV readers turn those
+    into FeedParseError, and a cancelled build is no parse problem.
+    """
+
+
+def _checkpointed(
+    progress: Callable[[int, int | None], None] | None,
+    cancelled: Callable[[], bool] | None,
+) -> Callable[[int, int | None], None] | None:
+    """Return ``progress`` with a cancellation check before each report.
+
+    The loaders report after each file and every ``_BATCH_SIZE`` rows within
+    one, so a cancelled build stops within a batch. None when neither is
+    given: the loaders then skip reporting entirely.
+    """
+    if cancelled is None:
+        return progress
+
+    def step(done: int, total: int | None) -> None:
+        if cancelled():
+            raise BuildCancelledError
+        if progress is not None:
+            progress(done, total)
+
+    return step
+
+
+def _stop_if_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    """Raise :class:`BuildCancelledError` once ``cancelled`` answers True."""
+    if cancelled is not None and cancelled():
+        raise BuildCancelledError
+
+
+def _install(
+    build_path: str, db_target: str, cancelled: Callable[[], bool] | None
+) -> None:
+    """Move a finished scratch file over ``db_target``: the last checkpoint.
+
+    A build cancelled at this point, or a rename that fails, removes the
+    scratch file and leaves ``db_target`` untouched. Kept out of ``build``
+    so its cleanup branches don't push ``build`` past ruff's branch and
+    statement limits.
+    """
+    try:
+        _stop_if_cancelled(cancelled)
+        Path(build_path).replace(db_target)
+    except (BuildCancelledError, OSError):
+        Path(build_path).unlink(missing_ok=True)
+        raise
+
+
 def _reporter(
     progress: Callable[[int, int | None], None] | None,
     fp: IO[bytes],
@@ -1484,6 +1538,8 @@ class StaticIndex:
         dataset_id: str,
         timezone_name: str | None,
         progress: Callable[[int, int | None], None] | None = None,
+        *,
+        cancelled: Callable[[], bool] | None = None,
     ) -> StaticIndex:
         """Parse the GTFS zip into a fresh database.
 
@@ -1495,12 +1551,18 @@ class StaticIndex:
         target never write into each other's file. ``progress``,
         when given, is called with ``(done_bytes, total_bytes)`` as each
         source file is parsed (``total_bytes`` may be ``None``).
+        ``cancelled``, when given, is asked before the zip is opened, before
+        each progress report, before the commit and before the rename; once
+        it answers True the build raises :class:`BuildCancelledError`, its
+        scratch file removed and ``db_target`` untouched.
 
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
         catalog's ``timezone_name`` is used only when agency.txt names no
         valid zone (absent file, blank cell, unknown name).
         """
+        _stop_if_cancelled(cancelled)
+        step = _checkpointed(progress, cancelled)
         with _open_zip(zip_path) as archive:
             names = set(archive.namelist())
             # Before the timezone: a zip whose files sit in a subfolder has
@@ -1528,7 +1590,7 @@ class StaticIndex:
             try:
                 conn = sqlite3.connect(build_path, check_same_thread=False)
                 conn.executescript(_SCHEMA)
-                cls._load_all(conn, archive, names, progress)
+                cls._load_all(conn, archive, names, step)
                 cls._store_first_departures(conn)
                 conn.executemany(
                     "INSERT INTO meta (key, value) VALUES (?, ?)",
@@ -1538,6 +1600,7 @@ class StaticIndex:
                         ("timezone", timezone_name),
                     ],
                 )
+                _stop_if_cancelled(cancelled)
                 # Single commit for the whole build: sqlite3's implicit-BEGIN
                 # semantics already wrap everything above in one transaction,
                 # so a mid-build commit would only risk leaving a partially
@@ -1552,11 +1615,7 @@ class StaticIndex:
         if in_memory:
             return cls(conn, dataset_id, timezone_name)
         conn.close()
-        try:
-            Path(build_path).replace(db_target)
-        except OSError:
-            Path(build_path).unlink(missing_ok=True)
-            raise
+        _install(build_path, db_target, cancelled)
         # Reopened by name: a concurrent build of the same target may have
         # replaced ours since the rename. Label the index with the dataset
         # the file actually holds, so it is never served as another (the
