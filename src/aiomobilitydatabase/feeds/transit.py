@@ -37,6 +37,7 @@ from ..models import (
     LatestDataset,
     SourceInfo,
 )
+from ._cache_dirs import Ticket, feed_dir_problem, run, ticket
 from ._freshness import FreshnessCache, _etag, header_fields
 from ._redirects import get_withholding, network
 from ._urls import (
@@ -235,6 +236,21 @@ def _sha256_of_file(path: Path) -> str:
         while chunk := fp.read(1 << 16):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _feed_dir(root: Path, key: str) -> tuple[Path, Ticket]:
+    """Check a feed key, take a write ticket and make its directory (worker thread).
+
+    The key is catalog or export data (or a generated ``url-`` hash): the
+    check refuses one that escapes ``root`` or names the export's
+    directory, as a data problem (FeedParseError), before anything is made.
+    """
+    if (problem := feed_dir_problem(root, key)) is not None:
+        raise FeedParseError(f"The feed id {problem}")
+    feed_dir = root / key
+    held = ticket(root, feed_dir)
+    run(held, lambda: feed_dir.mkdir(parents=True, exist_ok=True))
+    return feed_dir, held
 
 
 # Only these statuses carry a dataset (RFC 9110 section 15.3).
@@ -2217,20 +2233,12 @@ class TransitFeedHandle:
         """
         db_path: Path | None = None
         if client.cache_dir is not None:
-            feed_dir = client.cache_dir / source.cache_key
-            # The catalog cache_key is catalog DATA (the JSON response
-            # body's feed id), not a caller-supplied parameter -- same
-            # traversal class as purge_cache's feed_id, so it gets the
-            # identical resolve()+is_relative_to() containment check, but
-            # raises FeedParseError (a data problem) rather than ValueError
-            # (a caller problem). Must run BEFORE mkdir: mkdir(parents=True)
-            # would otherwise silently create the directory outside
-            # cache_dir first. (Direct-URL keys are generated fixed-length
-            # hashes and can never escape, but they flow through the same
-            # guard anyway.)
-            if not feed_dir.resolve().is_relative_to(client.cache_dir.resolve()):
-                raise FeedParseError("The feed id escapes the cache directory")
-            await asyncio.to_thread(feed_dir.mkdir, parents=True, exist_ok=True)
+            # The key is catalog DATA for catalog and export feeds: checked
+            # as purge_cache checks its feed_id, before mkdir could make
+            # anything outside cache_dir, all on one worker thread.
+            feed_dir, _held = await asyncio.to_thread(
+                _feed_dir, client.cache_dir, source.cache_key
+            )
             db_path = feed_dir / STATIC_DB_FILENAME
             if source.dataset_id is not None:
                 cached = await cls._open_cached(db_path, source.dataset_id)

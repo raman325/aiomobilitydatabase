@@ -1,0 +1,231 @@
+"""Directories under a client's ``cache_dir``: feed names and purges.
+
+Which names a feed may take, and who may write while a purge runs. A
+feed's static index lives in ``<cache_dir>/<key>``, the key a catalog
+feed id (catalog or export data) or a direct handle's ``url-<hash>``. One
+name is the library's own: :data:`EXPORT_DIR`, where the public catalog
+export is kept. :func:`feed_dir_problem` is the one check every feed key
+passes, before a build writes and before a purge deletes, so no feed can
+reach the export's directory, the cache root, or anything outside it.
+
+The registry is process-wide, keyed by resolved path folded as
+:func:`_folded` folds a name (see :func:`_key`): a consumer may build from
+one client and purge from another, under another spelling of the path.
+Every write under a cache root runs through :func:`run` holding a
+:class:`Ticket` for the root and the directory it writes in.
+:func:`purge` invalidates the tickets of what it deletes, waits until no
+write runs there (a build checks
+:meth:`Ticket.stale` between batches and stops early), then deletes. A
+write whose ticket a purge invalidated raises
+:class:`DirectoryPurgedError` instead of starting, or, when the purge
+came while it ran, hands its result to ``discard`` and raises.
+
+The registry covers writes, not reads: a purge doesn't wait for a handle's
+open index connection. On POSIX the file is unlinked under it and the
+handle keeps reading what it opened; on Windows deleting an open file
+fails, and the purge raises that ``PermissionError``. It keeps a few
+integers for each directory written or purged in the process, for the
+life of the process, since a generation must never restart under a held
+ticket; that is one entry per feed ever cached, not per request.
+
+Everything here touches the filesystem or blocks: call it on a worker
+thread, never on the event loop.
+"""
+
+from __future__ import annotations
+
+import shutil
+import threading
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+EXPORT_DIR = ".public-catalog"
+
+_NOT_A_CHILD = "escapes the cache directory: it does not name a direct child"
+_RESERVED = "is reserved: the public catalog export is kept there"
+
+
+def _folded(name: str) -> str:
+    """Return ``name`` as a case- and normalization-insensitive filesystem sees it.
+
+    NFKC then casefold covers case-insensitive and normalization-insensitive
+    filesystems (APFS, NTFS); NFKC is wider than the canonical forms they
+    fold, so it only ever refuses more. Trailing dots and spaces go because
+    Windows drops them from a name.
+    """
+    return unicodedata.normalize("NFKC", name).casefold().rstrip(". ")
+
+
+def feed_dir_problem(root: Path, key: str) -> str | None:
+    """Why ``key`` can't name a feed directory under ``root``; None if it can.
+
+    It must be a bare child name -- not absolute, no separator, no NUL --
+    that is no symlink and resolves to a direct child of ``root`` (not
+    ``root`` itself, where ``""`` and ``"."`` resolve, nor its parent, where
+    ``".."`` does), and not the export's directory under any spelling a
+    filesystem takes for that name. The text completes "feed id ...".
+    """
+    if "\x00" in key:
+        return _NOT_A_CHILD
+    candidate = Path(key)
+    if candidate.is_absolute() or candidate.name != key:
+        return _NOT_A_CHILD
+    if _folded(key) == EXPORT_DIR:
+        return _RESERVED
+    target = root / key
+    if target.is_symlink():
+        return _NOT_A_CHILD
+    resolved = target.resolve()
+    real_root = root.resolve()
+    if resolved == real_root or resolved.parent != real_root:
+        return _NOT_A_CHILD
+    return None
+
+
+class DirectoryPurgedError(Exception):
+    """A purge invalidated the ticket of a write under its directory."""
+
+
+@dataclass
+class _State:
+    generation: int = 0
+    workers: int = 0
+    purges: int = 0
+
+
+# One lock for the whole registry (an RLock: Ticket.stale may run inside a
+# wait_for predicate that already holds it). States are kept for the life
+# of the process (see the module docstring): one per directory, never per
+# request, and a generation must never restart under a held ticket.
+_changed = threading.Condition()
+_states: dict[Path, _State] = {}
+
+
+def _key(path: Path) -> Path:
+    """Return the registry key of a directory: its resolved path, folded.
+
+    ``Path.resolve()`` keeps the spelling it is given on a case-insensitive
+    filesystem (APFS, NTFS), where ``MDB-10`` and ``mdb-10`` are one
+    directory: folded, they are one entry. On a case-sensitive filesystem
+    two such directories share an entry, so a purge of one also waits for
+    and interrupts writes in the other: only ever safe.
+    """
+    return Path(_folded(str(path.resolve())))
+
+
+def _state(path: Path) -> _State:
+    """Return the registry entry for a key (caller holds ``_changed``)."""
+    state = _states.get(path)
+    if state is None:
+        state = _states[path] = _State()
+    return state
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """The directories one acquisition writes under (keys), with their generations."""
+
+    paths: tuple[Path, ...]
+    generations: tuple[int, ...]
+
+    def stale(self) -> bool:
+        """Whether a purge has invalidated this ticket since it was taken."""
+        with _changed:
+            return self._stale_locked()
+
+    def _stale_locked(self) -> bool:
+        return any(
+            _state(path).generation != generation
+            for path, generation in zip(self.paths, self.generations, strict=True)
+        )
+
+
+def ticket(*paths: Path) -> Ticket:
+    """Take a ticket for writing under ``paths``, waiting out a purge of any."""
+    keys = tuple(_key(path) for path in paths)
+    with _changed:
+        _changed.wait_for(lambda: not any(_state(key).purges for key in keys))
+        return Ticket(keys, tuple(_state(key).generation for key in keys))
+
+
+def run[T](
+    held: Ticket, work: Callable[[], T], discard: Callable[[T], None] | None = None
+) -> T:
+    """Run one write under ``held``: never while a purge of its directories runs.
+
+    Raises :class:`DirectoryPurgedError` without running ``work`` when a
+    purge invalidated the ticket. When one does while ``work`` runs (the
+    purge waits for it), the result goes to ``discard`` and the error is
+    raised: nothing written under a purged directory is handed on.
+    """
+    with _changed:
+        _changed.wait_for(lambda: not any(_state(path).purges for path in held.paths))
+        if held._stale_locked():
+            raise DirectoryPurgedError
+        for path in held.paths:
+            _state(path).workers += 1
+    try:
+        result = work()
+    finally:
+        with _changed:
+            for path in held.paths:
+                _state(path).workers -= 1
+            _changed.notify_all()
+    if held.stale():
+        if discard is not None:
+            discard(result)
+        raise DirectoryPurgedError
+    return result
+
+
+def purge(path: Path, remove: Callable[[], None]) -> None:
+    """Invalidate the tickets under ``path``, wait out its writes, ``remove()``."""
+    with _changed:
+        state = _state(_key(path))
+        state.generation += 1
+        state.purges += 1
+        _changed.notify_all()  # a build waiting on its stale() check wakes
+    try:
+        with _changed:
+            _changed.wait_for(lambda: state.workers == 0)
+        remove()
+    finally:
+        with _changed:
+            state.purges -= 1
+            _changed.notify_all()
+
+
+def purge_cache(root: Path, feed_id: str | None) -> None:
+    """Delete one feed's cached data, or everything under ``root`` when None.
+
+    The work behind :meth:`MobilityFeedsClient.purge_cache`, on a worker
+    thread. ``feed_id`` must pass :func:`feed_dir_problem` (ValueError
+    otherwise); one with nothing cached is a no-op, as is a ``root`` not
+    made yet. Purging everything deletes every directory under ``root``,
+    the export's included, and leaves symlinks and files alone.
+    """
+    if feed_id is not None:
+        if (problem := feed_dir_problem(root, feed_id)) is not None:
+            raise ValueError(f"feed_id {feed_id!r} {problem}")
+        target = root / feed_id
+        purge(target, lambda: _remove_tree(target))
+        return
+    if not root.exists():
+        return  # nothing cached yet: the directory is made on first use
+    purge(root, lambda: _remove_children(root))
+
+
+def _remove_tree(target: Path) -> None:
+    if target.exists():
+        shutil.rmtree(target)
+
+
+def _remove_children(root: Path) -> None:
+    # The directories the library made: never a symlink, which rmtree
+    # refuses (an OSError that left every later feed behind) and whose
+    # target isn't the cache's to delete.
+    for path in root.iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
