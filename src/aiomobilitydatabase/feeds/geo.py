@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import NamedTuple
 
+from ..models import BoundingBox
 from .models import FlexPolygon
 
 _EARTH_RADIUS_M = 6_371_000.0
@@ -35,6 +36,63 @@ class Circle:
     latitude: float
     longitude: float
     radius_m: float
+
+    def bounding_boxes(self) -> list[BoundingBox]:
+        """Return latitude/longitude boxes that together cover the circle.
+
+        For the catalog's ``dataset_latitudes``/``dataset_longitudes``
+        filters, one query per box. A feed's box meets the circle only if it
+        passes ``partially_enclosed`` or ``completely_enclosed`` (the API's
+        default) for a box: the first leaves out a feed box the query box
+        covers, the second one that crosses its edge. So query both and
+        merge; a feed found more than once is one feed.
+
+        Padded as :func:`in_circle`'s prefilter, so every point the circle
+        holds is in a box: one box, or two split at the antimeridian,
+        longitudes within [-180, 180]; latitudes clamped to [-90, 90], and
+        every longitude once the circle holds a pole. A circle that holds no
+        point has no box: a centre that isn't finite, a radius that is no
+        number or negative, a centre off the globe by more than the radius.
+        """
+        if not (
+            math.isfinite(self.latitude)
+            and math.isfinite(self.longitude)
+            and self.radius_m >= 0
+        ):
+            return []
+        padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
+        dlat_deg = padded_m / _M_PER_DEG_LAT
+        south = max(-90.0, self.latitude - dlat_deg)
+        north = min(90.0, self.latitude + dlat_deg)
+        if south > north:
+            return []
+
+        def box(west: float, east: float) -> BoundingBox:
+            return BoundingBox(
+                minimum_latitude=south,
+                maximum_latitude=north,
+                minimum_longitude=west,
+                maximum_longitude=east,
+            )
+
+        dlon_deg = _longitude_half_width(self.latitude, padded_m)
+        if dlon_deg is None:
+            return [box(-_HALF_TURN_DEG, _HALF_TURN_DEG)]
+        # A modulo that rounds up to 360 puts the centre at +180: still the
+        # antimeridian, and split below like any other.
+        centre = (self.longitude + _HALF_TURN_DEG) % _FULL_TURN_DEG - _HALF_TURN_DEG
+        west, east = centre - dlon_deg, centre + dlon_deg
+        if west < -_HALF_TURN_DEG:
+            return [
+                box(west + _FULL_TURN_DEG, _HALF_TURN_DEG),
+                box(-_HALF_TURN_DEG, east),
+            ]
+        if east > _HALF_TURN_DEG:
+            return [
+                box(west, _HALF_TURN_DEG),
+                box(-_HALF_TURN_DEG, east - _FULL_TURN_DEG),
+            ]
+        return [box(west, east)]
 
 
 def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
