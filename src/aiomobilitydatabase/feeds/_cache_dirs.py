@@ -179,7 +179,9 @@ def run[T](
     purge invalidated the ticket, at once, even while that purge still
     deletes. When one does while ``work`` runs (the purge waits for it),
     the result goes to ``discard`` and the error is raised: nothing
-    written under a purged directory is handed on.
+    written under a purged directory is handed on. The discard still
+    counts as the write, so the purge deletes only once it is done (an
+    index closed first, which Windows needs to delete its file).
 
     It never waits: a purge running under one of ``held``'s directories
     bumped its generation when it began, and :func:`ticket` waits out a
@@ -192,16 +194,16 @@ def run[T](
             _state(path).workers += 1
     try:
         result = work()
+        if held.stale():
+            if discard is not None:
+                discard(result)
+            raise DirectoryPurgedError
+        return result
     finally:
         with _changed:
             for path in held.paths:
                 _state(path).workers -= 1
             _changed.notify_all()
-    if held.stale():
-        if discard is not None:
-            discard(result)
-        raise DirectoryPurgedError
-    return result
 
 
 def purge(path: Path, remove: Callable[[], None]) -> None:

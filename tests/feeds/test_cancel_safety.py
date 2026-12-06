@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import shutil
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +19,7 @@ from aiomobilitydatabase.feeds import (
     StaticBuildProgress,
     StaticDataInterruptedError,
     _cache_dirs,
+    transit,
 )
 from aiomobilitydatabase.feeds.static_index import BuildCancelledError, StaticIndex
 from aiomobilitydatabase.feeds.transit import (
@@ -26,6 +28,7 @@ from aiomobilitydatabase.feeds.transit import (
     _Handoff,
     _Scratch,
     _Snapshot,
+    _worker,
 )
 
 from tests.feeds.fixtures import build_gtfs_zip_bytes
@@ -50,6 +53,17 @@ def _writers_in(db_target: str | Path) -> int:
     with _cache_dirs._changed:
         state = _cache_dirs._states.get(_cache_dirs._key(Path(db_target).parent))
         return 0 if state is None else state.workers
+
+
+def _logged_removals(monkeypatch: pytest.MonkeyPatch, log: list[str]) -> None:
+    """Log ``"removed"`` when a feed purge has deleted its directory."""
+    remove_tree = _cache_dirs._remove_tree
+
+    def logged(target: Path) -> None:
+        remove_tree(target)
+        log.append("removed")
+
+    monkeypatch.setattr(_cache_dirs, "_remove_tree", logged)
 
 
 def _purging(feed_dir: Path) -> bool:
@@ -119,16 +133,30 @@ class HeldBuild:
 
 
 class Closes:
-    """Every StaticIndex.close, recorded; ``event`` is set on each."""
+    """Every StaticIndex.close, recorded; ``event`` is set on each.
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    With a ``feed_dir``, ``writers`` records the registry writes running
+    there as each close ran, and ``log`` gets ``"closed"`` once it is done.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        feed_dir: Path | None = None,
+        log: list[str] | None = None,
+    ) -> None:
         self.closed: list[StaticIndex] = []
+        self.writers: list[int] = []
         self.event = threading.Event()
         close = StaticIndex.close
 
         def recorded(index: StaticIndex) -> None:
+            if feed_dir is not None:
+                self.writers.append(_writers_in(feed_dir / "static.db"))
             close(index)
             self.closed.append(index)
+            if log is not None:
+                log.append("closed")
             self.event.set()
 
         monkeypatch.setattr(StaticIndex, "close", recorded)
@@ -159,7 +187,7 @@ async def test_a_cancelled_open_closes_the_index_it_opened(
     url = mock_api.url(STATIC_PATH)
     async with MobilityFeedsClient(cache_dir=tmp_path) as client:
         (await client.get_transit_feed_from_urls(url)).close()
-        closes = Closes(monkeypatch)
+        closes = Closes(monkeypatch, tmp_path / _direct_cache_key(url))
         entered, release = threading.Event(), threading.Event()
         opened: list[StaticIndex | None] = []
         open_cached = StaticIndex.open_cached.__func__  # type: ignore[attr-defined]
@@ -184,6 +212,7 @@ async def test_a_cancelled_open_closes_the_index_it_opened(
     assert len(opened) == 1
     assert opened[0] is not None
     assert closes.closed == opened
+    assert closes.writers == [1]  # closed on its thread, inside the ticket
 
 
 async def test_no_progress_reaches_the_caller_after_a_cancelled_open(
@@ -311,16 +340,60 @@ def test_a_reader_starting_after_the_release_reads_nothing(tmp_path: Path) -> No
     assert ran == []
 
 
-def test_a_result_landed_before_its_awaiter_left_is_discarded_by_it() -> None:
+def test_a_result_landed_before_its_awaiter_left_is_discarded_off_the_loop() -> None:
     # The thread finished, but the awaiter was cancelled before it woke:
-    # leaving discards what landed, exactly once.
-    discarded: list[str] = []
-    handoff: _Handoff[str] = _Handoff(discarded.append)
+    # leaving discards what landed, exactly once, and not on the thread
+    # that left (the loop's), where a close would block it.
+    discarded: list[tuple[str, threading.Thread]] = []
+    done = threading.Event()
+
+    def discard(result: str) -> None:
+        discarded.append((result, threading.current_thread()))
+        done.set()
+
+    handoff: _Handoff[str] = _Handoff(discard)
     assert handoff.run(lambda: "index") == "index"
     assert discarded == []
     handoff.leave()
-    handoff.leave()
-    assert discarded == ["index"]
+    handoff.leave()  # nothing landed since: nothing more to discard
+    assert done.wait(10)
+    assert [result for result, _thread in discarded] == ["index"]
+    assert discarded[0][1] is not threading.current_thread()
+
+
+async def test_a_failing_leave_still_raises_the_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_leave(self: _Handoff[str]) -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(_Handoff, "leave", failing_leave)
+    entered, release = threading.Event(), threading.Event()
+
+    def work() -> str:
+        entered.set()
+        assert release.wait(10)
+        return "index"
+
+    caught: list[asyncio.CancelledError] = []
+
+    async def awaiting() -> str:
+        try:
+            return await _worker(work, lambda _result: None)
+        except asyncio.CancelledError as err:
+            caught.append(err)
+            raise
+
+    task = asyncio.create_task(awaiting())
+    assert await asyncio.to_thread(entered.wait, 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    await _workers_settled()
+    # The cancellation propagates; the failure stays visible as its context.
+    assert len(caught) == 1
+    assert isinstance(caught[0].__context__, RuntimeError)
 
 
 def test_gated_progress_drops_every_call_after_the_end() -> None:
@@ -398,7 +471,9 @@ async def test_a_purge_waits_for_an_open_and_closes_what_it_opened(
         MobilityFeedsClient(cache_dir=tmp_path) as purger,
     ):
         (await opener.get_transit_feed_from_urls(url)).close()
-        closes = Closes(monkeypatch)
+        log: list[str] = []
+        closes = Closes(monkeypatch, feed_dir, log)
+        _logged_removals(monkeypatch, log)
         entered, release = threading.Event(), threading.Event()
         writers: list[int] = []
         opened: list[StaticIndex | None] = []
@@ -432,6 +507,9 @@ async def test_a_purge_waits_for_an_open_and_closes_what_it_opened(
     assert len(opened) == 1
     assert opened[0] is not None
     assert closes.closed == opened
+    # Closed while still a registry write: the purge deleted only after.
+    assert closes.writers == [1]
+    assert log == ["closed", "removed"]
     assert not feed_dir.exists()
 
 
@@ -441,7 +519,9 @@ async def test_a_build_a_purge_overtook_is_closed(
     _serve(mock_api)
     url = mock_api.url(STATIC_PATH)
     feed_dir = tmp_path / _direct_cache_key(url)
-    closes = Closes(monkeypatch)
+    log: list[str] = []
+    closes = Closes(monkeypatch, feed_dir, log)
+    _logged_removals(monkeypatch, log)
     built: list[StaticIndex] = []
     finished, release = threading.Event(), threading.Event()
     build = StaticIndex.build.__func__  # type: ignore[attr-defined]
@@ -470,6 +550,9 @@ async def test_a_build_a_purge_overtook_is_closed(
         await purge
     assert len(built) == 1
     assert closes.closed == built
+    # Closed while still a registry write: the purge deleted only after.
+    assert closes.writers == [1]
+    assert log == ["closed", "removed"]
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -491,3 +574,174 @@ async def test_a_snapshot_that_fails_closes_its_index(
         with pytest.raises(RuntimeError, match="snapshot failed"):
             await client.get_transit_feed_from_urls(url)
     assert len(closes.closed) == 1
+
+
+class Removals:
+    """Every shutil.rmtree, logged as ``"removed"``; ``event`` is set on each."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, log: list[str]) -> None:
+        self.paths: list[str] = []
+        self.event = threading.Event()
+        rmtree = shutil.rmtree
+
+        def recorded(path: Any, *args: Any, **kwargs: Any) -> None:
+            rmtree(path, *args, **kwargs)
+            self.paths.append(str(path))
+            log.append("removed")
+            self.event.set()
+
+        monkeypatch.setattr(shutil, "rmtree", recorded)
+
+
+async def test_the_download_goes_only_after_an_abandoned_hash_finishes(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No ETag anywhere: the download is identified by its sha256.
+    mock_api.head(STATIC_PATH)
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    entered, release = threading.Event(), threading.Event()
+    log: list[str] = []
+    sha256_of_file = transit._sha256_of_file
+
+    def held_hash(path: Path) -> str:
+        entered.set()
+        assert release.wait(10)
+        digest = sha256_of_file(path)
+        log.append("hashed")
+        return digest
+
+    monkeypatch.setattr(transit, "_sha256_of_file", held_hash)
+    removals = Removals(monkeypatch, log)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(
+            client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        )
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert log == []  # the hash still reads the zip: nothing removed yet
+        release.set()
+        assert await asyncio.to_thread(removals.event.wait, 10)
+    assert log == ["hashed", "removed"]
+
+
+async def test_a_scratch_directory_made_after_a_cancel_is_removed(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The HEAD names a dataset nothing caches: on to the download.
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    entered, release = threading.Event(), threading.Event()
+    made: list[str] = []
+    mkdtemp = tempfile.mkdtemp
+
+    def held_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        entered.set()
+        assert release.wait(10)
+        path = mkdtemp(*args, **kwargs)
+        made.append(path)
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", held_mkdtemp)
+    log: list[str] = []
+    removals = Removals(monkeypatch, log)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(
+            client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        )
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await asyncio.to_thread(removals.event.wait, 10)
+    assert removals.paths == made
+    assert not await asyncio.to_thread(Path(made[0]).exists)
+
+
+class _File:
+    """A file the download writes, logging ``"closed"`` once closed."""
+
+    def __init__(self, fp: Any, log: list[str]) -> None:
+        self._fp = fp
+        self._log = log
+
+    def write(self, data: bytes) -> int:
+        return int(self._fp.write(data))
+
+    def close(self) -> None:
+        self._fp.close()
+        self._log.append("closed")
+
+
+async def test_a_zip_opened_after_a_cancel_is_closed_before_its_directory_goes(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    entered, release = threading.Event(), threading.Event()
+    log: list[str] = []
+    path_open = Path.open
+
+    def held_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name != "dataset.zip" or args[:1] != ("wb",):
+            return path_open(self, *args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return _File(path_open(self, *args, **kwargs), log)
+
+    monkeypatch.setattr(Path, "open", held_open)
+    removals = Removals(monkeypatch, log)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(
+            client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        )
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert log == []  # the open is still running: nothing removed yet
+        release.set()
+        assert await asyncio.to_thread(removals.event.wait, 10)
+    assert log == ["closed", "removed"]
+
+
+async def test_an_open_both_cancelled_and_purged_is_closed_once(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        (await opener.get_transit_feed_from_urls(url)).close()
+        closes = Closes(monkeypatch)
+        entered, release = threading.Event(), threading.Event()
+        opened: list[StaticIndex | None] = []
+        open_cached = StaticIndex.open_cached.__func__  # type: ignore[attr-defined]
+
+        def held_open(cls: type[StaticIndex], *args: Any) -> StaticIndex | None:
+            entered.set()
+            assert release.wait(10)
+            index = open_cached(cls, *args)
+            opened.append(index)
+            return index
+
+        monkeypatch.setattr(StaticIndex, "open_cached", classmethod(held_open))
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})  # straight to the cache
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+        assert await asyncio.to_thread(_purging, feed_dir)
+        release.set()
+        # Abandoned by its awaiter and overtaken by the purge: one close.
+        await purge
+    assert len(opened) == 1
+    assert opened[0] is not None
+    assert closes.closed == opened

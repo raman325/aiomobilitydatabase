@@ -185,6 +185,44 @@ def test_a_purge_waits_for_a_running_write_and_its_result_is_discarded(
     assert len(outcome) == 1
 
 
+def test_a_purged_write_is_discarded_before_the_purge_deletes(tmp_path: Path) -> None:
+    target = tmp_path / "mdb-1"
+    held = ticket(tmp_path, target)
+    started, release = threading.Event(), threading.Event()
+    log: list[str] = []
+
+    def write() -> str:
+        started.set()
+        assert release.wait(10)
+        return "index"
+
+    def discard(_result: str) -> None:
+        with _changed:
+            writing = _states[_key(target)].workers > 0
+        log.append("discarded while writing" if writing else "discarded after")
+
+    def writer() -> None:
+        with pytest.raises(DirectoryPurgedError):
+            run(held, write, discard)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert started.wait(10)
+    purger = threading.Thread(
+        target=purge, args=(target, lambda: log.append("removed"))
+    )
+    purger.start()
+    with _changed:
+        assert _changed.wait_for(held._stale_locked, timeout=10)
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    purger.join(10)
+    assert not purger.is_alive()
+    # Still counted as a write when discarded: the purge waited for it.
+    assert log == ["discarded while writing", "removed"]
+
+
 def test_a_stale_ticket_raises_at_once_while_its_purge_deletes(
     tmp_path: Path,
 ) -> None:

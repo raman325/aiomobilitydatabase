@@ -319,7 +319,8 @@ class _Handoff[T]:
     The thread and the awaiter both take the lock, so exactly one of them
     discards an abandoned result: the thread when it lands after the
     awaiter left, the awaiter when it leaves with the result already
-    there.
+    there -- on a thread of its own, since the awaiter is on the loop and
+    a discard (closing an index) blocks.
     """
 
     def __init__(self, discard: Callable[[T], None]) -> None:
@@ -340,18 +341,49 @@ class _Handoff[T]:
         return result
 
     def leave(self) -> None:
-        """Mark the awaiter gone (loop); discard a result already landed."""
+        """Mark the awaiter gone (loop); discard a result already landed.
+
+        The discard runs on a short-lived thread, off the loop. A discard
+        that fails there is reported by ``threading.excepthook``: nobody is
+        left to raise it to.
+        """
         with self._lock:
             self._left = True
             landed, self._landed = self._landed, []
         for result in landed:
-            self._discard(result)
+            threading.Thread(
+                target=self._discard,
+                args=(result,),
+                name="aiomobilitydatabase-discard",
+                daemon=True,
+            ).start()
+
+
+def _once[T](discard: Callable[[T], None]) -> Callable[[T], None]:
+    """Return ``discard`` run at most once, from whichever thread comes first.
+
+    A worker's one result can be abandoned twice -- by its awaiter leaving
+    and by a purge -- and is discarded only once.
+    """
+    lock = threading.Lock()
+    pending = [True]
+
+    def call(result: T) -> None:
+        with lock:
+            if not pending:
+                return
+            pending.clear()
+        discard(result)
+
+    return call
 
 
 async def _worker[T](
     work: Callable[[], T],
     discard: Callable[[T], None],
     scratch: _Scratch | None = None,
+    *,
+    held: Ticket | None = None,
 ) -> T:
     """Run ``work`` on a thread; a result its awaiter abandoned goes to ``discard``.
 
@@ -359,21 +391,36 @@ async def _worker[T](
     what the thread returns would be dropped unclosed. The awaiter waits
     with ``asyncio.wait``, which never cancels the thread's task (and,
     unlike ``shield``, logs nothing when the thread fails after the
-    awaiter left). An abandoned result is discarded by :class:`_Handoff`,
-    and a ``scratch`` directory the work reads is removed by the thread
-    when it is the last reader (:class:`_Scratch`): nothing is left for the
-    loop to do once the awaiter has gone, so a loop shutting down meanwhile
-    changes nothing.
+    awaiter left). An abandoned result is discarded by :class:`_Handoff`:
+    on the worker thread when it lands after the awaiter left, else on a
+    thread the leaving awaiter starts. The loop only starts that thread;
+    nothing it must still do can be lost to a loop shutting down meanwhile.
+
+    With ``held``, the work and any discard on its thread run as one write
+    under that purge ticket (:func:`run`), so a purge deletes only once an
+    abandoned or purged result is discarded. With ``scratch``, they run as
+    one reader of that directory, and the thread removes it when it is the
+    last reader (:class:`_Scratch`), after the discard: a file the work
+    opened there is closed before its directory goes.
     """
-    handoff: _Handoff[T] = _Handoff(discard)
-    job = work if scratch is None else scratch.reading(work)
-    future = asyncio.ensure_future(asyncio.to_thread(handoff.run, job))
+    once = _once(discard)
+    handoff: _Handoff[T] = _Handoff(once)
+    job: Callable[[], T] = partial(handoff.run, work)
+    if held is not None:
+        job = partial(run, held, job, once)
+    if scratch is not None:
+        job = scratch.reading(job)
+    future = asyncio.ensure_future(asyncio.to_thread(job))
     try:
         await asyncio.wait((future,))
-    except asyncio.CancelledError:
-        handoff.leave()
+    except asyncio.CancelledError as cancelled:
         future.add_done_callback(_retrieved)
-        raise
+        try:
+            handoff.leave()
+        finally:
+            # Not a bare raise: in a finally that re-raises what leave()
+            # raised, and the cancellation must propagate whatever it was.
+            raise cancelled
     return future.result()
 
 
@@ -2463,15 +2510,23 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        scratch = _Scratch(await asyncio.to_thread(tempfile.mkdtemp))
+        # A directory made after a cancel is removed by the thread that made it.
+        scratch = _Scratch(
+            await _worker(tempfile.mkdtemp, partial(shutil.rmtree, ignore_errors=True))
+        )
         try:
             zip_path = Path(scratch.path) / "dataset.zip"
-            etag = await cls._download_zip(client, source, zip_path, on_progress)
+            etag = await cls._download_zip(
+                client, source, zip_path, on_progress, scratch=scratch
+            )
             dataset_id = source.dataset_id
             if source.direct:
                 dataset_id = None if etag is None else f"etag:{etag}"
             if dataset_id is None:
-                sha = await asyncio.to_thread(_sha256_of_file, zip_path)
+                # A reader of the zip: removed only once the hash is done.
+                sha = await _worker(
+                    partial(_sha256_of_file, zip_path), lambda _sha: None, scratch
+                )
                 dataset_id = f"sha256:{sha}"
             if (
                 dataset_id != source.dataset_id
@@ -2492,8 +2547,8 @@ class TransitFeedHandle:
                 scratch=scratch,
             )
         finally:
-            # A build its awaiter left still reads the zip: its thread
-            # removes the directory once done (see _Scratch).
+            # A hash or build its awaiter left still reads the zip: its
+            # thread removes the directory once done (see _Scratch).
             if scratch.release():
                 await asyncio.to_thread(scratch.remove)
 
@@ -2507,11 +2562,9 @@ class TransitFeedHandle:
         directory's ticket: an index it opens is closed if its awaiter was
         cancelled or a purge came meanwhile.
         """
-
-        def work() -> _Loaded | None:
-            return run(held, partial(_open_loaded, db_path, dataset_id), _close_loaded)
-
-        return await _worker(work, _close_loaded)
+        return await _worker(
+            partial(_open_loaded, db_path, dataset_id), _close_loaded, held=held
+        )
 
     @staticmethod
     async def _download_zip(
@@ -2519,12 +2572,16 @@ class TransitFeedHandle:
         source: _StaticSource,
         zip_path: Path,
         on_progress: Callable[[StaticBuildProgress], None] | None,
+        *,
+        scratch: _Scratch,
     ) -> str | None:
         """Stream the dataset zip to disk, emitting download progress.
 
         Returns the response's strong ETag, if it carries one. Only a 200
         or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
-        left unfollowed raise :class:`SourceConnectionError`.
+        left unfollowed raise :class:`SourceConnectionError`. ``scratch``
+        holds ``zip_path``: a file opened there after a cancel is closed
+        before the directory is removed.
         """
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
@@ -2559,7 +2616,9 @@ class TransitFeedHandle:
             # means thousands of 64 KiB writes. Only the reads are network
             # steps (the boundary); a write's OSError and a raising
             # on_progress propagate as they are.
-            fp = await asyncio.to_thread(zip_path.open, "wb")
+            fp = await _worker(
+                lambda: zip_path.open("wb"), lambda opened: opened.close(), scratch
+            )
             try:
                 while chunk := await network(resp.content.read(1 << 16), source.url):
                     await asyncio.to_thread(fp.write, chunk)
@@ -2640,10 +2699,7 @@ class TransitFeedHandle:
                 index.close()
                 raise
 
-        def work() -> _Loaded:
-            return build() if held is None else run(held, build, _close_loaded)
-
-        return await _worker(work, _close_loaded, scratch)
+        return await _worker(build, _close_loaded, scratch, held=held)
 
     def _rt_feeds_for(self, entity_type: EntityType) -> list[GtfsRtFeed]:
         return [
