@@ -1120,6 +1120,26 @@ class GbfsVehicle:
         """Freeze the mapping field when given as a plain dict."""
         _freeze_mappings(self, "rental_uris")
 
+    @property
+    def is_available(self) -> bool | None:
+        """Whether GBFS lists the vehicle as rentable: neither reserved nor disabled.
+
+        False when either flag is True; None when neither is True but one
+        is unknown (GBFS requires both, but a feed can leave one out or
+        send a value this library can't read); True when both are False.
+        Docked or free-floating is ``station_id``'s to say.
+
+        This reads the vehicle's own flags only. GBFS 3.0 keeps
+        ``is_disabled`` False for a vehicle that is rentable but for the
+        system being closed, and a docked vehicle is also subject to its
+        station's ``is_renting``; neither is weighed here.
+        """
+        if self.is_reserved or self.is_disabled:
+            return False
+        if self.is_reserved is None or self.is_disabled is None:
+            return None
+        return True
+
 
 @dataclass(frozen=True)
 class FeedInfo:

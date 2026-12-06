@@ -2,6 +2,9 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
+from aiomobilitydatabase.feeds import GbfsVehicle
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.gbfs import _record_id
 from aiomobilitydatabase.feeds.geo import Circle
@@ -230,3 +233,38 @@ def test_only_strings_and_numbers_are_ids() -> None:
     assert [_record_id(value) for value in (False, True, {}, [], None, "")] == [
         None
     ] * 6
+
+
+@pytest.mark.parametrize(
+    ("is_reserved", "is_disabled", "available"),
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (None, True, False),
+        (True, None, False),
+        (None, False, None),
+        (False, None, None),
+        (None, None, None),
+    ],
+)
+def test_is_available_reads_both_flags(
+    is_reserved: bool | None, is_disabled: bool | None, available: bool | None
+) -> None:
+    vehicle = GbfsVehicle(
+        id="v1",
+        latitude=40.7,
+        longitude=-74.0,
+        is_reserved=is_reserved,
+        is_disabled=is_disabled,
+        vehicle_type_id=None,
+        current_range_m=None,
+        current_fuel_percent=None,
+        last_reported=None,
+        station_id=None,
+        home_station_id=None,
+        pricing_plan_id=None,
+        rental_uris=None,
+    )
+    assert vehicle.is_available is available
