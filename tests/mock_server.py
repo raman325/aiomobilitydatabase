@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json as jsonlib
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,6 +49,10 @@ class _MockResponse:
     # the server in an order aiohttp does not guarantee, so a script keyed
     # purely on arrival order can hand a retry the response meant for a peer.
     auth: str | None = None
+    # Answers the request itself, in place of the fields above: a test that
+    # must act while a request waits for its answer, or mid-body, holds it
+    # here on an asyncio.Event (the server runs on the test's loop).
+    respond: Callable[[web.Request], Awaitable[web.StreamResponse]] | None = None
 
 
 @dataclass
@@ -82,7 +87,7 @@ class MockApi:
         assert self.server is not None
         return str(self.server.make_url(path)).rstrip("/")
 
-    async def _handle(self, request: web.Request) -> web.Response:
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
         body_json: Any | None = None
         if request.can_read_body and request.content_type == "application/json":
             try:
@@ -117,6 +122,8 @@ class MockApi:
                 text=f"UNREGISTERED MOCK ROUTE: {request.method} {request.path}",
             )
         queue.remove(scripted)
+        if scripted.respond is not None:
+            return await scripted.respond(request)
         if scripted.payload is not None:
             return web.Response(
                 status=scripted.status,

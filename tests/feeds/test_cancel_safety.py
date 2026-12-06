@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from aiohttp import web
 
 from aiomobilitydatabase.feeds import (
     MobilityFeedsClient,
@@ -1056,3 +1057,164 @@ async def test_a_purge_during_a_catalog_refresh_build_still_raises(
         await refresh
     handle.close()
     assert [type(err) for err in held.raised] == [BuildCancelledError]
+
+
+def _held_answer(status: int) -> tuple[asyncio.Event, asyncio.Event, Any]:
+    """A response held until ``answer`` is set; ``arrived`` says it was asked."""
+    arrived, answer = asyncio.Event(), asyncio.Event()
+
+    async def respond(_request: web.Request) -> web.StreamResponse:
+        arrived.set()
+        await answer.wait()
+        return web.Response(status=status)
+
+    return arrived, answer, respond
+
+
+def _counted_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before: Callable[[int], Any] | None = None,
+    after: Callable[[int], Any] | None = None,
+) -> list[int]:
+    """Count the dataset body's reads, awaiting ``before(n)``/``after(n)``.
+
+    ``before(n)`` runs once read n is asked for, before it starts;
+    ``after(n)`` once it returned.
+    """
+    reads: list[int] = []
+    network = transit.network
+
+    async def counted(awaitable: Any, url: str) -> Any:
+        reads.append(len(reads) + 1)
+        if before is not None:
+            await before(len(reads))
+        chunk = await network(awaitable, url)
+        if after is not None:
+            await after(len(reads))
+        return chunk
+
+    monkeypatch.setattr(transit, "network", counted)
+    return reads
+
+
+BIG_BODY = bytes(4 << 20)  # 64 reads of 64 KiB: never parsed, only counted
+
+
+async def test_a_close_while_the_dataset_get_waits_returns_false_on_a_503(
+    mock_api: MockApi,
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        arrived, answer, respond = _held_answer(503)
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v2"'})
+        mock_api.get(STATIC_PATH, respond=respond)
+        refresh = asyncio.create_task(handle.refresh_static())
+        await arrived.wait()
+        handle.close()
+        answer.set()
+        assert await refresh is False
+
+
+async def test_a_close_while_the_catalog_record_is_read_returns_false_on_a_503(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    arrived, answer, respond = _held_answer(503)
+    mock_api.get("/v1/gtfs_feeds/mdb-100", respond=respond)
+    refresh = asyncio.create_task(handle.refresh_static())
+    await arrived.wait()
+    handle.close()
+    answer.set()
+    assert await refresh is False
+
+
+async def test_a_client_closed_mid_body_after_its_handle_returns_false(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        rest = asyncio.Event()
+
+        async def first_byte_only(request: web.Request) -> web.StreamResponse:
+            resp = web.StreamResponse(headers={"Content-Type": "application/zip"})
+            resp.content_length = len(BIG_BODY)
+            await resp.prepare(request)
+            await resp.write(BIG_BODY[:1])
+            await rest.wait()  # the client is gone by then
+            return resp
+
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v2"'})
+        mock_api.get(STATIC_PATH, respond=first_byte_only)
+
+        async def unload_before_the_second(n: int) -> None:
+            if n == 2:
+                # Home Assistant's unload order: the handle, then the
+                # client, landing past the transfer's own closed check.
+                handle.close()
+                await client.close()
+
+        reads = _counted_reads(monkeypatch, before=unload_before_the_second)
+        assert await handle.refresh_static() is False
+        rest.set()
+    assert reads == [1, 2]
+
+
+async def test_a_close_on_the_first_chunk_stops_the_transfer(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v2"'})
+        mock_api.get(
+            STATIC_PATH,
+            body=BIG_BODY,
+            content_type="application/zip",
+            headers={"ETag": '"v2"'},
+        )
+
+        async def close_after_the_first(n: int) -> None:
+            if n == 1:
+                handle.close()
+
+        reads = _counted_reads(monkeypatch, after=close_after_the_first)
+        assert await handle.refresh_static() is False
+    assert reads == [1]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a purge can't delete an open index there"
+)
+async def test_a_purge_mid_download_on_an_open_handle_still_raises(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        handle = await opener.get_transit_feed_from_urls(url)
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v2"'})
+        mock_api.get(
+            STATIC_PATH,
+            body=BIG_BODY,
+            content_type="application/zip",
+            headers={"ETag": '"v2"'},
+        )
+
+        async def purge_after_the_first(n: int) -> None:
+            if n == 1:
+                await purger.purge_cache(_direct_cache_key(url))
+
+        reads = _counted_reads(monkeypatch, after=purge_after_the_first)
+        # Interrupted by a purge, not by close(): the caller hears of it,
+        # and the rest of the body is never read.
+        with pytest.raises(StaticDataInterruptedError):
+            await handle.refresh_static()
+        handle.close()
+    assert reads == [1]

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
 
+from ..exceptions import MobilityDatabaseError
 from ..models import (
     DataType,
     EntityType,
@@ -2538,6 +2539,11 @@ class TransitFeedHandle:
             # The handle closed while its catalog record, HEAD or cache was
             # read: nothing is downloaded (converted like a stopped build).
             raise BuildCancelledError
+
+        def halted() -> bool:
+            # What stops a build (see _build_index) stops the transfer too.
+            return stopped() or (held is not None and held.stale())
+
         # A directory made after a cancel is removed, not left (see _worker).
         scratch = _Scratch(
             await _worker(tempfile.mkdtemp, partial(shutil.rmtree, ignore_errors=True))
@@ -2545,7 +2551,7 @@ class TransitFeedHandle:
         try:
             zip_path = Path(scratch.path) / "dataset.zip"
             etag = await cls._download_zip(
-                client, source, zip_path, on_progress, scratch=scratch
+                client, source, zip_path, on_progress, scratch=scratch, stopped=halted
             )
             dataset_id = source.dataset_id
             if source.direct:
@@ -2602,12 +2608,16 @@ class TransitFeedHandle:
         on_progress: Callable[[StaticBuildProgress], None] | None,
         *,
         scratch: _Scratch,
+        stopped: Callable[[], bool],
     ) -> str | None:
         """Stream the dataset zip to disk, emitting download progress.
 
         Returns the response's strong ETag, if it carries one. Only a 200
         or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
-        left unfollowed raise :class:`SourceConnectionError`. ``scratch``
+        left unfollowed raise :class:`SourceConnectionError`. Once
+        ``stopped()`` says so, the transfer stops before its next read and
+        raises :class:`BuildCancelledError`, as a build's checkpoint does;
+        a read already waiting ends as its socket timeout allows. ``scratch``
         holds ``zip_path``: a file whose open finishes after a cancel is
         closed on its thread before the directory is removed. One opened
         just before the cancel is closed by :meth:`_Handoff.leave`, which may
@@ -2650,7 +2660,12 @@ class TransitFeedHandle:
                 lambda: zip_path.open("wb"), lambda opened: opened.close(), scratch
             )
             try:
-                while chunk := await network(resp.content.read(1 << 16), source.url):
+                while True:
+                    if stopped():
+                        raise BuildCancelledError
+                    chunk = await network(resp.content.read(1 << 16), source.url)
+                    if not chunk:
+                        break
                     await asyncio.to_thread(fp.write, chunk)
                     done_bytes += len(chunk)
                     if on_progress is not None and (
@@ -4364,8 +4379,17 @@ class TransitFeedHandle:
         True if the index was rebuilt. Stale-while-revalidate: the old
         index keeps serving until the new one is ready, then swaps.
 
-        Returns False, publishing nothing, when the handle is closed
-        before or during the refresh.
+        A :meth:`close` before the new index is published makes the
+        refresh return False, publishing nothing: it stops before any
+        request when the handle is already closed, else before the
+        transfer's next read or at the build's next checkpoint, and no
+        library error after the close (a source's answer, the client
+        closed after the handle) is raised. A read already waiting on the
+        source when the close lands ends as the client's timeout allows. A
+        close landing after the publish leaves the result standing: the
+        refresh returns True, and the new index is the one the close
+        released. A purge of the feed's cache meanwhile, on an open handle,
+        raises :class:`StaticDataInterruptedError`.
 
         Safe to call concurrently with queries and with itself. Queries
         keep running against the old index while a new dataset downloads
@@ -4381,9 +4405,18 @@ class TransitFeedHandle:
                 # Closed while an earlier refresh held the lock: no request
                 # goes out for a handle (and perhaps a client) now closed.
                 return False
-            if self._direct is not None:
-                return await self._refresh_static_direct(self._direct)
-            return await self._refresh_static_catalog()
+            try:
+                if self._direct is not None:
+                    return await self._refresh_static_direct(self._direct)
+                return await self._refresh_static_catalog()
+            except MobilityDatabaseError:
+                # Closed meanwhile: whatever failed since (the stopped
+                # build, a source's answer, the client closed after the
+                # handle) is no longer the caller's concern. A purge or an
+                # outage on an open handle still raises.
+                if self._closing.is_set():
+                    return False
+                raise
 
     async def _refresh_static_catalog(self) -> bool:
         """Catalog strategy: compare the latest dataset ID against ours."""
@@ -4391,14 +4424,7 @@ class TransitFeedHandle:
         dataset = fresh.latest_dataset
         if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
             return False
-        try:
-            loaded = await self._ensure_index(
-                self._client, fresh, closing=self._closing
-            )
-        except StaticDataInterruptedError:
-            if self._closed:
-                return False
-            raise
+        loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
         return await self._swap_index(loaded, fresh)
 
     async def _refresh_static_direct(self, direct: _DirectUrls) -> bool:
@@ -4422,14 +4448,9 @@ class TransitFeedHandle:
             headers=direct.headers,
             direct=True,
         )
-        try:
-            loaded = await self._ensure_index_from_source(
-                self._client, source, closing=self._closing
-            )
-        except StaticDataInterruptedError:
-            if self._closed:
-                return False
-            raise
+        loaded = await self._ensure_index_from_source(
+            self._client, source, closing=self._closing
+        )
         if loaded.index.dataset_id == self._index.dataset_id:
             await asyncio.to_thread(loaded.index.close)
             return False
