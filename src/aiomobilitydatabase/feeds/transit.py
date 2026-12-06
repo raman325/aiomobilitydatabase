@@ -2436,7 +2436,11 @@ class TransitFeedHandle:
         *,
         closing: threading.Event | None = None,
     ) -> _Loaded:
-        """Catalog strategy: translate latest-dataset metadata to a source."""
+        """Catalog strategy: translate latest-dataset metadata to a source.
+
+        ``closing`` is passed on to the acquisition (see
+        :meth:`_ensure_index_from_source`).
+        """
         dataset = static_feed.latest_dataset
         if dataset is None or not dataset.id or not dataset.hosted_url:
             raise StaticDataUnavailableError("The feed has no hosted static dataset")
@@ -4484,6 +4488,8 @@ class TransitFeedHandle:
         try:
             async with self._guard.writer():
                 if self._closed:
+                    # Closed on the loop: a fresh connection no query has
+                    # used closes at once.
                     new_index.close()
                     return False
                 old_index = self._index
@@ -4508,6 +4514,8 @@ class TransitFeedHandle:
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
         except asyncio.CancelledError:
             if not published:
+                # Closed on the loop, as a cancel can't await: a fresh
+                # connection no query has used closes at once.
                 new_index.close()
             raise
         return True
