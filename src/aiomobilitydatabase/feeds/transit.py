@@ -468,8 +468,8 @@ def _gated(
 def _stop_if(stopped: Callable[[], bool]) -> None:
     """Raise :class:`BuildCancelledError` once ``stopped()`` says so.
 
-    The acquisition's own checkpoints, raising what a build's raise: one
-    call each, so they add no branches to the steps they guard.
+    As a build's checkpoint does: one call per checkpoint, so it adds no
+    branches to the steps it guards.
     """
     if stopped():
         raise BuildCancelledError
