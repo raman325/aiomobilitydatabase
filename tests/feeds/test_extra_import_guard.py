@@ -112,3 +112,10 @@ def test_realtime_sources_import_without_extra() -> None:
     feed = GtfsRtFeed.from_dict({"id": "x", "data_type": "gtfs_rt"})
     assert sources.is_live(feed) is True
     assert sources.fetched(feed) is False
+
+
+def test_takes_api_key_works_without_extra(feeds_without_extra: ModuleType) -> None:
+    from aiomobilitydatabase import GtfsRtFeed  # noqa: PLC0415
+
+    feed = GtfsRtFeed.from_dict({"id": "x", "data_type": "gtfs_rt"})
+    assert feeds_without_extra.takes_api_key(feed) is False

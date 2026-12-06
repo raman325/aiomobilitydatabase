@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from aiomobilitydatabase import GtfsRtFeed, MobilityDatabaseNotFoundError
-from aiomobilitydatabase.feeds import MobilityFeedsClient
+from aiomobilitydatabase.feeds import MobilityFeedsClient, takes_api_key
 from aiomobilitydatabase.feeds._catalog_csv import read_catalog
 from aiomobilitydatabase.feeds._realtime_sources import fetched, is_live
 from aiomobilitydatabase.feeds.models import PublicGtfsFeed, PublicGtfsRtFeed
@@ -330,3 +330,91 @@ async def test_a_handle_given_a_sibling_that_is_not_live_has_no_layer_for_it(
             assert not [r for r in mock_api.requests if r.path == "/rt/old"]
         finally:
             handle.close()
+
+
+def _source(**changes: Any) -> dict[str, Any]:
+    return {"source_info": {**GTFS_RT_FEED["source_info"], **changes}}
+
+
+TAKES_API_KEY_CASES = [
+    pytest.param({}, True, id="header"),
+    pytest.param(_source(authentication_type=1), True, id="query"),
+    pytest.param(_source(authentication_type=0), False, id="no-auth"),
+    pytest.param(_source(authentication_type=None), False, id="auth-unset"),
+    pytest.param(_source(api_key_parameter_name=None), False, id="no-name"),
+    pytest.param(_source(producer_url=None), False, id="no-url"),
+    pytest.param({"entity_types": []}, False, id="no-entity-types"),
+    pytest.param({"status": "deprecated"}, False, id="not-live"),
+    pytest.param({"redirects": [{"target_id": "mdb-201"}]}, False, id="redirected"),
+    pytest.param(_source(api_key_parameter_name="Host"), False, id="reserved-header"),
+    pytest.param(_source(api_key_parameter_name="x key"), False, id="no-header-name"),
+    pytest.param(
+        _source(authentication_type=1, api_key_parameter_name="k\ud800"),
+        False,
+        id="query-name-not-text",
+    ),
+]
+
+
+@pytest.mark.parametrize(("changes", "takes"), TAKES_API_KEY_CASES)
+def test_takes_api_key_follows_the_handle_s_rule(
+    changes: dict[str, Any], takes: bool
+) -> None:
+    assert takes_api_key(_api(**changes)) is takes
+
+
+@pytest.mark.parametrize(("changes", "takes"), TAKES_API_KEY_CASES)
+async def test_takes_api_key_agrees_with_what_a_handle_sends(
+    changes: dict[str, Any],
+    takes: bool,
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    tmp_path: Path,
+) -> None:
+    # The fetch path is the oracle: a key goes out exactly when the answer
+    # is True, for the same feed (producer_url pointed at the mock).
+    changes = copy.deepcopy(changes)
+    source = changes.setdefault("source_info", dict(GTFS_RT_FEED["source_info"]))
+    if source.get("producer_url", "") is not None:
+        source["producer_url"] = mock_api.url("/rt/all")
+    feed = _api(**changes)
+    assert takes_api_key(feed) is takes
+    zip_path = tmp_path / "feed.zip"
+    zip_path.write_bytes(build_gtfs_zip_bytes())
+    handle = TransitFeedHandle(
+        feeds_client,
+        None,
+        [feed],
+        StaticIndex.build(zip_path, ":memory:", "ds", None),
+        "secret",
+        direct=_DirectUrls(static_url="https://e.com/g.zip", headers=None),
+        skip_failed_realtime=True,
+    )
+    try:
+        mock_api.get("/rt/all", body=b"", content_type="application/x-protobuf")
+        await handle.get_vehicles()
+    finally:
+        handle.close()
+    sent = [
+        request
+        for request in mock_api.requests
+        if request.path == "/rt/all"
+        and "secret" in (*request.headers.values(), *request.query.values())
+    ]
+    assert bool(sent) is takes
+
+
+def test_takes_api_key_reads_export_feeds_too() -> None:
+    (feed,) = read_catalog(export(GTFS_RT_ROW)).by_id.values()
+    assert takes_api_key(feed) is True  # type: ignore[arg-type]
+    (keyless,) = read_catalog(
+        export({**GTFS_RT_ROW, "urls.authentication_type": "0"})
+    ).by_id.values()
+    assert takes_api_key(keyless) is False  # type: ignore[arg-type]
+
+
+def test_an_unknown_export_status_counts_as_live() -> None:
+    row = {**GTFS_RT_ROW, "status": "a status from a later export"}
+    (feed,) = read_catalog(export(row)).by_id.values()
+    assert feed.status is None
+    assert takes_api_key(feed) is True  # type: ignore[arg-type]
