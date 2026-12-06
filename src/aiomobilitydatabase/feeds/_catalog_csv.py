@@ -85,6 +85,7 @@ class CatalogRows:
     gbfs: tuple[PublicGbfsFeed, ...]
     by_id: Mapping[str, PublicFeed]
     gtfs_rt_listed: tuple[PublicGtfsRtFeed, ...]
+    gtfs_rt_by_static: Mapping[str, tuple[PublicGtfsRtFeed, ...]]
 
 
 def read_catalog(body: bytes) -> CatalogRows:
@@ -126,6 +127,11 @@ def read_catalog(body: bytes) -> CatalogRows:
         feeds[feed_id] = feed
         if isinstance(feed, PublicGtfsRtFeed) and _split(row, "entity_type"):
             listed.add(feed_id)
+    by_static: dict[str, list[PublicGtfsRtFeed]] = {}
+    for feed in feeds.values():  # the export's row order
+        if isinstance(feed, PublicGtfsRtFeed):
+            for static_id in dict.fromkeys(feed.feed_references):
+                by_static.setdefault(static_id, []).append(feed)
     ordered = sorted(feeds.values(), key=_order)
     return CatalogRows(
         gtfs=tuple(feed for feed in ordered if isinstance(feed, PublicGtfsFeed)),
@@ -135,6 +141,9 @@ def read_catalog(body: bytes) -> CatalogRows:
             feed
             for feed in ordered
             if isinstance(feed, PublicGtfsRtFeed) and feed.id in listed
+        ),
+        gtfs_rt_by_static=MappingProxyType(
+            {static_id: tuple(found) for static_id, found in by_static.items()}
         ),
     )
 

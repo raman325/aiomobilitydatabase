@@ -105,6 +105,14 @@ async def test_a_failed_open_keeps_no_rows_in_its_traceback(mock_api: MockApi) -
         (lambda c: c.get_gtfs_feed("mdb-404"), MobilityDatabaseNotFoundError),
         (lambda c: c.get_gtfs_rt_feed("mdb-404"), MobilityDatabaseNotFoundError),
         (lambda c: c.get_gbfs_feed("mdb-404"), MobilityDatabaseNotFoundError),
+        (
+            lambda c: c.get_gtfs_feed_gtfs_rt_feeds("mdb-404"),
+            MobilityDatabaseNotFoundError,
+        ),
+        (
+            lambda c: c.get_gtfs_feed_gtfs_rt_feeds("mdb-20"),
+            MobilityDatabaseNotFoundError,
+        ),
     ],
 )
 async def test_a_failed_lookup_keeps_no_rows_in_its_traceback(

@@ -539,6 +539,18 @@ class PublicCatalog:
         key = _require_id(feed_id)  # as the client's, before any request
         return _raised(_lookup(await self._rows(), key, PublicGbfsFeed, self._url))
 
+    @_typed
+    async def get_gtfs_feed_gtfs_rt_feeds(self, feed_id: str) -> list[PublicGtfsRtFeed]:
+        """Get the GTFS Realtime feeds referencing a GTFS feed.
+
+        As the API's: every realtime feed whose ``feed_references`` name
+        ``feed_id``, whatever its status or redirects, in the export's row
+        order (the API returns its database's). An id no GTFS feed has
+        raises :class:`MobilityDatabaseNotFoundError`.
+        """
+        key = _require_id(feed_id)  # as the client's, before any request
+        return _raised(_gtfs_rt_feeds_of(await self._rows(), key, self._url))
+
     async def get_transit_feed(
         self,
         feed_id: str,
@@ -941,6 +953,16 @@ def _lookup[F: PublicFeed](
     return feed
 
 
+def _gtfs_rt_feeds_of(
+    rows: CatalogRows, key: str, url: str
+) -> list[PublicGtfsRtFeed] | Exception:
+    """Return the realtime feeds referencing GTFS feed ``key``, or the error."""
+    found = _lookup(rows, key, PublicGtfsFeed, url)
+    if isinstance(found, Exception):
+        return found
+    return list(rows.gtfs_rt_by_static.get(key, ()))
+
+
 def _no_gbfs(url: str) -> FeedParseError:
     """Return the error for an export carrying no GBFS feeds at all.
 
@@ -997,14 +1019,12 @@ def _transit_sources(
     latest_url = static_feed.latest_url
     if latest_url is None:
         return StaticDataUnavailableError("The feed has no hosted static dataset")
-    # Mirrors the API's feed.gtfs_rt_feeds relationship, which does not
-    # drop rows without entity types (only the list endpoint does).
+    # The API's feed.gtfs_rt_feeds relationship (which keeps rows
+    # without entity types), live siblings only (see _realtime_sources).
     rt_feeds = [
         candidate
-        for candidate in rows.by_id.values()
-        if isinstance(candidate, PublicGtfsRtFeed)
-        and static_feed.id in candidate.feed_references
-        and is_live(candidate)
+        for candidate in rows.gtfs_rt_by_static.get(static_feed.id, ())
+        if is_live(candidate)
     ]
     return static_feed, latest_url, rt_feeds
 

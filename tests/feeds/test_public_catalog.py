@@ -912,3 +912,25 @@ async def test_a_text_filter_that_is_no_text_raises_before_any_request(
     with pytest.raises(ValueError, match="lone surrogate"):
         await getattr(public, method)(**{name: "bike\ud800"})
     assert mock_api.requests == []
+
+
+async def test_get_gtfs_feed_gtfs_rt_feeds_lists_every_referencing_feed(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    retired = {**GTFS_RT_ROW, "id": "mdb-21", "status": "deprecated"}
+    serve(mock_api, body=export(GTFS_ROW, GTFS_RT_ROW, retired, GBFS_ROW))
+    feeds = await public.get_gtfs_feed_gtfs_rt_feeds("mdb-10")
+    # Unfiltered, as the API's: a retired feed is listed too.
+    assert [feed.id for feed in feeds] == ["mdb-20", "mdb-21"]
+
+
+async def test_get_gtfs_feed_gtfs_rt_feeds_needs_a_gtfs_feed(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    serve(mock_api)
+    with pytest.raises(MobilityDatabaseNotFoundError):
+        await public.get_gtfs_feed_gtfs_rt_feeds("mdb-20")
+    with pytest.raises(MobilityDatabaseNotFoundError):
+        await public.get_gtfs_feed_gtfs_rt_feeds("mdb-404")
+    with pytest.raises(TypeError):
+        await public.get_gtfs_feed_gtfs_rt_feeds(10)  # type: ignore[arg-type]

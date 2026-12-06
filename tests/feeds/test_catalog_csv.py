@@ -507,3 +507,15 @@ def test_latest_url_defaults_to_none() -> None:
             if field.name != "latest_url"
         }
     )
+
+
+def test_realtime_feeds_are_indexed_by_the_static_feeds_they_reference() -> None:
+    first = {**GTFS_RT_ROW, "id": "mdb-20", "static_reference": "mdb-10|mdb-13"}
+    second = {**GTFS_RT_ROW, "id": "mdb-21", "static_reference": "mdb-10|mdb-10"}
+    rows = read_catalog(export(GTFS_ROW, second, first))
+    assert [feed.id for feed in rows.gtfs_rt_by_static["mdb-10"]] == [
+        "mdb-21",
+        "mdb-20",
+    ]
+    assert [feed.id for feed in rows.gtfs_rt_by_static["mdb-13"]] == ["mdb-20"]
+    assert "mdb-99" not in rows.gtfs_rt_by_static
