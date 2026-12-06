@@ -1,0 +1,294 @@
+"""TripQuery stop sets: station-to-station journeys."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import AsyncGenerator
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+from google.transit import gtfs_realtime_pb2
+
+from aiomobilitydatabase.feeds import MobilityFeedsClient, TripQuery, UpcomingTrip
+from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _merged_pairs
+
+from tests.feeds.fixtures import build_trip_query_gtfs_zip_bytes
+from tests.feeds.test_gtfs_rt_conformance import (
+    _DETOURABLE,
+    _DIRECTED,
+    _EIGHT,
+    _at,
+    _descriptor_message,
+    _detour,
+    _run_feeds,
+)
+from tests.mock_server import MockApi
+
+STATIC_PATH = "/direct/gtfs.zip"
+NOW = datetime(2026, 7, 30, 14, 45, tzinfo=UTC)  # Thursday 07:45 PDT
+WINDOW = {"start": NOW, "end": NOW + timedelta(hours=1)}
+
+
+@pytest.fixture
+async def handle(mock_api: MockApi) -> AsyncGenerator[TransitFeedHandle, None]:
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH,
+        body=build_trip_query_gtfs_zip_bytes(),
+        content_type="application/zip",
+    )
+    async with MobilityFeedsClient() as client:
+        opened = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        try:
+            yield opened
+        finally:
+            opened.close()
+
+
+def test_each_end_takes_exactly_one_form() -> None:
+    with pytest.raises(ValueError, match="origin_stop_id"):
+        TripQuery(destination_stop_id="S3")
+    with pytest.raises(ValueError, match="origin_stop_id"):
+        TripQuery("S1", "S3", origin_stop_ids=["S2"])
+    with pytest.raises(ValueError, match="destination_stop_id"):
+        TripQuery(origin_stop_ids=["S1"])
+    with pytest.raises(TypeError, match="destination_stop_ids"):
+        TripQuery("S1", destination_stop_ids="S3")
+    with pytest.raises(TypeError, match="origin_stop_ids"):
+        TripQuery(origin_stop_ids="S1", destination_stop_id="S3")
+    with pytest.raises(ValueError, match="limit"):
+        TripQuery("S1", "S3", limit=-1)
+
+
+def test_stop_sets_are_copied() -> None:
+    origins = ["S1"]
+    query = TripQuery(origin_stop_ids=origins, destination_stop_ids=("S3",))
+    origins.append("S2")
+    assert query.origin_stop_ids == ("S1",)
+    assert query.destination_stop_ids == ("S3",)
+
+
+async def test_one_pair_answers_as_the_single_id_query(
+    handle: TransitFeedHandle,
+) -> None:
+    single, sets = await handle.get_upcoming_trips(
+        [
+            TripQuery("S1", "S3"),
+            TripQuery(origin_stop_ids=["S1"], destination_stop_ids=["S3"]),
+        ],
+        **WINDOW,
+    )
+    assert sets == single
+    assert [trip.trip_id for trip in single] == ["T1"]
+
+
+async def test_a_run_reaching_either_destination_is_kept_once_at_its_earliest_arrival(
+    handle: TransitFeedHandle,
+) -> None:
+    [trips] = await handle.get_upcoming_trips(
+        [TripQuery("S1", destination_stop_ids=["S3", "S2"])], **WINDOW
+    )
+    assert [(trip.trip_id, trip.destination_stop_id) for trip in trips] == [
+        ("T1", "S2")
+    ]
+
+
+async def test_a_run_boarding_at_either_origin_is_kept_once_at_its_earliest_departure(
+    handle: TransitFeedHandle,
+) -> None:
+    [trips] = await handle.get_upcoming_trips(
+        [TripQuery(origin_stop_ids=["S2", "S1"], destination_stop_id="S3")], **WINDOW
+    )
+    assert [(trip.trip_id, trip.origin_stop_id) for trip in trips] == [("T1", "S1")]
+
+
+async def test_an_empty_set_asks_for_nothing(handle: TransitFeedHandle) -> None:
+    [trips] = await handle.get_upcoming_trips(
+        [TripQuery("S1", destination_stop_ids=[])], **WINDOW
+    )
+    assert trips == []
+
+
+async def test_merged_pairs_orders_dedupes_and_cuts(handle: TransitFeedHandle) -> None:
+    [[t1]] = await handle.get_upcoming_trips([TripQuery("S1", "S3")], **WINDOW)
+    minute = timedelta(minutes=1)
+
+    def at(trip_id: str, depart: int, arrive: int, **changes: object) -> UpcomingTrip:
+        return dataclasses.replace(
+            t1,
+            trip_id=trip_id,
+            scheduled_departure=NOW + depart * minute,
+            scheduled_arrival=NOW + arrive * minute,
+            predicted_departure=None,
+            predicted_arrival=None,
+            origin_predicted_arrival=None,
+            **changes,
+        )
+
+    early = at("A", 10, 30)
+    same_run_later = at("A", 20, 40, origin_stop_id="S2")
+    same_trip_next_day = at("A", 15, 35, service_date=date(2026, 7, 31))
+    faster = at("B", 10, 25)
+    later = at("C", 50, 60)
+    merged = _merged_pairs(
+        [[early, same_run_later, later], [same_trip_next_day, faster]], 3, NOW
+    )
+    assert merged == [faster, early, same_trip_next_day]
+    assert _merged_pairs([[early], [later]], None, NOW) == [early, later]
+    assert _merged_pairs([[early], [later]], 0, NOW) == []
+
+    # A run realtime names no day for (a NEW trip without start_date) is
+    # still one run across pairs, but never the same run as a dated row of
+    # its trip_id: neither merges into nor hides the other.
+    undated = at("N", 12, 32, service_date=None)
+    undated_later = at("N", 14, 34, service_date=None, origin_stop_id="S2")
+    dated = at("N", 16, 36)
+    assert _merged_pairs([[undated, dated], [undated_later]], None, NOW) == [
+        undated,
+        dated,
+    ]
+    assert _merged_pairs([[dated], [undated_later]], None, NOW) == [
+        undated_later,
+        dated,
+    ]
+    # A trip without a trip_id has no identity: its rows never merge.
+    anonymous = at("", 12, 32, service_date=None)
+    other_anonymous = at("", 14, 34, service_date=None, origin_stop_id="S2")
+    assert _merged_pairs([[anonymous], [other_anonymous]], None, NOW) == [
+        anonymous,
+        other_anonymous,
+    ]
+
+    # An unknown arrival sorts after a known one; ties left after the times
+    # go by the stops' ids, whatever order the sets listed them in.
+    untimed = dataclasses.replace(at("U", 10, 0), scheduled_arrival=None)
+    assert _merged_pairs([[untimed], [early]], None, NOW) == [early, untimed]
+    from_s2 = at("X", 10, 30, origin_stop_id="S2")
+    from_s1 = at("Y", 10, 30, origin_stop_id="S1")
+    assert _merged_pairs([[from_s2], [from_s1]], None, NOW) == [from_s1, from_s2]
+    to_s3 = at("X", 10, 30, destination_stop_id="S3")
+    to_s2 = at("Y", 10, 30, destination_stop_id="S2")
+    assert _merged_pairs([[to_s3], [to_s2]], None, NOW) == [to_s2, to_s3]
+
+
+def test_an_undated_new_trip_is_one_journey_across_pairs() -> None:
+    """A NEW trip without start_date (service_date None) reaching both
+    destinations is one run, kept at its earliest arrival; two trips
+    without a trip_id are two runs, each kept."""
+    descriptor = gtfs_realtime_pb2.TripDescriptor
+    message = _descriptor_message(
+        {
+            "trip_id": "N",
+            "relationship": descriptor.NEW,
+            "calls": [
+                ("S0", None, _at(30), False),
+                ("S1", _at(40), _at(41), False),
+                ("S2", _at(50), None, False),
+            ],
+        },
+        *(
+            {
+                "route_id": "R",
+                "relationship": descriptor.NEW,
+                "calls": [
+                    ("S0", None, _at(minutes), False),
+                    ("S2", _at(minutes + 20), None, False),
+                ],
+            }
+            for minutes in (31, 32)
+        ),
+    )
+
+    async def body(handle: TransitFeedHandle) -> list[UpcomingTrip]:
+        [trips] = await handle.get_upcoming_trips(
+            [TripQuery("S0", destination_stop_ids=["S2", "S1"], limit=None)],
+            start=_EIGHT,
+            end=_EIGHT + timedelta(hours=1),
+        )
+        return trips
+
+    trips = _run_feeds(_DIRECTED, body, [message])
+    assert [
+        (trip.trip_id, trip.service_date, trip.destination_stop_id)
+        for trip in trips
+        if trip.realtime
+    ] == [("N", None, "S1"), ("", None, "S2"), ("", None, "S2")]
+
+
+def test_a_set_naming_one_pair_keeps_a_loop_trips_journeys_as_the_single_id_query() -> (
+    None
+):
+    """A loop trip serving a pair twice is two journeys on that pair, as in
+    the single-id query; a stop listed twice in a set is one stop."""
+    descriptor = gtfs_realtime_pb2.TripDescriptor
+    message = _descriptor_message(
+        {
+            "trip_id": "L",
+            "start_date": "20260730",
+            "relationship": descriptor.NEW,
+            "calls": [
+                ("S0", None, _at(30), False),
+                ("S1", _at(35), _at(36), False),
+                ("S0", _at(40), _at(41), False),
+                ("S1", _at(45), None, False),
+            ],
+        },
+        {
+            "route_id": "R",
+            "relationship": descriptor.NEW,
+            "calls": [
+                ("S0", None, _at(32), False),
+                ("S1", _at(42), None, False),
+            ],
+        },
+    )
+
+    async def body(handle: TransitFeedHandle) -> list[list[UpcomingTrip]]:
+        return await handle.get_upcoming_trips(
+            [
+                TripQuery("S0", "S1", limit=None),
+                TripQuery(
+                    origin_stop_ids=["S0"], destination_stop_ids=["S1"], limit=None
+                ),
+                TripQuery(
+                    origin_stop_ids=["S0", "S0"],
+                    destination_stop_ids=["S1", "S1"],
+                    limit=None,
+                ),
+            ],
+            start=_EIGHT + timedelta(minutes=20),
+            end=_EIGHT + timedelta(hours=1),
+        )
+
+    single, sets, repeated = _run_feeds(_DIRECTED, body, [message])
+    assert [
+        (trip.trip_id, trip.effective_departure) for trip in single if trip.realtime
+    ] == [("L", _at(30)), ("", _at(32)), ("L", _at(41))]
+    assert sets == single
+    assert repeated == single
+
+
+def test_stop_sets_follow_a_detour_to_a_replacement_stop() -> None:
+    """A detoured run reaching a set's stop only through its replacement
+    stop is rebuilt for a query naming both ends by sets, as for one
+    naming them by id."""
+    message = _descriptor_message()
+    _detour(message, start=2, end=2, replacements=[("S3", 300)])
+
+    async def body(handle: TransitFeedHandle) -> list[list[UpcomingTrip]]:
+        # Each query alone: a batch reads realtime for all its queries' stops.
+        window = {
+            "start": _EIGHT - timedelta(minutes=30),
+            "end": _EIGHT + timedelta(hours=2),
+        }
+        [single] = await handle.get_upcoming_trips([TripQuery("S0", "S3")], **window)
+        [sets] = await handle.get_upcoming_trips(
+            [TripQuery(origin_stop_ids=["S0"], destination_stop_ids=["S3"])], **window
+        )
+        return [single, sets]
+
+    single, sets = _run_feeds(_DETOURABLE, body, [message])
+    assert [(trip.trip_id, trip.destination_stop_id) for trip in single] == [
+        ("T", "S3")
+    ]
+    assert sets == single

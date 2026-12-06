@@ -397,17 +397,50 @@ class ArrivalsQuery:
 class TripQuery:
     """One origin->destination request in a ``get_upcoming_trips`` batch.
 
+    Each end is one stop (``origin_stop_id``, ``destination_stop_id``) or a
+    set of stops (``origin_stop_ids``, ``destination_stop_ids``: a
+    station's platforms, say), exactly one form per end. With sets, every
+    origin-destination pair is queried and the journeys merged: nearest
+    effective origin departure first, then earliest arrival, each run
+    (``trip_id`` and ``service_date``) once at its best journey. A row
+    with no ``service_date`` (a NEW trip realtime names no day for) is one
+    run with the other undated rows of its trip, never with a dated one;
+    a row with no ``trip_id`` has no identity and is never merged. Each
+    pair is cut to ``limit`` before the merge, so a loop trip serving one
+    pair twice can leave the result shorter than ``limit`` though more
+    runs exist (a larger ``limit`` returns them). An empty set asks for
+    nothing. A query whose sets give one pair answers
+    exactly as the single-id query.
+
     ``limit`` caps this query's result, nearest effective origin departure
     first; ``None`` means unlimited (only allowed with an explicit ``end``)
     and zero asks for an empty result.
     """
 
-    origin_stop_id: str
-    destination_stop_id: str
+    origin_stop_id: str | None = None
+    destination_stop_id: str | None = None
     limit: int | None = 10
+    origin_stop_ids: Sequence[str] | None = None
+    destination_stop_ids: Sequence[str] | None = None
 
     def __post_init__(self) -> None:
-        """Reject a negative limit, which would slice rows off the end."""
+        """Check each end's form and the limit; copy the stop sets to tuples.
+
+        The copy is what makes the frozen query actually immutable, as in
+        :class:`ArrivalsQuery`.
+        """
+        for end in ("origin", "destination"):
+            one = getattr(self, f"{end}_stop_id")
+            many = getattr(self, f"{end}_stop_ids")
+            if isinstance(many, str):
+                raise TypeError(f"{end}_stop_ids must be a sequence of ids, not a str")
+            if (one is None) == (many is None):
+                raise ValueError(
+                    f"give exactly one of {end}_stop_id and {end}_stop_ids"
+                )
+            if many is not None:
+                object.__setattr__(self, f"{end}_stop_ids", tuple(many))
+        # A negative limit would slice rows off the end.
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit must be non-negative, got {self.limit}")
 

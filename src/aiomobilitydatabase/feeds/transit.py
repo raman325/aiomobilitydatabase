@@ -1668,6 +1668,65 @@ def _effective_trip_departure(trip: UpcomingTrip, fallback: datetime) -> datetim
     return trip.effective_departure or fallback
 
 
+def _trip_pairs(query: TripQuery) -> list[tuple[str, str]]:
+    """Every origin-destination pair a query asks for, each once, in order."""
+    origins = (
+        (query.origin_stop_id,)
+        if query.origin_stop_id is not None
+        else query.origin_stop_ids or ()
+    )
+    destinations = (
+        (query.destination_stop_id,)
+        if query.destination_stop_id is not None
+        else query.destination_stop_ids or ()
+    )
+    return [
+        (origin, destination)
+        for origin in dict.fromkeys(origins)
+        for destination in dict.fromkeys(destinations)
+    ]
+
+
+def _merged_pairs(
+    found: Sequence[Sequence[UpcomingTrip]], limit: int | None, start: datetime
+) -> list[UpcomingTrip]:
+    """Merge a stop-set query's per-pair journeys into its one result.
+
+    Nearest effective departure first, then earliest arrival (an unknown
+    arrival last), then the stops' ids; each run -- ``trip_id`` and
+    ``service_date`` -- kept once, at its first journey in that order; cut
+    to ``limit``. An undated row (a NEW trip realtime names no day for) is
+    one run with its trip's other undated rows, never with a dated row of
+    its trip_id, so neither hides the other. A row without a trip_id has
+    no identity to merge on (as in ``_extra_trips``): each is kept.
+
+    Each pair's rows were already cut to ``limit``. While they are
+    distinct runs that loses nothing: a run past one pair's cut has
+    ``limit`` other runs before it in that pair alone. A loop trip serving
+    a pair twice takes two of its rows, so the result can be shorter than
+    ``limit`` though more runs exist; never out of order.
+    """
+
+    def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
+        arrival = trip.predicted_arrival or trip.scheduled_arrival
+        return (
+            _effective_trip_departure(trip, start),
+            arrival is None,
+            arrival or start,
+            trip.origin_stop_id,
+            trip.destination_stop_id,
+        )
+
+    kept: list[UpcomingTrip] = []
+    seen: set[tuple[str, date | None]] = set()
+    for trip in sorted((trip for rows in found for trip in rows), key=order):
+        run = (trip.trip_id, trip.service_date)
+        if not trip.trip_id or run not in seen:
+            seen.add(run)
+            kept.append(trip)
+    return kept[:limit]
+
+
 # Open-ended queries read the schedule over a growing horizon: the first
 # span, then doubling. Two hours covers a daytime board in one pass.
 _INITIAL_HORIZON = timedelta(hours=2)
@@ -3977,6 +4036,10 @@ class TransitFeedHandle:
         copy's original allows no pickup or alights where it allows no
         drop-off. A replaced run's static schedule is not offered.
 
+        A query with stop sets reads each origin-destination pair and
+        merges them (see :class:`TripQuery`); ``is_first``/``is_last`` stay
+        those of each journey's own pair.
+
         Delay propagation follows :meth:`get_arrivals` exactly: an end with
         its own StopTimeUpdate is predicted at the events that update gives;
         an end without one takes the propagated or trip-level delay -- so
@@ -4051,7 +4114,8 @@ class TransitFeedHandle:
                 wanted_stops={
                     stop_id
                     for query in queries
-                    for stop_id in (query.origin_stop_id, query.destination_stop_id)
+                    for pair in _trip_pairs(query)
+                    for stop_id in pair
                 },
                 window=(start - grace, end),
             )
@@ -4065,65 +4129,110 @@ class TransitFeedHandle:
             memo = _PredictionMemo()
             results: list[list[UpcomingTrip]] = []
             for query in queries:
-                rows: list[UpcomingTrip] = []
-                # The last origin departure any scheduled journey between the
-                # pair can have; None means none can ever occur, leaving one
-                # pass for journeys on realtime-only trips.
-                ceiling = await self._index_read(
-                    self._index.journeys_ceiling,
-                    query.origin_stop_id,
-                    query.destination_stop_id,
-                )
-                scheduled: dict[_RowKey, ScheduledTrip] = {
-                    _journey_key(trip): trip
-                    for trip in await self._index_read(
-                        self._index.instance_trips,
-                        addressed,
-                        query.origin_stop_id,
-                        query.destination_stop_id,
-                    )
-                    if trip.departure >= start - grace
-                    and (end is None or trip.departure <= end)
-                }
-                read_from = start - grace
-                for horizon, final in _horizons(start, end, ceiling):
-                    # Read only the new slice of origin departures.
-                    if horizon >= read_from:
-                        for trip in await self._index_read(
-                            self._index.upcoming_trips,
-                            query.origin_stop_id,
-                            query.destination_stop_id,
-                            read_from,
-                            horizon - read_from,
-                            None,
-                        ):
-                            scheduled.setdefault(_journey_key(trip), trip)
-                    read_from = horizon
-                    rows = (
-                        await self._merged_trips(
-                            # Canonical order, as in get_arrivals.
-                            [scheduled[key] for key in sorted(scheduled)],
-                            query.origin_stop_id,
-                            query.destination_stop_id,
-                            start=start,
-                            end=end,
-                            updates=updates,
-                            stops_by_id=stops_by_id,
-                            rt_stops=rt_stops,
-                            routes_by_id=routes_by_id,
-                            vehicles=vehicles,
-                            alerts=alerts,
-                            memo=memo,
-                        )
-                    )[: query.limit]
-                    if final or _board_settles(
-                        [_effective_trip_departure(row, start) for row in rows],
+                found = [
+                    await self._pair_trips(
+                        origin,
+                        destination,
                         query.limit,
-                        horizon,
-                    ):
-                        break
-                results.append(rows)
+                        start=start,
+                        end=end,
+                        grace=grace,
+                        addressed=addressed,
+                        updates=updates,
+                        stops_by_id=stops_by_id,
+                        rt_stops=rt_stops,
+                        routes_by_id=routes_by_id,
+                        vehicles=vehicles,
+                        alerts=alerts,
+                        memo=memo,
+                    )
+                    for origin, destination in _trip_pairs(query)
+                ]
+                if len(found) == 1:
+                    results.append(found[0])
+                else:
+                    results.append(_merged_pairs(found, query.limit, start))
             return results
+
+    async def _pair_trips(
+        self,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        limit: int | None,
+        *,
+        start: datetime,
+        end: datetime | None,
+        grace: timedelta,
+        addressed: list[_TripInstance],
+        updates: TripUpdates,
+        stops_by_id: Mapping[str, Stop],
+        rt_stops: Mapping[str, Stop],
+        routes_by_id: Mapping[str, Route],
+        vehicles: _Vehicles,
+        alerts: _Alerts,
+        memo: _PredictionMemo,
+    ) -> list[UpcomingTrip]:
+        """One origin-destination pair's journeys, cut to ``limit``.
+
+        The body of one :class:`TripQuery`'s read (see
+        :meth:`get_upcoming_trips`); the caller holds the reader guard.
+        """
+        rows: list[UpcomingTrip] = []
+        # The last origin departure any scheduled journey between the pair
+        # can have; None means none can ever occur, leaving one pass for
+        # journeys on realtime-only trips.
+        ceiling = await self._index_read(
+            self._index.journeys_ceiling, origin_stop_id, destination_stop_id
+        )
+        scheduled: dict[_RowKey, ScheduledTrip] = {
+            _journey_key(trip): trip
+            for trip in await self._index_read(
+                self._index.instance_trips,
+                addressed,
+                origin_stop_id,
+                destination_stop_id,
+            )
+            if trip.departure >= start - grace
+            and (end is None or trip.departure <= end)
+        }
+        read_from = start - grace
+        for horizon, final in _horizons(start, end, ceiling):
+            # Read only the new slice of origin departures.
+            if horizon >= read_from:
+                for trip in await self._index_read(
+                    self._index.upcoming_trips,
+                    origin_stop_id,
+                    destination_stop_id,
+                    read_from,
+                    horizon - read_from,
+                    None,
+                ):
+                    scheduled.setdefault(_journey_key(trip), trip)
+            read_from = horizon
+            rows = (
+                await self._merged_trips(
+                    # Canonical order, as in get_arrivals.
+                    [scheduled[key] for key in sorted(scheduled)],
+                    origin_stop_id,
+                    destination_stop_id,
+                    start=start,
+                    end=end,
+                    updates=updates,
+                    stops_by_id=stops_by_id,
+                    rt_stops=rt_stops,
+                    routes_by_id=routes_by_id,
+                    vehicles=vehicles,
+                    alerts=alerts,
+                    memo=memo,
+                )
+            )[:limit]
+            if final or _board_settles(
+                [_effective_trip_departure(row, start) for row in rows],
+                limit,
+                horizon,
+            ):
+                break
+        return rows
 
     async def _merged_trips(
         self,
