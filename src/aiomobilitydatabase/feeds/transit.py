@@ -4486,17 +4486,19 @@ class TransitFeedHandle:
 
         A :meth:`close` before the new index is published makes the
         refresh return False, publishing nothing: it stops before any
-        request when the handle is already closed, else at once in a read
-        waiting on the source (the close aborts it, from any thread), before
-        the transfer's next read, or at the build's next checkpoint, and no
-        library error after the close (a source's answer, the client closed
-        after the handle) is raised. A close landing after the publish
-        leaves the result standing: the refresh returns True, and the new
-        index is the one the close released. A purge of the feed's cache
-        meanwhile, on an open handle, raises
-        :class:`StaticDataInterruptedError`: at the transfer's next read or
-        the build's next checkpoint (a read waiting on a stalled source
-        first ends with data or the client's read timeout).
+        request when the handle is already closed, else at once in a body
+        read waiting on the source (the close aborts it, from any thread),
+        before the transfer's next read, or at the build's next checkpoint,
+        and no library error after the close (a source's answer, the client
+        closed after the handle) is raised. A request still waiting for its
+        response ends with the answer or the request timeout, then returns
+        False. A close landing after the publish leaves the result
+        standing: the refresh returns True, and the new index is the one
+        the close released. A purge of the feed's cache meanwhile, on an
+        open handle, raises :class:`StaticDataInterruptedError` at the
+        transfer's next read or the build's next checkpoint (a read waiting
+        on a stalled source first ends with data, or raises
+        :class:`SourceConnectionError` at the client's read timeout).
 
         Safe to call concurrently with queries and with itself. Queries
         keep running against the old index while a new dataset downloads
@@ -4823,8 +4825,9 @@ class TransitFeedHandle:
         and never under a read. Any read asked for afterwards, by a query
         already running or a new one, raises ``sqlite3.ProgrammingError``.
 
-        A refresh running meanwhile stops: its build at its next
-        checkpoint, and it publishes nothing (it returns False).
+        A refresh running meanwhile stops and publishes nothing (it returns
+        False): a body read in progress is aborted, from any thread, and
+        its transfer or build stops at its next read or checkpoint.
         """
         self._closing.set()
         self._closed = True

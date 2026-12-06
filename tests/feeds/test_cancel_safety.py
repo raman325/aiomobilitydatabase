@@ -1304,10 +1304,12 @@ class _ResponseCloses:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.count = 0
+        self.threads: list[int] = []
         close = aiohttp.ClientResponse.close
 
         def counted(resp: aiohttp.ClientResponse) -> None:
             self.count += 1
+            self.threads.append(threading.get_ident())
             close(resp)
 
         monkeypatch.setattr(aiohttp.ClientResponse, "close", counted)
@@ -1375,9 +1377,14 @@ async def test_closing_the_handle_off_the_loop_ends_a_stalled_read(
     async with MobilityFeedsClient(request_timeout=60) as client:
         handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
         rest = asyncio.Event()
+        closes = _ResponseCloses(monkeypatch)
         refresh = await _stalled_refresh(mock_api, handle, monkeypatch, rest)
+        before = len(closes.threads)
         await asyncio.to_thread(handle.close)
         assert await asyncio.wait_for(refresh, 10) is False
+        # The abort ran on the loop's thread, not the closing one.
+        assert closes.threads[before:]
+        assert set(closes.threads[before:]) == {threading.get_ident()}
         rest.set()
 
 
