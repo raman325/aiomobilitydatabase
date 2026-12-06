@@ -507,6 +507,13 @@ class StopArrival:
     its route, direction and start resolve to; a plain trip without a
     date, the run its trip_id names at the alert feed's time. Every period
     is kept: :meth:`ServiceAlert.is_active` says which apply now.
+
+    ``service_date`` is the GTFS service day of the run the row belongs
+    to: past midnight a trip runs on the previous day's service (a 25:31
+    departure is the next clock day at 01:31), so it tells two runs of one
+    trip apart. A realtime-only trip's is the day of the run it is (the
+    run it replaces, a detoured or headway-based run's, or its own
+    TripDescriptor ``start_date``); None when realtime names no day.
     """
 
     stop_id: str
@@ -535,6 +542,7 @@ class StopArrival:
     trip_short_name: str | None
     block_id: str | None
     alerts: tuple[ServiceAlert, ...] = ()
+    service_date: date | None = None
 
     @property
     def effective_departure(self) -> datetime | None:
@@ -614,6 +622,13 @@ class UpcomingTrip:
     ``canceled`` marks a run realtime says will not operate, kept and
     ordered at its scheduled departure with no prediction and no vehicle,
     as on :class:`StopArrival`; it counts toward a query's ``limit``.
+
+    ``service_date`` is the GTFS service day of the run the journey
+    rides: past midnight a trip runs on the previous day's service (a 25:31
+    departure is the next clock day at 01:31), so it tells two runs of one
+    trip apart. A realtime-only trip's is the day of the run it is (the
+    run it replaces, a detoured or headway-based run's, or its own
+    TripDescriptor ``start_date``); None when realtime names no day.
     """
 
     trip_id: str
@@ -651,6 +666,7 @@ class UpcomingTrip:
     trip_short_name: str | None
     block_id: str | None
     alerts: tuple[ServiceAlert, ...] = ()
+    service_date: date | None = None
 
     @property
     def effective_departure(self) -> datetime | None:

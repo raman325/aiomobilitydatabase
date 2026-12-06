@@ -1558,6 +1558,7 @@ def _realtime_rows(
                     stop_headsign=call.stop_headsign,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=_realtime_run(trip)[1],
                     alerts=alerts.for_run(
                         _realtime_run(trip),
                         route_id=trip.route_id,
@@ -1646,6 +1647,7 @@ def _realtime_journeys(
                     is_last=False,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=_realtime_run(trip)[1],
                     alerts=alerts.for_run(
                         _realtime_run(trip),
                         route_id=trip.route_id,
@@ -1906,6 +1908,7 @@ def _scheduled_row(
         stop_headsign=dep.stop_headsign,
         trip_short_name=dep.trip_short_name,
         block_id=dep.block_id,
+        service_date=dep.service_date,
     )
 
 
@@ -3874,6 +3877,7 @@ class TransitFeedHandle:
                     stop_headsign=dep.stop_headsign,
                     trip_short_name=dep.trip_short_name,
                     block_id=dep.block_id,
+                    service_date=dep.service_date,
                     alerts=alerts.for_run(
                         _run_key(
                             (dep.source_trip_id, dep.start_secs), dep.service_date
@@ -4250,6 +4254,7 @@ class TransitFeedHandle:
                     is_last=trip.is_last,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=trip.service_date,
                     alerts=alerts.for_run(
                         key,
                         route_id=trip.route_id,
