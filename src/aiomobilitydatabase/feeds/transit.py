@@ -37,7 +37,7 @@ from ..models import (
     LatestDataset,
     SourceInfo,
 )
-from ._cache_dirs import Ticket, feed_dir_problem, run, ticket
+from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
 from ._freshness import FreshnessCache, _etag, header_fields
 from ._redirects import get_withholding, network
 from ._urls import (
@@ -110,6 +110,7 @@ from .rt import (
 from .static_index import (
     _EARLIEST_INSTANT,
     _LATEST_INSTANT,
+    BuildCancelledError,
     DamagedIndexError,
     DatableCall,
     ScheduledDeparture,
@@ -253,6 +254,182 @@ def _feed_dir(root: Path, key: str) -> tuple[Path, Ticket]:
     held = ticket(root, feed_dir)
     run(held, lambda: feed_dir.mkdir(parents=True, exist_ok=True))
     return feed_dir, held
+
+
+class _Scratch:
+    """A download's temporary directory, removed once nothing reads it.
+
+    A build reads the zip on a worker thread (:meth:`reading`), and the
+    acquisition calls :meth:`release` when it ends. Whichever comes last
+    removes the directory: the acquisition when no build reads it, else
+    the build's thread once it is done. Never under a reader, and never
+    left to the loop, which may be shutting down by then.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._readers = 0
+        self._released = False
+
+    def reading[T](self, work: Callable[[], T]) -> Callable[[], T]:
+        """Return ``work`` counted as a reader of the directory (worker thread).
+
+        A reader starting after :meth:`release` reads nothing: the
+        directory is gone or going, and it raises :class:`BuildCancelledError`.
+        """
+
+        def read() -> T:
+            self._enter()
+            try:
+                return work()
+            finally:
+                if self._leave():
+                    self.remove()
+
+        return read
+
+    def _enter(self) -> None:
+        """Count a reader in, unless the acquisition already ended."""
+        with self._lock:
+            if self._released:
+                raise BuildCancelledError
+            self._readers += 1
+
+    def _leave(self) -> bool:
+        """Count a reader out; True when it was the last after the release."""
+        with self._lock:
+            self._readers -= 1
+            return self._released and self._readers == 0
+
+    def release(self) -> bool:
+        """Mark the acquisition ended; True when no reader is left to remove it."""
+        with self._lock:
+            self._released = True
+            return self._readers == 0
+
+    def remove(self) -> None:
+        """Delete the directory and everything in it (worker thread)."""
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+class _Handoff[T]:
+    """A worker's result, for its awaiter or, once the awaiter left, ``discard``.
+
+    The thread and the awaiter both take the lock, so exactly one of them
+    discards an abandoned result: the thread when it lands after the
+    awaiter left, the awaiter when it leaves with the result already
+    there.
+    """
+
+    def __init__(self, discard: Callable[[T], None]) -> None:
+        self._discard = discard
+        self._lock = threading.Lock()
+        self._left = False
+        self._landed: list[T] = []
+
+    def run(self, work: Callable[[], T]) -> T:
+        """Run ``work`` (worker thread); its result is discarded if nobody waits."""
+        result = work()
+        with self._lock:
+            left = self._left
+            if not left:
+                self._landed.append(result)
+        if left:
+            self._discard(result)
+        return result
+
+    def leave(self) -> None:
+        """Mark the awaiter gone (loop); discard a result already landed."""
+        with self._lock:
+            self._left = True
+            landed, self._landed = self._landed, []
+        for result in landed:
+            self._discard(result)
+
+
+async def _worker[T](
+    work: Callable[[], T],
+    discard: Callable[[T], None],
+    scratch: _Scratch | None = None,
+) -> T:
+    """Run ``work`` on a thread; a result its awaiter abandoned goes to ``discard``.
+
+    Cancelling an ``asyncio.to_thread`` await can't stop the thread, and
+    what the thread returns would be dropped unclosed. The awaiter waits
+    with ``asyncio.wait``, which never cancels the thread's task (and,
+    unlike ``shield``, logs nothing when the thread fails after the
+    awaiter left). An abandoned result is discarded by :class:`_Handoff`,
+    and a ``scratch`` directory the work reads is removed by the thread
+    when it is the last reader (:class:`_Scratch`): nothing is left for the
+    loop to do once the awaiter has gone, so a loop shutting down meanwhile
+    changes nothing.
+    """
+    handoff: _Handoff[T] = _Handoff(discard)
+    job = work if scratch is None else scratch.reading(work)
+    future = asyncio.ensure_future(asyncio.to_thread(handoff.run, job))
+    try:
+        await asyncio.wait((future,))
+    except asyncio.CancelledError:
+        handoff.leave()
+        future.add_done_callback(_retrieved)
+        raise
+    return future.result()
+
+
+def _retrieved[T](future: asyncio.Future[T]) -> None:
+    """Mark an abandoned worker's failure seen: nobody was left to raise it to."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _gated(
+    on_progress: Callable[[StaticBuildProgress], None] | None, ended: threading.Event
+) -> Callable[[StaticBuildProgress], None] | None:
+    """Return ``on_progress`` silenced once ``ended`` is set.
+
+    Build progress is marshalled to the loop with ``call_soon_threadsafe``:
+    a call queued just before the acquisition ended would otherwise still
+    reach the caller after the open had failed or been cancelled.
+    """
+    if on_progress is None:
+        return None
+
+    def emit(progress: StaticBuildProgress) -> None:
+        if not ended.is_set():
+            on_progress(progress)
+
+    return emit
+
+
+def _open_loaded(db_path: Path, dataset_id: str) -> _Loaded | None:
+    """Open the cached index and its snapshot (worker thread); None: a miss.
+
+    open_cached's check reads the file's structure, not its cells: a value
+    damaged in a well-formed page -- text no longer UTF-8, a number turned
+    to text -- shows only when read. The snapshot is read here, so such
+    damage in it is a miss like any other and the entry is rebuilt, rather
+    than failing every open. Damage only a later query reads is that
+    query's FeedParseError.
+    """
+    index = StaticIndex.open_cached(db_path, dataset_id)
+    if index is None:
+        return None
+    try:
+        snapshot = _Snapshot.of(index)
+    except DamagedIndexError:
+        index.close()
+        return None
+    except BaseException:
+        index.close()
+        raise
+    return _Loaded(index, snapshot)
+
+
+def _close_loaded(loaded: _Loaded | None) -> None:
+    """Close the index an abandoned or purged worker produced."""
+    if loaded is not None:
+        loaded.index.close()
 
 
 # Only these statuses carry a dataset (RFC 9110 section 15.3).
@@ -2223,6 +2400,8 @@ class TransitFeedHandle:
         client: MobilityFeedsClient,
         source: _StaticSource,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        *,
+        closing: threading.Event | None = None,
     ) -> _Loaded:
         """Shared download+build core behind both acquisition strategies.
 
@@ -2232,23 +2411,61 @@ class TransitFeedHandle:
         the ``sha256:`` of its bytes) and the cache is retried with that:
         an unchanged dataset still avoids an index rebuild, just not the
         transfer.
+
+        Cancel-safe. Each worker step (open the cached index with its
+        snapshot; build with its snapshot) runs once, under the feed
+        directory's purge ticket. Cancelling the awaiting task -- or
+        ``closing`` being set, a handle closed mid-refresh -- stops a
+        running build at its next checkpoint, and an index a worker hands
+        back after its awaiter left is closed, never dropped. No
+        ``on_progress`` call is made once the acquisition has ended. A
+        purge of the feed's cache meanwhile (from any client in the
+        process), or ``closing``, raises :class:`StaticDataInterruptedError`.
         """
+        ended = threading.Event()
+
+        def stopped() -> bool:
+            return ended.is_set() or (closing is not None and closing.is_set())
+
+        try:
+            return await cls._acquire(
+                client, source, _gated(on_progress, ended), stopped
+            )
+        except (DirectoryPurgedError, BuildCancelledError):
+            raise StaticDataInterruptedError(
+                "The feed's static index build was interrupted: its cache was "
+                "purged or its handle closed; try again"
+            ) from None
+        finally:
+            ended.set()
+
+    @classmethod
+    async def _acquire(
+        cls,
+        client: MobilityFeedsClient,
+        source: _StaticSource,
+        on_progress: Callable[[StaticBuildProgress], None] | None,
+        stopped: Callable[[], bool],
+    ) -> _Loaded:
+        """Acquire the index: cached, else downloaded and built (see above)."""
         db_path: Path | None = None
+        held: Ticket | None = None
         if client.cache_dir is not None:
             # The key is catalog DATA for catalog and export feeds: checked
             # as purge_cache checks its feed_id, before mkdir could make
             # anything outside cache_dir, all on one worker thread.
-            feed_dir, _held = await asyncio.to_thread(
+            feed_dir, feed_ticket = await asyncio.to_thread(
                 _feed_dir, client.cache_dir, source.cache_key
             )
+            held = feed_ticket
             db_path = feed_dir / STATIC_DB_FILENAME
             if source.dataset_id is not None:
-                cached = await cls._open_cached(db_path, source.dataset_id)
+                cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        tmp_dir = await asyncio.to_thread(tempfile.mkdtemp)
+        scratch = _Scratch(await asyncio.to_thread(tempfile.mkdtemp))
         try:
-            zip_path = Path(tmp_dir) / "dataset.zip"
+            zip_path = Path(scratch.path) / "dataset.zip"
             etag = await cls._download_zip(client, source, zip_path, on_progress)
             dataset_id = source.dataset_id
             if source.direct:
@@ -2256,38 +2473,45 @@ class TransitFeedHandle:
             if dataset_id is None:
                 sha = await asyncio.to_thread(_sha256_of_file, zip_path)
                 dataset_id = f"sha256:{sha}"
-            if dataset_id != source.dataset_id and db_path is not None:
-                cached = await cls._open_cached(db_path, dataset_id)
+            if (
+                dataset_id != source.dataset_id
+                and db_path is not None
+                and held is not None
+            ):
+                cached = await cls._open_cached(db_path, dataset_id, held)
                 if cached is not None:
                     return cached
-            index = await cls._build_index(
-                zip_path, db_path, dataset_id, source.timezone_name, on_progress
+            return await cls._build_index(
+                zip_path,
+                db_path,
+                dataset_id,
+                source.timezone_name,
+                on_progress,
+                held=held,
+                stopped=stopped,
+                scratch=scratch,
             )
-            return _Loaded(index, await asyncio.to_thread(_Snapshot.of, index))
         finally:
-            await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+            # A build its awaiter left still reads the zip: its thread
+            # removes the directory once done (see _Scratch).
+            if scratch.release():
+                await asyncio.to_thread(scratch.remove)
 
     @staticmethod
-    async def _open_cached(db_path: Path, dataset_id: str) -> _Loaded | None:
+    async def _open_cached(
+        db_path: Path, dataset_id: str, held: Ticket
+    ) -> _Loaded | None:
         """Open the cached index with its snapshot; None for a cache miss.
 
-        open_cached's check reads the file's structure, not its cells: a
-        value damaged in a well-formed page -- text no longer UTF-8, a
-        number turned to text -- shows only when read. The snapshot is read
-        here, so such damage in it is a miss like any other and the entry
-        is rebuilt, rather than failing every open. Damage only a later
-        query reads is that query's FeedParseError.
+        One worker step (see :func:`_open_loaded`) under the feed
+        directory's ticket: an index it opens is closed if its awaiter was
+        cancelled or a purge came meanwhile.
         """
-        index = await asyncio.to_thread(StaticIndex.open_cached, db_path, dataset_id)
-        if index is None:
-            return None
-        try:
-            snapshot = await asyncio.to_thread(_Snapshot.of, index)
-        except DamagedIndexError:
-            # Raised by the read itself: its thread is done with the connection.
-            await asyncio.to_thread(index.close)
-            return None
-        return _Loaded(index, snapshot)
+
+        def work() -> _Loaded | None:
+            return run(held, partial(_open_loaded, db_path, dataset_id), _close_loaded)
+
+        return await _worker(work, _close_loaded)
 
     @staticmethod
     async def _download_zip(
@@ -2372,8 +2596,20 @@ class TransitFeedHandle:
         dataset_id: str,
         timezone_name: str | None,
         on_progress: Callable[[StaticBuildProgress], None] | None,
-    ) -> StaticIndex:
-        """Build the SQLite index in a worker thread, marshaling progress."""
+        *,
+        held: Ticket | None,
+        stopped: Callable[[], bool],
+        scratch: _Scratch,
+    ) -> _Loaded:
+        """Build the index and read its snapshot in one worker step.
+
+        Progress is marshalled to the loop. The build stops at its next
+        checkpoint once ``stopped()`` says so or a purge invalidated
+        ``held``; an index finished after its awaiter left, or under a
+        purge, is closed. ``scratch`` holds the zip, which the build reads
+        as one of its readers: if the awaiter leaves, the build's thread
+        removes it once done.
+        """
         build_progress: Callable[[int, int | None], None] | None = None
         if on_progress is not None:
             loop = asyncio.get_running_loop()
@@ -2386,14 +2622,28 @@ class TransitFeedHandle:
                     ),
                 )
 
-        return await asyncio.to_thread(
-            StaticIndex.build,
-            zip_path,
-            str(db_path) if db_path is not None else ":memory:",
-            dataset_id,
-            timezone_name,
-            build_progress,
-        )
+        def cancelled() -> bool:
+            return stopped() or (held is not None and held.stale())
+
+        def build() -> _Loaded:
+            index = StaticIndex.build(
+                zip_path,
+                str(db_path) if db_path is not None else ":memory:",
+                dataset_id,
+                timezone_name,
+                build_progress,
+                cancelled=cancelled,
+            )
+            try:
+                return _Loaded(index, _Snapshot.of(index))
+            except BaseException:
+                index.close()
+                raise
+
+        def work() -> _Loaded:
+            return build() if held is None else run(held, build, _close_loaded)
+
+        return await _worker(work, _close_loaded, scratch)
 
     def _rt_feeds_for(self, entity_type: EntityType) -> list[GtfsRtFeed]:
         return [

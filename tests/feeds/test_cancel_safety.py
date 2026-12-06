@@ -1,0 +1,493 @@
+"""Cancel-safe opens: a cancelled or purged one leaves nothing open or on disk."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import shutil
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from aiomobilitydatabase.feeds import (
+    MobilityFeedsClient,
+    StaticBuildPhase,
+    StaticBuildProgress,
+    StaticDataInterruptedError,
+    _cache_dirs,
+)
+from aiomobilitydatabase.feeds.static_index import BuildCancelledError, StaticIndex
+from aiomobilitydatabase.feeds.transit import (
+    _direct_cache_key,
+    _gated,
+    _Handoff,
+    _Scratch,
+    _Snapshot,
+)
+
+from tests.feeds.fixtures import build_gtfs_zip_bytes
+from tests.mock_server import MockApi
+
+STATIC_PATH = "/direct/gtfs.zip"
+
+
+def _serve(mock_api: MockApi, etag: str = '"v1"') -> None:
+    """One open's HEAD and GET of the direct dataset."""
+    mock_api.head(STATIC_PATH, headers={"ETag": etag})
+    mock_api.get(
+        STATIC_PATH,
+        body=build_gtfs_zip_bytes(),
+        content_type="application/zip",
+        headers={"ETag": etag},
+    )
+
+
+def _writers_in(db_target: str | Path) -> int:
+    """How many registry writes run in the directory of ``db_target`` now."""
+    with _cache_dirs._changed:
+        state = _cache_dirs._states.get(_cache_dirs._key(Path(db_target).parent))
+        return 0 if state is None else state.workers
+
+
+def _purging(feed_dir: Path) -> bool:
+    """Wait until a purge of ``feed_dir`` has started (worker thread)."""
+    key = _cache_dirs._key(feed_dir)
+    with _cache_dirs._changed:
+        return _cache_dirs._changed.wait_for(
+            lambda: _cache_dirs._state(key).purges > 0, timeout=10
+        )
+
+
+async def _workers_settled() -> None:
+    """Wait for every pending worker task; its done callbacks run first.
+
+    A task runs its done callbacks in the order they were added: those the
+    acquisition added when its awaiter left run before ``asyncio.wait``'s.
+    """
+    workers = [
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", "") == "to_thread"
+    ]
+    if workers:
+        await asyncio.wait(workers)
+
+
+class HeldBuild:
+    """StaticIndex.build held at its start: until released, or until purged.
+
+    ``cancelled`` is the build's check and ``writers`` the registry writes
+    running in its directory as it started, both recorded on entry.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *, until_purged: bool = False
+    ) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        self.raised: list[BaseException] = []
+        self.cancelled: Callable[[], bool] = lambda: False
+        self.writers = 0
+        build = StaticIndex.build.__func__  # type: ignore[attr-defined]
+
+        def held(cls: type[StaticIndex], *args: Any, **kwargs: Any) -> StaticIndex:
+            try:
+                self.cancelled = kwargs["cancelled"]
+                self.writers = _writers_in(args[1])
+                self.entered.set()
+                if until_purged:
+                    # A purge notifies the registry's condition when it
+                    # invalidates the ticket the build's check reads.
+                    with _cache_dirs._changed:
+                        assert _cache_dirs._changed.wait_for(
+                            kwargs["cancelled"], timeout=10
+                        )
+                else:
+                    assert self.release.wait(10)
+                return build(cls, *args, **kwargs)
+            except BaseException as err:
+                self.raised.append(err)
+                raise
+            finally:
+                self.finished.set()
+
+        monkeypatch.setattr(StaticIndex, "build", classmethod(held))
+
+
+class Closes:
+    """Every StaticIndex.close, recorded; ``event`` is set on each."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.closed: list[StaticIndex] = []
+        self.event = threading.Event()
+        close = StaticIndex.close
+
+        def recorded(index: StaticIndex) -> None:
+            close(index)
+            self.closed.append(index)
+            self.event.set()
+
+        monkeypatch.setattr(StaticIndex, "close", recorded)
+
+
+async def test_a_cancelled_build_stops_and_leaves_no_files(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    held = HeldBuild(monkeypatch)
+    url = mock_api.url(STATIC_PATH)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(client.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        held.release.set()
+        assert await asyncio.to_thread(held.finished.wait, 10)
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+    assert list((tmp_path / _direct_cache_key(url)).iterdir()) == []
+
+
+async def test_a_cancelled_open_closes_the_index_it_opened(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        (await client.get_transit_feed_from_urls(url)).close()
+        closes = Closes(monkeypatch)
+        entered, release = threading.Event(), threading.Event()
+        opened: list[StaticIndex | None] = []
+        open_cached = StaticIndex.open_cached.__func__  # type: ignore[attr-defined]
+
+        def held_open(cls: type[StaticIndex], *args: Any) -> StaticIndex | None:
+            entered.set()
+            assert release.wait(10)
+            index = open_cached(cls, *args)
+            opened.append(index)
+            return index
+
+        monkeypatch.setattr(StaticIndex, "open_cached", classmethod(held_open))
+        # The HEAD's ETag names the cached dataset: no GET, straight to the cache.
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+        task = asyncio.create_task(client.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await asyncio.to_thread(closes.event.wait, 10)
+    assert len(opened) == 1
+    assert opened[0] is not None
+    assert closes.closed == opened
+
+
+async def test_no_progress_reaches_the_caller_after_a_cancelled_open(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    reporting, release, finished = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    build = StaticIndex.build.__func__  # type: ignore[attr-defined]
+
+    def held(cls: type[StaticIndex], *args: Any, **kwargs: Any) -> StaticIndex:
+        # The build's first INDEX report passed its cancelled check; it is
+        # held before it reaches the loop, and queued once the open ended.
+        zip_path, db_target, dataset_id, timezone_name, progress = args
+
+        def report(done: int, total: int | None) -> None:
+            if not reporting.is_set():
+                reporting.set()
+                assert release.wait(10)
+            progress(done, total)
+
+        try:
+            return build(
+                cls, zip_path, db_target, dataset_id, timezone_name, report, **kwargs
+            )
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(StaticIndex, "build", classmethod(held))
+    progress: list[StaticBuildProgress] = []
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(
+            client.get_transit_feed_from_urls(
+                mock_api.url(STATIC_PATH), on_progress=progress.append
+            )
+        )
+        assert await asyncio.to_thread(reporting.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        seen = len(progress)
+        release.set()
+        # The report is queued with call_soon_threadsafe before the thread
+        # finishes, and this wait's own wake-up is queued after it: by the
+        # time the wait returns, the gate has already dropped the report.
+        assert await asyncio.to_thread(finished.wait, 10)
+    assert len(progress) == seen
+    assert all(item.phase is StaticBuildPhase.DOWNLOAD for item in progress)
+
+
+async def test_the_download_goes_only_after_an_abandoned_build_finishes(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    held = HeldBuild(monkeypatch)
+    removed = threading.Event()
+    seen: list[tuple[bool, bool]] = []
+    rmtree = shutil.rmtree
+
+    def recorded_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        # (the build had finished, the build was told to stop)
+        seen.append((held.finished.is_set(), held.cancelled()))
+        rmtree(path, *args, **kwargs)
+        removed.set()
+
+    monkeypatch.setattr(shutil, "rmtree", recorded_rmtree)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        task = asyncio.create_task(
+            client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        )
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert seen == []  # the build still reads the zip: nothing removed yet
+        held.release.set()
+        assert await asyncio.to_thread(removed.wait, 10)
+    assert seen == [(True, True)]
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+
+
+async def test_a_purge_waits_for_a_running_build(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    held = HeldBuild(monkeypatch)
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        # The build runs as a registry write in its directory ...
+        assert held.writers == 1
+        purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+
+        def invalidated() -> bool:
+            with _cache_dirs._changed:
+                return _cache_dirs._changed.wait_for(held.cancelled, timeout=10)
+
+        assert await asyncio.to_thread(invalidated)
+        # ... so the purge, its ticket bumped, waits for it to end.
+        assert await asyncio.to_thread(feed_dir.exists)
+        assert not purge.done()
+        held.release.set()
+        with pytest.raises(StaticDataInterruptedError):
+            await task
+        await purge
+    assert not await asyncio.to_thread(feed_dir.exists)
+
+
+def test_a_reader_starting_after_the_release_reads_nothing(tmp_path: Path) -> None:
+    # A build whose thread starts only after its acquisition ended: the
+    # directory is already gone, so the build never runs.
+    scratch = _Scratch(str(tmp_path))
+    ran: list[bool] = []
+    assert scratch.release() is True
+    with pytest.raises(BuildCancelledError):
+        scratch.reading(lambda: ran.append(True))()
+    assert ran == []
+
+
+def test_a_result_landed_before_its_awaiter_left_is_discarded_by_it() -> None:
+    # The thread finished, but the awaiter was cancelled before it woke:
+    # leaving discards what landed, exactly once.
+    discarded: list[str] = []
+    handoff: _Handoff[str] = _Handoff(discarded.append)
+    assert handoff.run(lambda: "index") == "index"
+    assert discarded == []
+    handoff.leave()
+    handoff.leave()
+    assert discarded == ["index"]
+
+
+def test_gated_progress_drops_every_call_after_the_end() -> None:
+    seen: list[StaticBuildProgress] = []
+    ended = threading.Event()
+    emit = _gated(seen.append, ended)
+    assert emit is not None
+    first = StaticBuildProgress(
+        phase=StaticBuildPhase.INDEX, done_bytes=1, total_bytes=None
+    )
+    emit(first)
+    ended.set()
+    emit(
+        StaticBuildProgress(
+            phase=StaticBuildPhase.INDEX, done_bytes=2, total_bytes=None
+        )
+    )
+    assert seen == [first]
+
+
+async def test_a_purge_from_another_client_interrupts_a_build(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    held = HeldBuild(monkeypatch, until_purged=True)
+    url = mock_api.url(STATIC_PATH)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        await purger.purge_cache(_direct_cache_key(url))
+        with pytest.raises(StaticDataInterruptedError):
+            await task
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+    assert not (tmp_path / _direct_cache_key(url)).exists()
+
+
+async def test_a_cancelled_build_reports_nothing_to_the_loop(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    held = HeldBuild(monkeypatch)
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+            task = asyncio.create_task(
+                client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+            )
+            assert await asyncio.to_thread(held.entered.wait, 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            held.release.set()
+            await _workers_settled()
+        gc.collect()  # an unretrieved failure is reported when collected
+    finally:
+        loop.set_exception_handler(previous)
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+    assert reported == []
+
+
+async def test_a_purge_waits_for_an_open_and_closes_what_it_opened(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        (await opener.get_transit_feed_from_urls(url)).close()
+        closes = Closes(monkeypatch)
+        entered, release = threading.Event(), threading.Event()
+        writers: list[int] = []
+        opened: list[StaticIndex | None] = []
+        open_cached = StaticIndex.open_cached.__func__  # type: ignore[attr-defined]
+
+        def held_open(
+            cls: type[StaticIndex], db_path: Path, *args: Any
+        ) -> StaticIndex | None:
+            writers.append(_writers_in(db_path))
+            entered.set()
+            assert release.wait(10)
+            index = open_cached(cls, db_path, *args)
+            opened.append(index)
+            return index
+
+        monkeypatch.setattr(StaticIndex, "open_cached", classmethod(held_open))
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})  # straight to the cache
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(entered.wait, 10)
+        purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+        assert await asyncio.to_thread(_purging, feed_dir)
+        # The open runs as a registry write, so the purge waits for it ...
+        assert writers == [1]
+        assert await asyncio.to_thread(feed_dir.exists)
+        assert not purge.done()
+        release.set()
+        # ... and what it opened under the purge is closed, never handed on.
+        with pytest.raises(StaticDataInterruptedError):
+            await task
+        await purge
+    assert len(opened) == 1
+    assert opened[0] is not None
+    assert closes.closed == opened
+    assert not feed_dir.exists()
+
+
+async def test_a_build_a_purge_overtook_is_closed(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    closes = Closes(monkeypatch)
+    built: list[StaticIndex] = []
+    finished, release = threading.Event(), threading.Event()
+    build = StaticIndex.build.__func__  # type: ignore[attr-defined]
+
+    def held(cls: type[StaticIndex], *args: Any, **kwargs: Any) -> StaticIndex:
+        # Past its last cancelled check: only the purge registry stops it now.
+        index = build(cls, *args, **kwargs)
+        built.append(index)
+        finished.set()
+        assert release.wait(10)
+        return index
+
+    monkeypatch.setattr(StaticIndex, "build", classmethod(held))
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(finished.wait, 10)
+        purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+        assert await asyncio.to_thread(_purging, feed_dir)
+        assert not purge.done()
+        release.set()
+        with pytest.raises(StaticDataInterruptedError):
+            await task
+        await purge
+    assert len(built) == 1
+    assert closes.closed == built
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_a_snapshot_that_fails_closes_its_index(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        if cached:
+            (await client.get_transit_feed_from_urls(url)).close()
+            mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+        closes = Closes(monkeypatch)
+
+        def fail(cls: type[_Snapshot], index: StaticIndex) -> _Snapshot:
+            raise RuntimeError("snapshot failed")
+
+        monkeypatch.setattr(_Snapshot, "of", classmethod(fail))
+        with pytest.raises(RuntimeError, match="snapshot failed"):
+            await client.get_transit_feed_from_urls(url)
+    assert len(closes.closed) == 1

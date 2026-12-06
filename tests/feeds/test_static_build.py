@@ -18,6 +18,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from aiomobilitydatabase.feeds._cache_dirs import ticket
 from aiomobilitydatabase.feeds._numbers import exact_number
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
 from aiomobilitydatabase.feeds.models import StopLocationType
@@ -2028,7 +2029,9 @@ def test_any_damage_opens_as_a_miss_or_reads_as_feed_parse_error(
 
 def _opened_through_the_handle(db_path: Path) -> _Snapshot | None:
     """What a handle's open takes from the cache: a snapshot, or None (rebuild)."""
-    loaded = asyncio.run(TransitFeedHandle._open_cached(db_path, DATASET))
+    loaded = asyncio.run(
+        TransitFeedHandle._open_cached(db_path, DATASET, ticket(db_path.parent))
+    )
     if loaded is None:
         return None
     loaded.index.close()
