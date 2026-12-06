@@ -2095,6 +2095,9 @@ class TransitFeedHandle:
         # on it (see _index_read), and close() takes its turn too.
         self._read_lock = threading.Lock()
         self._closed = False
+        # Set by close(): a refresh build running meanwhile stops at its
+        # next checkpoint, and its result is never published.
+        self._closing = threading.Event()
         self._refresh_lock = asyncio.Lock()
         # Per-url parsed messages, reused only as the producer allows: within
         # its declared freshness (RFC 9111), after a 304, or -- opted into
@@ -2429,6 +2432,8 @@ class TransitFeedHandle:
         client: MobilityFeedsClient,
         static_feed: GtfsFeed,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        *,
+        closing: threading.Event | None = None,
     ) -> _Loaded:
         """Catalog strategy: translate latest-dataset metadata to a source."""
         dataset = static_feed.latest_dataset
@@ -2447,7 +2452,9 @@ class TransitFeedHandle:
         # this catalog record describes, and the two travel together. Such
         # a race is passing, so the build is tried once more.
         for _attempt in range(2):
-            loaded = await cls._ensure_index_from_source(client, source, on_progress)
+            loaded = await cls._ensure_index_from_source(
+                client, source, on_progress, closing=closing
+            )
             if loaded.index.dataset_id == dataset.id:
                 return loaded
             await asyncio.to_thread(loaded.index.close)
@@ -2527,6 +2534,10 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
+        if stopped():
+            # The handle closed while its catalog record, HEAD or cache was
+            # read: nothing is downloaded (converted like a stopped build).
+            raise BuildCancelledError
         # A directory made after a cancel is removed, not left (see _worker).
         scratch = _Scratch(
             await _worker(tempfile.mkdtemp, partial(shutil.rmtree, ignore_errors=True))
@@ -4353,6 +4364,9 @@ class TransitFeedHandle:
         True if the index was rebuilt. Stale-while-revalidate: the old
         index keeps serving until the new one is ready, then swaps.
 
+        Returns False, publishing nothing, when the handle is closed
+        before or during the refresh.
+
         Safe to call concurrently with queries and with itself. Queries
         keep running against the old index while a new dataset downloads
         and builds; the swap waits for in-flight queries to finish and
@@ -4360,7 +4374,13 @@ class TransitFeedHandle:
         refresh calls run back to back; the second re-checks the catalog
         and finds nothing new.
         """
+        if self._closed:
+            return False
         async with self._refresh_lock:
+            if self._closing.is_set():
+                # Closed while an earlier refresh held the lock: no request
+                # goes out for a handle (and perhaps a client) now closed.
+                return False
             if self._direct is not None:
                 return await self._refresh_static_direct(self._direct)
             return await self._refresh_static_catalog()
@@ -4371,9 +4391,15 @@ class TransitFeedHandle:
         dataset = fresh.latest_dataset
         if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
             return False
-        loaded = await self._ensure_index(self._client, fresh)
-        await self._swap_index(loaded, fresh)
-        return True
+        try:
+            loaded = await self._ensure_index(
+                self._client, fresh, closing=self._closing
+            )
+        except StaticDataInterruptedError:
+            if self._closed:
+                return False
+            raise
+        return await self._swap_index(loaded, fresh)
 
     async def _refresh_static_direct(self, direct: _DirectUrls) -> bool:
         """Direct strategy: a strong ETag stands in for the catalog compare.
@@ -4396,16 +4422,22 @@ class TransitFeedHandle:
             headers=direct.headers,
             direct=True,
         )
-        loaded = await self._ensure_index_from_source(self._client, source)
+        try:
+            loaded = await self._ensure_index_from_source(
+                self._client, source, closing=self._closing
+            )
+        except StaticDataInterruptedError:
+            if self._closed:
+                return False
+            raise
         if loaded.index.dataset_id == self._index.dataset_id:
             await asyncio.to_thread(loaded.index.close)
             return False
-        await self._swap_index(loaded)
-        return True
+        return await self._swap_index(loaded)
 
     async def _swap_index(
         self, loaded: _Loaded, static_feed: GtfsFeed | None = None
-    ) -> None:
+    ) -> bool:
         """Publish the new index atomically, then close the old one.
 
         The new index's own reads need no exclusion, and the publish is a
@@ -4414,28 +4446,42 @@ class TransitFeedHandle:
         record travels with the index so a failure after this point can
         never leave ``static_dataset`` describing a dataset that is no
         longer the one being served.
+
+        Returns False, closing the new index, when the handle was closed
+        meanwhile; a cancel while waiting for the swap closes it too.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
-        async with self._guard.writer():
-            old_index = self._index
-            if static_feed is not None:
-                self._static_feed = static_feed
-            (
-                self._index,
-                self._stops,
-                self._routes,
-                self._agencies,
-                self._feed_info,
-                self._flex,
-            ) = (
-                new_index,
-                snapshot.stops,
-                snapshot.routes,
-                snapshot.agencies,
-                snapshot.feed_info,
-                snapshot.flex,
-            )
-            await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+        published = False
+        try:
+            async with self._guard.writer():
+                if self._closed:
+                    new_index.close()
+                    return False
+                old_index = self._index
+                if static_feed is not None:
+                    self._static_feed = static_feed
+                (
+                    self._index,
+                    self._stops,
+                    self._routes,
+                    self._agencies,
+                    self._feed_info,
+                    self._flex,
+                ) = (
+                    new_index,
+                    snapshot.stops,
+                    snapshot.routes,
+                    snapshot.agencies,
+                    snapshot.feed_info,
+                    snapshot.flex,
+                )
+                published = True
+                await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+        except asyncio.CancelledError:
+            if not published:
+                new_index.close()
+            raise
+        return True
 
     def stops_in(self, zone: Circle) -> list[Stop]:
         """Return stops within a circular zone (config-flow stop picker)."""
@@ -4644,7 +4690,11 @@ class TransitFeedHandle:
         holds it, else on a thread of its own once the running read ends --
         and never under a read. Any read asked for afterwards, by a query
         already running or a new one, raises ``sqlite3.ProgrammingError``.
+
+        A refresh running meanwhile stops: its build at its next
+        checkpoint, and it publishes nothing (it returns False).
         """
+        self._closing.set()
         self._closed = True
         index = self._index
         if self._read_lock.acquire(blocking=False):

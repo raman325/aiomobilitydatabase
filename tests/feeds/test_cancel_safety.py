@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import shutil
+import sys
 import tempfile
 import threading
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from aiomobilitydatabase.feeds import (
 )
 from aiomobilitydatabase.feeds.static_index import BuildCancelledError, StaticIndex
 from aiomobilitydatabase.feeds.transit import (
+    TransitFeedHandle,
     _direct_cache_key,
     _gated,
     _Handoff,
@@ -32,6 +34,7 @@ from aiomobilitydatabase.feeds.transit import (
 )
 
 from tests.feeds.fixtures import build_gtfs_zip_bytes
+from tests.feeds.test_transit_vehicles_alerts import _mock_catalog, _mock_newer_dataset
 from tests.mock_server import MockApi
 
 STATIC_PATH = "/direct/gtfs.zip"
@@ -797,3 +800,259 @@ async def test_a_failing_close_of_a_purged_build_is_chained_to_the_interruption(
             await task
         await purge
     assert isinstance(caught.value.__cause__, OSError)
+
+
+async def test_close_during_a_refresh_build_never_publishes(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        held = HeldBuild(monkeypatch)
+        _serve(mock_api, etag='"v2"')
+        refresh = asyncio.create_task(handle.refresh_static())
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        handle.close()
+        held.release.set()
+        assert await refresh is False
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+
+
+async def test_close_during_a_catalog_refresh_build_never_publishes(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    held = HeldBuild(monkeypatch)
+    _mock_newer_dataset(mock_api)
+    refresh = asyncio.create_task(handle.refresh_static())
+    assert await asyncio.to_thread(held.entered.wait, 10)
+    handle.close()
+    held.release.set()
+    assert await refresh is False
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+
+
+async def test_close_between_the_build_and_the_swap_closes_the_new_index(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        closes = Closes(monkeypatch)
+        built: list[Any] = []
+        acquire = TransitFeedHandle._ensure_index_from_source.__func__  # type: ignore[attr-defined]
+
+        async def close_first(cls: type, *args: Any, **kwargs: Any) -> Any:
+            loaded = await acquire(cls, *args, **kwargs)
+            built.append(loaded)
+            handle.close()
+            return loaded
+
+        monkeypatch.setattr(
+            TransitFeedHandle, "_ensure_index_from_source", classmethod(close_first)
+        )
+        _serve(mock_api, etag='"v2"')
+        assert await handle.refresh_static() is False
+    assert len(built) == 1
+    assert built[0].index in closes.closed
+
+
+async def test_a_refresh_cancelled_while_waiting_to_swap_closes_the_new_index(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        closes = Closes(monkeypatch)
+        built: list[Any] = []
+        acquired = asyncio.Event()
+        acquire = TransitFeedHandle._ensure_index_from_source.__func__  # type: ignore[attr-defined]
+
+        async def record(cls: type, *args: Any, **kwargs: Any) -> Any:
+            loaded = await acquire(cls, *args, **kwargs)
+            built.append(loaded)
+            acquired.set()
+            return loaded
+
+        monkeypatch.setattr(
+            TransitFeedHandle, "_ensure_index_from_source", classmethod(record)
+        )
+        _serve(mock_api, etag='"v2"')
+        async with handle._guard.reader():
+            refresh = asyncio.create_task(handle.refresh_static())
+            # By the time this resumes, the refresh has run on to the
+            # writer guard, which the reader held here keeps closed.
+            await acquired.wait()
+            refresh.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await refresh
+        handle.close()
+    assert built[0].index in closes.closed
+
+
+async def test_refreshing_a_closed_handle_does_nothing(mock_api: MockApi) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        handle.close()
+        # A newer dataset is there to fetch: only the closed check stops it.
+        _serve(mock_api, etag='"v2"')
+        requests = len(mock_api.requests)
+        assert await handle.refresh_static() is False
+        assert len(mock_api.requests) == requests
+
+
+async def test_close_before_a_refresh_downloads_stops_it(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+
+        async def close_while_probing(*_args: Any) -> str | None:
+            handle.close()
+            return 'etag:"v2"'
+
+        monkeypatch.setattr(
+            TransitFeedHandle,
+            "_probe_direct_dataset_id",
+            staticmethod(close_while_probing),
+        )
+        _serve(mock_api, etag='"v2"')
+        requests = len(mock_api.requests)
+        assert await handle.refresh_static() is False
+        assert len(mock_api.requests) == requests  # no GET
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a purge can't delete an open index there"
+)
+async def test_a_purge_during_a_refresh_build_still_raises(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        handle = await opener.get_transit_feed_from_urls(url)
+        held = HeldBuild(monkeypatch, until_purged=True)
+        _serve(mock_api, etag='"v2"')
+        refresh = asyncio.create_task(handle.refresh_static())
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        await purger.purge_cache(_direct_cache_key(url))
+        # Interrupted by a purge, not by close(): the caller hears of it.
+        with pytest.raises(StaticDataInterruptedError):
+            await refresh
+        handle.close()
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
+
+
+class _QueuedLock(asyncio.Lock):
+    """A lock that says when a second caller has started waiting for it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.waiting.set()
+        return await super().acquire()
+
+
+async def test_a_refresh_queued_behind_one_close_stopped_does_nothing(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        lock = _QueuedLock()
+        monkeypatch.setattr(handle, "_refresh_lock", lock)
+        held = HeldBuild(monkeypatch)
+        _serve(mock_api, etag='"v2"')
+        first = asyncio.create_task(handle.refresh_static())
+        assert await asyncio.to_thread(held.entered.wait, 10)
+        # Past the closed check, it waits for the refresh holding the lock.
+        second = asyncio.create_task(handle.refresh_static())
+        await lock.waiting.wait()
+        handle.close()
+        requests = len(mock_api.requests)
+        held.release.set()
+        assert await first is False
+        assert await second is False
+        # A newer dataset is there to fetch: only the closed check stops it.
+        assert len(mock_api.requests) == requests
+
+
+async def test_a_refresh_cancelled_after_publishing_keeps_the_new_index(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        old_index = handle._index
+        entered, release = threading.Event(), threading.Event()
+        closes = Closes(monkeypatch)
+        recorded = StaticIndex.close
+
+        def held_close(index: StaticIndex) -> None:
+            if index is old_index:
+                entered.set()
+                assert release.wait(10)
+            recorded(index)
+
+        monkeypatch.setattr(StaticIndex, "close", held_close)
+        _serve(mock_api, etag='"v2"')
+        refresh = asyncio.create_task(handle.refresh_static())
+        # The new index is published; the old one's close is under way.
+        assert await asyncio.to_thread(entered.wait, 10)
+        refresh.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+        release.set()
+        assert await asyncio.to_thread(closes.event.wait, 10)
+        assert closes.closed == [old_index]
+        assert handle._index is not old_index
+        # The published index serves: a cancel after the publish left it open.
+        assert await handle.get_routes_serving("S1") != []
+        handle.close()
+
+
+async def test_refreshing_a_closed_handle_waits_for_no_running_refresh(
+    mock_api: MockApi,
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        handle.close()
+        # Held as a refresh still downloading would hold it.
+        async with handle._refresh_lock:
+            # The timeout only turns a hang into a failure.
+            assert await asyncio.wait_for(handle.refresh_static(), 10) is False
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a purge can't delete an open index there"
+)
+async def test_a_purge_during_a_catalog_refresh_build_still_raises(
+    mock_api: MockApi,
+    feeds_client_cached: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_catalog(mock_api)
+    handle = await feeds_client_cached.get_transit_feed("mdb-100")
+    held = HeldBuild(monkeypatch, until_purged=True)
+    _mock_newer_dataset(mock_api)
+    refresh = asyncio.create_task(handle.refresh_static())
+    assert await asyncio.to_thread(held.entered.wait, 10)
+    await feeds_client_cached.purge_cache("mdb-100")
+    # Interrupted by a purge, not by close(): the caller hears of it.
+    with pytest.raises(StaticDataInterruptedError):
+        await refresh
+    handle.close()
+    assert [type(err) for err in held.raised] == [BuildCancelledError]
