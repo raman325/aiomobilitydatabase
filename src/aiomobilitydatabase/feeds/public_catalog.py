@@ -206,6 +206,11 @@ class PublicCatalog:
             reloaded = False
             if rows is None and export.path is not None:
                 rows = await self._reload(export.path, export.sha256)
+                if rows is None:
+                    # Another lookup sharing this answer read it back while
+                    # this one tried, and may have removed the copy since
+                    # (see _mirror). Its parse, unless already released.
+                    rows = export.rows
                 reloaded = rows is not None
             if rows is None:
                 self._forget(export)
@@ -213,9 +218,11 @@ class PublicCatalog:
             export.rows = rows
             await self._mirror(export, raw)
             del raw
-            if reloaded:
-                # Read back from the copy: the timer releases the parse
-                # again when its freshness ends.
+            if reloaded and export.path is not None:
+                # Read back from the copy, still kept: the timer releases
+                # the parse again when its freshness ends. A copy removed
+                # meanwhile left an export the cache no longer stores, whose
+                # parse another lookup sharing it may still take up.
                 self._keep()
             return rows
         # Reached only if the export is released, and its copy unusable,
@@ -266,6 +273,14 @@ class PublicCatalog:
         leaves the copy as it is: the close let the entry go, not the
         producer. An export replaced since its fetch is the newer
         lookup's to mirror.
+
+        Two edges remove a copy that could have stayed, costing one whole
+        download on the next start, never a stale answer: a lookup started
+        right after ``close()`` clears the closed flag while an older
+        lookup's request is still in flight, and that older lookup then
+        finds its export no longer stored -- whether a revalidation (the
+        cache can't say why an entry went) or a 200, which counts as one no
+        copy can hold.
         """
         root = self._client.cache_dir
         if root is None or self._closed:

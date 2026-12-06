@@ -1659,3 +1659,102 @@ async def test_a_parse_read_back_is_released_again_when_stale(
         stored = catalog._cache.stored(url)
         assert stored is not None
         assert stored.value.rows is None
+
+
+async def test_two_lookups_sharing_a_304_that_removes_the_copy_send_one_request(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        await catalog.get_gtfs_feed("mdb-10")
+        clock.now += 3600
+        timers.scheduled.pop()[1]()  # released: both lookups read it back
+
+        async def no_ticket() -> None:
+            return None  # no thread hop: both lookups join one request
+
+        monkeypatch.setattr(catalog, "_ticket_for_fetch", no_ticket)
+        # The second read back starts only once the first lookup's mirror
+        # removed the copy, so it finds the body gone.
+        removed = threading.Event()
+        drop_copy, reread = public_catalog._drop_copy, public_catalog._reread
+        reads: list[None] = []
+
+        def dropped(*args: Any) -> None:
+            drop_copy(*args)
+            removed.set()
+
+        def late_reread(path: Path, digest: str) -> CatalogRows | None:
+            reads.append(None)
+            if len(reads) == 2:
+                assert removed.wait(10)
+            return reread(path, digest)
+
+        monkeypatch.setattr(public_catalog, "_drop_copy", dropped)
+        monkeypatch.setattr(public_catalog, "_reread", late_reread)
+        headers = {"ETag": '"e1"', "Cache-Control": "no-store"}
+        mock_api.get(CSV_PATH, status=304, headers=headers)
+        _serve_export(mock_api)  # what a second request would get
+        first, second = await asyncio.gather(
+            catalog.get_gtfs_feed("mdb-10"), catalog.get_gtfs_feed("mdb-10")
+        )
+        assert first == second
+        assert len(reads) == 2
+        assert len(mock_api.requests) == 2  # the 200, then the one shared 304
+        assert _copies(tmp_path) == []
+
+
+async def test_an_unexpected_copy_error_reaches_the_waiting_lookup(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any) -> Path:
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(public_catalog, "_write_copy", broken)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+    ) as client:
+        with pytest.raises(RuntimeError, match="a bug"):
+            await client.public_catalog.get_gtfs_feed("mdb-10")
+
+
+async def test_an_unexpected_copy_error_no_lookup_waits_for_is_not_reported(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def broken(*_args: Any) -> Path:
+        entered.set()
+        assert release.wait(10)
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(public_catalog, "_write_copy", broken)
+    _serve_export(mock_api)
+    reported: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        async with MobilityFeedsClient(
+            public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+        ) as client:
+            lookup = asyncio.create_task(client.public_catalog.get_gtfs_feed("mdb-10"))
+            assert await asyncio.to_thread(entered.wait, 10)
+            write = _copy_write()
+            lookup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await lookup
+            release.set()
+            await asyncio.wait({write})
+            del write
+            gc.collect()  # an unretrieved failure is reported when collected
+    finally:
+        loop.set_exception_handler(None)
+    assert reported == []
