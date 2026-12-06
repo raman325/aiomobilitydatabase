@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
+import os
 import re
+import tempfile
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -23,6 +26,7 @@ from ..client import _require_id, _typed
 from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
+from ._cache_dirs import EXPORT_DIR, DirectoryPurgedError, run, ticket
 from ._catalog_csv import (
     CatalogFormatError,
     CatalogRows,
@@ -32,7 +36,7 @@ from ._catalog_csv import (
 )
 from ._documents import cached_document
 from ._extra import load_transit_handle
-from ._freshness import FreshnessCache, Validators
+from ._freshness import Fields, FreshnessCache, Validators
 from ._urls import redact, require_caller_inputs
 from .exceptions import (
     FeedParseError,
@@ -68,13 +72,16 @@ class _Export:
     when its freshness ends, until read again from ``path``, that copy
     under ``cache_dir``. ``raw`` is the body, kept only until it has been
     written there. ``sha256`` identifies the body, so a damaged copy is
-    never read back.
+    never read back. ``written`` are the header fields last written with
+    the copy (see :data:`_PERSISTED_FIELDS`): a 304 that changes them has
+    them written again.
     """
 
     rows: CatalogRows | None
     sha256: str
     raw: bytes | None = None
     path: Path | None = None
+    written: dict[str, tuple[str, ...]] | None = None
 
 
 class PublicCatalog:
@@ -160,17 +167,26 @@ class PublicCatalog:
         # Set by close(), cleared by the next lookup: a fetch still running
         # at close() stores nothing a closed catalog would keep.
         self._closed = False
+        # A copy on disk seeds the cache once, before the first request.
+        self._seed_lock = asyncio.Lock()
+        self._seeded = False
 
     async def _rows(self) -> CatalogRows:
         """Return the export's parse, revalidating it once stale.
 
-        The parse is held with the stored response while a 304 can answer
-        with it (the response has a validator): for as long as the
-        client. One with no validator can never be revalidated; it goes
-        when its freshness ends (see :meth:`_expire`), and the next lookup
-        fetches the export whole. ``close()`` releases it at once.
+        Without ``cache_dir`` the parse is held with the stored response
+        while a 304 can answer with it, and one no 304 can answer for goes
+        when its freshness ends (see :meth:`_expire`). With ``cache_dir``
+        the body is kept on disk with its validators, so the parse is
+        released when its freshness ends, and this client, or any client
+        after a restart, revalidates instead of downloading: a 304 reads
+        the copy back.
         """
         self._closed = False  # a catalog kept past close() is used again
+        async with self._seed_lock:
+            if not self._seeded:
+                await self._seed_from_disk()
+                self._seeded = True
         for _attempt in range(3):
             export = await cached_document(
                 self._cache,
@@ -182,17 +198,110 @@ class PublicCatalog:
                 parse=self._parse,
             )
             rows = export.rows
-            export.raw = None
+            raw, export.raw = export.raw, None
+            if raw is not None:
+                await self._persist(export, raw)
+                del raw
+            elif export.path is not None:
+                await self._rewrite_fields(export, export.path)
+            if rows is None and export.path is not None:
+                rows = await self._reload(export.path, export.sha256)
             if rows is not None:
+                export.rows = rows
+                if export.path is not None:
+                    # A copy just written or read back: _parse's _keep ran
+                    # before it existed. The timer releases the parse when
+                    # its freshness ends.
+                    self._keep()
                 return rows
             self._forget(export)
-        # Reached only if the export is released (the client closing, or
-        # its freshness ending) between each of three fetches and this
-        # check.
+        # Reached only if the export is released, and its copy unusable,
+        # between each of three fetches and this check.
         raise FeedParseError(
             "Public catalog export was released while being read; try again",
             url=redact(self._url),
         )
+
+    async def _seed_from_disk(self) -> None:
+        """Seed the cache with the copy on disk, if there is a usable one."""
+        root = self._client.cache_dir
+        if root is None:
+            return
+        found = await asyncio.to_thread(_read_copy, root, self._url)
+        if found is None:
+            return
+        digest, answered, fields, body = found
+        seeded = _Export(None, digest, path=body, written=fields)
+        self._cache.seed(self._url, seeded, fields, answered)
+
+    async def _persist(self, export: _Export, raw: bytes) -> None:
+        """Keep a newly fetched export on disk, if it can ever be revalidated.
+
+        Only a stored, unredirected response with a validator: a copy
+        can't record the freshness of each hop of a redirect. Best effort:
+        an OSError, or a purge of the cache meanwhile, leaves it in memory
+        only.
+        """
+        root = self._client.cache_dir
+        if root is None:
+            return
+        stored = self._cache.stored(self._url)
+        if stored is None or stored.value is not export or stored.redirected:
+            return
+        if stored.url is None or Validators.from_fields(stored.fields) is None:
+            return
+        fields = _persisted(stored.fields)
+        meta = _copy_meta(self._url, stored.url, export.sha256, fields)
+        try:
+            export.path = await asyncio.to_thread(
+                _write_copy, root, self._url, raw, meta
+            )
+        except (OSError, DirectoryPurgedError):
+            return
+        export.written = fields
+
+    async def _rewrite_fields(self, export: _Export, body: Path) -> None:
+        """Write the copy's header fields again when a 304 changed them.
+
+        A 304's fields replace the stored ones (RFC 9111 section 4.3.4),
+        so a client seeded after a restart must start from those: from the
+        200's, a bare 304 then would keep the export fresh past a
+        ``no-cache`` or an ``Age`` a later 304 brought. Only the metadata
+        is written; the body at ``body``, and its digest, stay. Tried once
+        for each change. A rewrite that fails leaves no metadata (see
+        :func:`_write_fields`): the next start fetches whole. A purge
+        meanwhile deleted the copy: the export is then kept in memory
+        only, as one never written.
+        """
+        stored = self._cache.stored(self._url)
+        if stored is None or stored.value is not export:
+            return
+        fields = _persisted(stored.fields)
+        if fields == export.written:
+            return
+        export.written = fields
+        meta = _copy_meta(self._url, stored.url, export.sha256, fields)
+        try:
+            await asyncio.to_thread(_write_fields, body, meta)
+        except OSError:
+            return
+        except DirectoryPurgedError:
+            export.path = None
+            self._keep()  # cancels the timer: kept as an export never written
+
+    @staticmethod
+    async def _reload(path: Path, digest: str) -> CatalogRows | None:
+        """Read a released parse back from ``path``; None if the copy is unusable.
+
+        Unusable: gone or unreadable, no longer matching ``digest``, or no
+        export this library reads (a copy another version of it wrote).
+        Two lookups finding the parse released at once each read it back;
+        the later parse is the one kept.
+        """
+        try:
+            return await asyncio.to_thread(_reread, path, digest)
+        except (OSError, CatalogFormatError):
+            return None
 
     async def _parse(self, raw: bytes, shown: str | None) -> _Export:
         """Read a fetched export, and set its timer once the cache stores it.
@@ -215,9 +324,11 @@ class PublicCatalog:
     def _keep(self) -> None:
         """Set the timer for the stored export going stale, if it needs one.
 
-        None is needed while the stored export has a validator: a 304
-        answers with its parse, held until the client closes. A timer set
-        before, for this export or one no longer stored, is cancelled.
+        None is needed while the stored export has a validator and no copy
+        on disk: a 304 answers with its parse, held until the client
+        closes. With a copy, the timer releases the parse when its
+        freshness ends; with no validator, it drops the export. A timer
+        set before, for this export or one no longer stored, is cancelled.
 
         An export replaced since the last call is released: an error from
         a failed fetch of it (its traceback) may still refer to it. After
@@ -236,7 +347,12 @@ class PublicCatalog:
         if seen is not None and seen is not current:
             seen.rows = seen.raw = None
         self._seen = None if current is None else weakref.ref(current)
-        if stored is None or Validators.from_fields(stored.fields) is not None:
+        if stored is None:
+            return
+        if (
+            stored.value.path is None
+            and Validators.from_fields(stored.fields) is not None
+        ):
             return
         delay = self._cache.remaining(self._url) or 0.0
         self._release_timer = self._schedule(delay, partial(self._expire, stored.value))
@@ -245,8 +361,9 @@ class PublicCatalog:
         """Act on ``export`` going stale (the timer's callback, on the loop).
 
         Still fresh -- a fetch extended it meanwhile, or the timer fired
-        early -- it is set again. Otherwise the export goes, from a task:
-        see :meth:`_drop_stale`.
+        early -- it is set again. Otherwise a parse with a copy on disk is
+        released; one without goes with its entry, from a task: see
+        :meth:`_drop_stale`.
         """
         self._release_timer = None  # fired: its handle no longer refers to it
         stored = self._cache.stored(self._url)
@@ -256,6 +373,11 @@ class PublicCatalog:
             self._release_timer = self._schedule(
                 remaining, partial(self._expire, export)
             )
+            return
+        if export.path is not None:
+            # The copy on disk answers a 304: the stored response and its
+            # validators stay, and the parse is read back when needed.
+            export.rows = None
             return
         task = asyncio.get_running_loop().create_task(self._drop_stale(export))
         self._expiring.add(task)
@@ -495,6 +617,146 @@ async def _read(raw: bytes, shown: str | None) -> _Export:
 def _parsed(raw: bytes) -> tuple[CatalogRows, str]:
     """Parse an export's body and hash it, on one worker thread."""
     return read_catalog(raw), hashlib.sha256(raw).hexdigest()
+
+
+# The stored header fields a copy keeps: what revalidates it (validators),
+# dates it, and says how long a 304 keeps it fresh.
+_PERSISTED_FIELDS = (
+    "age",
+    "cache-control",
+    "date",
+    "etag",
+    "expires",
+    "last-modified",
+    "vary",
+)
+
+
+def _persisted(fields: Fields) -> dict[str, tuple[str, ...]]:
+    """Return the stored header fields a copy keeps, of ``fields``."""
+    return {name: tuple(fields[name]) for name in _PERSISTED_FIELDS if name in fields}
+
+
+def _copy_meta(
+    url: str, answered: str | None, digest: str, fields: dict[str, tuple[str, ...]]
+) -> dict[str, object]:
+    """Return a copy's metadata, as :func:`_read_copy` reads it back."""
+    return {
+        "url": url,
+        "answered": answered,
+        "sha256": digest,
+        "fields": {name: list(values) for name, values in fields.items()},
+    }
+
+
+def _copy_paths(root: Path, url: str) -> tuple[Path, Path]:
+    """Return the body and metadata paths of the copy for ``url`` under ``root``."""
+    name = hashlib.sha256(url.encode()).hexdigest()[:16]
+    directory = root / EXPORT_DIR
+    return directory / f"{name}.csv", directory / f"{name}.json"
+
+
+def _replace(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically: a scratch file, then a rename."""
+    fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        Path(scratch).replace(path)
+    except BaseException:
+        Path(scratch).unlink(missing_ok=True)
+        raise
+
+
+def _write_copy(root: Path, url: str, raw: bytes, meta: dict[str, object]) -> Path:
+    """Write the export's copy under the purge registry (worker thread).
+
+    The body first, then the metadata naming its SHA-256: a reader racing
+    a writer sees a digest that doesn't match and reads no copy. A purge
+    of the cache meanwhile raises :class:`DirectoryPurgedError` (it waits
+    for the write, then deletes what was written).
+    """
+    body, meta_path = _copy_paths(root, url)
+    held = ticket(root, body.parent)
+
+    def write() -> Path:
+        body.parent.mkdir(parents=True, exist_ok=True)
+        _replace(body, raw)
+        _replace(meta_path, json.dumps(meta).encode())
+        return body
+
+    return run(held, write)
+
+
+def _write_fields(body: Path, meta: dict[str, object]) -> None:
+    """Write a copy's metadata again, under the purge registry (worker thread).
+
+    The body at ``body`` stays as it is. The directory is never made:
+    metadata without its body is no copy. The write is atomic, so a reader
+    sees the old metadata or the new; one that fails removes the old, so
+    no restart seeds fields a 304 has since replaced. A purge of the cache
+    meanwhile raises :class:`DirectoryPurgedError` (it waits for the
+    write, then deletes the copy).
+    """
+    meta_path = body.with_suffix(".json")
+    held = ticket(body.parent.parent, body.parent)
+
+    def write() -> None:
+        try:
+            _replace(meta_path, json.dumps(meta).encode())
+        except OSError:
+            meta_path.unlink(missing_ok=True)
+            raise
+
+    run(held, write)
+
+
+def _read_copy(
+    root: Path, url: str
+) -> tuple[str, str, dict[str, tuple[str, ...]], Path] | None:
+    """Return the copy's digest, answering URL, fields and body path, or None.
+
+    Reads only the metadata (worker thread): the body is read, and checked
+    against the digest, when a 304 says it is still current. None when
+    there is no usable copy, or it was kept for another URL.
+    """
+    body, meta_path = _copy_paths(root, url)
+    try:
+        meta = json.loads(meta_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("url") != url or not body.is_file():
+        return None
+    digest = meta.get("sha256")
+    answered = meta.get("answered")
+    fields = _kept_fields(meta.get("fields"))
+    if not (isinstance(digest, str) and isinstance(answered, str)) or fields is None:
+        return None
+    return digest, answered, fields, body
+
+
+def _kept_fields(fields: object) -> dict[str, tuple[str, ...]] | None:
+    """Return a copy's header fields, checked: None unless each is a kept field."""
+    if not isinstance(fields, dict):
+        return None
+    kept: dict[str, tuple[str, ...]] = {}
+    for name, values in fields.items():
+        if (
+            name not in _PERSISTED_FIELDS
+            or not isinstance(values, list)
+            or not all(isinstance(value, str) for value in values)
+        ):
+            return None
+        kept[name] = tuple(values)
+    return kept
+
+
+def _reread(path: Path, digest: str) -> CatalogRows | None:
+    """Read the copy's body back; None when it no longer matches its digest."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        return None
+    return read_catalog(raw)
 
 
 # The lookups below return their error rather than raise it: raised in a

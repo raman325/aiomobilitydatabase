@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
+import json
+import threading
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
 
 import aiohttp
 import pytest
@@ -18,8 +23,10 @@ from aiomobilitydatabase.feeds import (
     MobilityFeedsError,
     StaticDataUnavailableError,
     WrongFeedTypeError,
+    _cache_dirs,
     public_catalog,
 )
+from aiomobilitydatabase.feeds._cache_dirs import EXPORT_DIR
 from aiomobilitydatabase.feeds._catalog_csv import CatalogRows
 from aiomobilitydatabase.feeds.public_catalog import PublicCatalog
 
@@ -700,3 +707,541 @@ async def test_a_lookup_waiting_across_close_still_gets_its_feed(
         assert (await lookup).id == "mdb-10"
         assert len(mock_api.requests) == 1
         assert catalog._cache.stored(url) is None
+
+
+def _copies(root: Path) -> list[str]:
+    directory = root / EXPORT_DIR
+    if not directory.exists():
+        return []
+    return sorted(path.suffix for path in directory.iterdir())
+
+
+async def test_a_new_client_revalidates_the_export_kept_on_disk(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        expected = await first.public_catalog.get_gtfs_feed("mdb-10")
+    assert _copies(tmp_path) == [".csv", ".json"]
+    mock_api.get(CSV_PATH, status=304, headers=NOT_MODIFIED)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert await second.public_catalog.get_gtfs_feed("mdb-10") == expected
+    assert mock_api.requests[-1].headers.get("If-None-Match") == '"e1"'
+
+
+async def test_a_released_parse_is_read_back_from_disk_after_a_304(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        expected = await catalog.get_gtfs_feed("mdb-10")
+        ((delay, expire),) = timers.scheduled
+        assert delay == pytest.approx(3600, abs=2)
+        clock.now += 3600
+        expire()
+        assert not catalog._expiring  # released at once, nothing discarded
+        stored = catalog._cache.stored(url)
+        assert stored is not None  # kept: the copy on disk answers a 304
+        assert stored.value.rows is None
+        del stored
+        mock_api.get(CSV_PATH, status=304, headers=NOT_MODIFIED)
+        assert await catalog.get_gtfs_feed("mdb-10") == expected
+        assert mock_api.requests[-1].headers.get("If-None-Match") == '"e1"'
+
+
+async def test_a_released_parse_whose_copy_is_gone_is_fetched_again_whole(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        await catalog.get_gtfs_feed("mdb-10")
+        clock.now += 3600
+        timers.scheduled[0][1]()
+        (body,) = (tmp_path / EXPORT_DIR).glob("*.csv")
+        body.unlink()  # reading it back raises OSError
+        mock_api.get(CSV_PATH, status=304, headers=NOT_MODIFIED)
+        _serve_export(mock_api, etag='"e2"')
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    conditional, whole = mock_api.requests[-2:]
+    assert conditional.headers.get("If-None-Match") == '"e1"'
+    assert "If-None-Match" not in whole.headers
+
+
+async def test_a_damaged_copy_is_fetched_again_whole(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        await first.public_catalog.get_gtfs_feed("mdb-10")
+    (csv_copy,) = (tmp_path / EXPORT_DIR).glob("*.csv")
+    csv_copy.write_bytes(b"id,data_type\n")
+    mock_api.get(CSV_PATH, status=304, headers=NOT_MODIFIED)
+    _serve_export(mock_api, etag='"e2"')
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert (await second.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    conditional, whole = mock_api.requests[-2:]
+    assert conditional.headers.get("If-None-Match") == '"e1"'
+    assert "If-None-Match" not in whole.headers
+
+
+async def test_a_copy_kept_for_another_url_is_not_used(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        await first.public_catalog.get_gtfs_feed("mdb-10")
+    # As if two URLs' hashes collided: the copy names the other URL.
+    (meta_path,) = (tmp_path / EXPORT_DIR).glob("*.json")
+    meta = json.loads(meta_path.read_bytes())
+    meta["url"] = "https://example.com/other/feeds_v2.csv"
+    meta_path.write_text(json.dumps(meta))
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert (await second.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    assert "If-None-Match" not in mock_api.requests[-1].headers
+
+
+async def test_an_export_without_a_validator_is_not_written(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    _serve_export(mock_api, etag=None)
+    async with MobilityFeedsClient(
+        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+    ) as client:
+        await client.public_catalog.get_gtfs_feed("mdb-10")
+    assert _copies(tmp_path) == []
+
+
+async def test_a_redirected_export_is_not_written(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    moved = "/moved/feeds_v2.csv"
+    url = mock_api.url(CSV_PATH)
+    mock_api.get(
+        CSV_PATH,
+        status=301,
+        headers={"Location": mock_api.url(moved), "Cache-Control": "max-age=3600"},
+    )
+    _serve_export(mock_api, path=moved)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.redirected
+    assert _copies(tmp_path) == []
+
+
+async def test_a_purge_while_the_copy_is_written_leaves_no_copy(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    purger: list[threading.Thread] = []
+    replace = public_catalog._replace
+
+    def purge_midway(path: Path, data: bytes) -> None:
+        replace(path, data)
+        if purger:
+            return
+        # A purge of everything starts with the body written: it
+        # invalidates the write's ticket, then waits for the write to end.
+        purger.append(
+            threading.Thread(target=_cache_dirs.purge_cache, args=(tmp_path, None))
+        )
+        purger[0].start()
+        root = _cache_dirs._key(tmp_path)
+        with _cache_dirs._changed:
+            assert _cache_dirs._changed.wait_for(
+                lambda: _cache_dirs._state(root).purges > 0, timeout=10
+            )
+
+    monkeypatch.setattr(public_catalog, "_replace", purge_midway)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.path is None  # refused under the purge: memory only
+    await asyncio.to_thread(purger[0].join, 10)
+    assert _copies(tmp_path) == []
+
+
+async def test_purging_a_feed_keeps_the_export_and_purging_all_removes_it(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+    ) as client:
+        await client.public_catalog.get_gtfs_feed("mdb-10")
+        (tmp_path / "mdb-10").mkdir()
+        await client.purge_cache("mdb-10")
+        assert _copies(tmp_path) == [".csv", ".json"]
+        await client.purge_cache()
+        assert _copies(tmp_path) == []
+
+
+async def test_a_copy_that_cannot_be_written_is_skipped(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    (tmp_path / EXPORT_DIR).write_text("a file where the directory goes")
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+    ) as client:
+        assert (await client.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+
+
+def test_a_failed_replace_leaves_no_scratch_file(tmp_path: Path) -> None:
+    target = tmp_path / "copy.csv"
+    target.mkdir()  # a directory where the file goes: the rename fails
+    with pytest.raises(OSError):
+        public_catalog._replace(target, b"data")
+    assert [path.name for path in tmp_path.iterdir()] == ["copy.csv"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"sha256": 5},
+        {"answered": None},
+        {"fields": ["etag"]},
+        {"fields": {"set-cookie": ["a=b"]}},
+        {"fields": {"etag": '"e1"'}},
+        # Each with a usable validator beside the damage: used, the copy
+        # would draw a conditional request.
+        {"fields": {"etag": ['"e1"'], "set-cookie": ["a=b"]}},
+        {"fields": {"etag": ['"e1"'], "cache-control": "max-age=60"}},
+        {"fields": {"etag": ['"e1"'], "vary": [5]}},
+    ],
+)
+async def test_a_copy_with_unusable_metadata_is_not_used(
+    mock_api: MockApi, tmp_path: Path, damage: dict[str, Any]
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        await first.public_catalog.get_gtfs_feed("mdb-10")
+    (meta_path,) = (tmp_path / EXPORT_DIR).glob("*.json")
+    meta_path.write_text(json.dumps({**json.loads(meta_path.read_bytes()), **damage}))
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert (await second.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    assert "If-None-Match" not in mock_api.requests[-1].headers
+
+
+async def test_a_copy_whose_body_is_gone_is_not_used(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        await first.public_catalog.get_gtfs_feed("mdb-10")
+    (body,) = (tmp_path / EXPORT_DIR).glob("*.csv")
+    body.unlink()
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert (await second.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    assert "If-None-Match" not in mock_api.requests[-1].headers
+
+
+async def test_a_copy_this_library_cannot_read_is_fetched_again_whole(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        await first.public_catalog.get_gtfs_feed("mdb-10")
+    # A body matching its digest that is no export this version reads (as
+    # a copy another version wrote could be).
+    unreadable = b"name\nx\n"
+    (body,) = (tmp_path / EXPORT_DIR).glob("*.csv")
+    body.write_bytes(unreadable)
+    (meta_path,) = (tmp_path / EXPORT_DIR).glob("*.json")
+    meta = json.loads(meta_path.read_bytes())
+    meta["sha256"] = hashlib.sha256(unreadable).hexdigest()
+    meta_path.write_text(json.dumps(meta))
+    mock_api.get(CSV_PATH, status=304, headers=NOT_MODIFIED)
+    _serve_export(mock_api, etag='"e2"')
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        assert (await second.public_catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+    conditional, whole = mock_api.requests[-2:]
+    assert conditional.headers.get("If-None-Match") == '"e1"'
+    assert "If-None-Match" not in whole.headers
+
+
+async def test_an_abandoned_first_lookup_is_written_by_the_next(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    read = public_catalog._read
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def held_read(raw: bytes, shown: str | None) -> public_catalog._Export:
+        reading.set()
+        await resume.wait()
+        return await read(raw, shown)
+
+    monkeypatch.setattr(public_catalog, "_read", held_read)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        first = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await reading.wait()
+        (fetch,) = catalog._cache._sent
+        first.cancel()
+        resume.set()
+        await asyncio.wait({fetch})
+        del fetch
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # Stored with its body and no copy yet: no timer, nothing written.
+        assert timers.scheduled == []
+        assert _copies(tmp_path) == []
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        assert _copies(tmp_path) == [".csv", ".json"]
+        assert len(timers.scheduled) == 1
+        assert len(mock_api.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("revalidated", "left"),
+    [({"Cache-Control": "no-cache"}, 0), ({"Age": "3000"}, 600)],
+    ids=["no-cache", "age"],
+)
+async def test_a_304_s_fields_reach_the_copy_for_the_next_client(
+    mock_api: MockApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revalidated: dict[str, str],
+    left: float,
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(public_catalog_url=url, cache_dir=tmp_path) as first:
+        catalog = first.public_catalog
+        clock = Clock()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", Timers())
+        await catalog.get_gtfs_feed("mdb-10")
+        clock.now += 3600
+        # The 304's fields replace the stored ones (RFC 9111 section 4.3.4).
+        mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', **revalidated})
+        await catalog.get_gtfs_feed("mdb-10")
+        assert catalog._cache.remaining(url) == pytest.approx(left, abs=5)
+    # After a restart a bare 304 leaves freshness where memory had it.
+    mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"'})
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as second:
+        catalog = second.public_catalog
+        monkeypatch.setattr(catalog, "_schedule", Timers())
+        await catalog.get_gtfs_feed("mdb-10")
+        assert mock_api.requests[-1].headers.get("If-None-Match") == '"e1"'
+        assert catalog._cache.remaining(url) == pytest.approx(left, abs=5)
+
+
+async def test_a_fresh_lookup_rewrites_nothing(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=tmp_path
+    ) as client:
+        await client.public_catalog.get_gtfs_feed("mdb-10")
+        written: list[Path] = []
+        monkeypatch.setattr(public_catalog, "_replace", lambda p, _d: written.append(p))
+        await client.public_catalog.get_gtfs_feed("mdb-10")
+        assert written == []
+
+
+async def test_a_failed_rewrite_drops_the_copy_s_fields(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock = Clock()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", Timers())
+        await catalog.get_gtfs_feed("mdb-10")
+
+        def refuse(path: Path, data: bytes) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(public_catalog, "_replace", refuse)
+        clock.now += 3600
+        mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', "Age": "3000"})
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        # The old fields would make a restart fresh for too long: none kept,
+        # so the next start fetches whole.
+        assert _copies(tmp_path) == [".csv"]
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.path is not None  # the body still reads back
+
+
+async def test_a_rewrite_with_the_copy_gone_writes_no_lone_fields(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock = Clock()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", Timers())
+        await catalog.get_gtfs_feed("mdb-10")
+        for path in (tmp_path / EXPORT_DIR).iterdir():
+            path.unlink()
+        (tmp_path / EXPORT_DIR).rmdir()  # removed by hand, not by a purge
+        clock.now += 3600
+        mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', "Age": "3000"})
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        assert _copies(tmp_path) == []
+
+
+async def test_a_purge_while_the_fields_are_rewritten_leaves_no_copy(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, handles = Clock(), []
+
+        def schedule(delay: float, callback: Callable[[], None]) -> Handle:
+            handles.append(Handle())
+            return handles[-1]
+
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", schedule)
+        await catalog.get_gtfs_feed("mdb-10")
+        (timer,) = handles  # set for the parse's release, with the copy
+        purger: list[threading.Thread] = []
+        replace = public_catalog._replace
+
+        def purge_midway(path: Path, data: bytes) -> None:
+            replace(path, data)
+            # A purge of everything starts with the fields written: it
+            # invalidates the rewrite's ticket, then waits for it to end.
+            purger.append(
+                threading.Thread(target=_cache_dirs.purge_cache, args=(tmp_path, None))
+            )
+            purger[0].start()
+            root = _cache_dirs._key(tmp_path)
+            with _cache_dirs._changed:
+                assert _cache_dirs._changed.wait_for(
+                    lambda: _cache_dirs._state(root).purges > 0, timeout=10
+                )
+
+        monkeypatch.setattr(public_catalog, "_replace", purge_midway)
+        clock.now += 3600
+        mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', "Age": "3000"})
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.path is None  # the purge took the copy: memory only
+        assert stored.value.rows is not None
+        del stored
+        # Held for a 304, as an export never written: no timer releases it.
+        assert timer.cancelled
+        assert catalog._release_timer is None
+        await asyncio.to_thread(purger[0].join, 10)
+        assert _copies(tmp_path) == []
+
+
+async def test_a_parse_released_with_a_copy_on_disk_is_not_pinned(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        await catalog.get_gtfs_feed("mdb-10")
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.rows is not None
+        assert stored.value.raw is None  # the body went to disk
+        rows = weakref.ref(stored.value.rows)
+        del stored
+        clock.now += 3600
+        timers.scheduled.pop()[1]()
+        gc.collect()
+        assert rows() is None
+
+
+async def test_a_304_that_may_not_be_stored_rewrites_nothing(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(CSV_PATH)
+    _serve_export(mock_api)
+    async with MobilityFeedsClient(
+        public_catalog_url=url, cache_dir=tmp_path
+    ) as client:
+        catalog = client.public_catalog
+        clock = Clock()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", Timers())
+        await catalog.get_gtfs_feed("mdb-10")
+        (meta_path,) = (tmp_path / EXPORT_DIR).glob("*.json")
+        written = meta_path.read_bytes()
+        clock.now += 3600
+        headers = {"ETag": '"e1"', "Cache-Control": "no-store"}
+        mock_api.get(CSV_PATH, status=304, headers=headers)
+        assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
+        # The cache let the entry go: nothing stored to write fields of. The
+        # copy stays as written; a client seeded from it revalidates first.
+        assert catalog._cache.stored(url) is None
+        assert meta_path.read_bytes() == written
