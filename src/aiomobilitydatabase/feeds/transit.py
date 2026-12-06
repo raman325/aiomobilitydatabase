@@ -2532,6 +2532,10 @@ class TransitFeedHandle:
             held = feed_ticket
             db_path = feed_dir / STATIC_DB_FILENAME
             if source.dataset_id is not None:
+                if stopped():
+                    # The handle closed while its catalog record or HEAD was
+                    # read: no cached index is opened only to be closed.
+                    raise BuildCancelledError
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
@@ -2562,6 +2566,10 @@ class TransitFeedHandle:
                     partial(_sha256_of_file, zip_path), lambda _sha: None, scratch
                 )
                 dataset_id = f"sha256:{sha}"
+            if stopped():
+                # Closed during the transfer's end or the hash: no cached
+                # index is opened, nor a build started, only to be closed.
+                raise BuildCancelledError
             if (
                 dataset_id != source.dataset_id
                 and db_path is not None

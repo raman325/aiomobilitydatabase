@@ -1218,3 +1218,67 @@ async def test_a_purge_mid_download_on_an_open_handle_still_raises(
             await handle.refresh_static()
         handle.close()
     assert reads == [1]
+
+
+class _Opens:
+    """Every StaticIndex.open_cached call, recorded by dataset id."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked: list[str] = []
+        open_cached = StaticIndex.open_cached.__func__  # type: ignore[attr-defined]
+
+        def recorded(cls: type[StaticIndex], *args: Any) -> StaticIndex | None:
+            self.asked.append(args[1])
+            return open_cached(cls, *args)
+
+        monkeypatch.setattr(StaticIndex, "open_cached", classmethod(recorded))
+
+
+async def test_a_close_before_the_cache_is_read_opens_nothing(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+
+        async def close_while_probing(*_args: Any) -> str | None:
+            handle.close()
+            return 'etag:"v2"'
+
+        monkeypatch.setattr(
+            TransitFeedHandle,
+            "_probe_direct_dataset_id",
+            staticmethod(close_while_probing),
+        )
+        opens = _Opens(monkeypatch)
+        assert await handle.refresh_static() is False
+    assert opens.asked == []
+
+
+async def test_a_close_during_the_hash_opens_nothing(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient(cache_dir=tmp_path) as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        # No validators: the download's hash names the dataset.
+        mock_api.head(STATIC_PATH)
+        mock_api.get(
+            STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+        )
+        sha256_of_file = transit._sha256_of_file
+        hashing, closed = threading.Event(), threading.Event()
+
+        def held_hash(path: Path) -> str:
+            hashing.set()
+            assert closed.wait(10)
+            return sha256_of_file(path)
+
+        monkeypatch.setattr(transit, "_sha256_of_file", held_hash)
+        opens = _Opens(monkeypatch)
+        refresh = asyncio.create_task(handle.refresh_static())
+        assert await asyncio.to_thread(hashing.wait, 10)
+        handle.close()
+        closed.set()
+        assert await refresh is False
+    assert opens.asked == []
