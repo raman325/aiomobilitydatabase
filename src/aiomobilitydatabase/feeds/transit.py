@@ -49,7 +49,9 @@ from .exceptions import (
     MobilityFeedsError,
     SourceAuthenticationError,
     SourceConnectionError,
+    StaticDataInterruptedError,
     StaticDataUnavailableError,
+    WrongFeedTypeError,
 )
 from .geo import Circle, in_circle, polygon_overlaps_circle
 from .models import (
@@ -1996,7 +1998,9 @@ class TransitFeedHandle:
             if rt_self.id not in {rt.id for rt in rt_feeds}:
                 rt_feeds.append(rt_self)
         else:
-            raise ValueError(f"Feed {feed_id} is {feed.data_type}; use get_gbfs_feed()")
+            raise WrongFeedTypeError(
+                f"Feed {feed_id} is {feed.data_type}; use get_gbfs_feed()"
+            )
         loaded = await cls._ensure_index(client, static_feed, on_progress)
         return cls(
             client,
@@ -2190,7 +2194,7 @@ class TransitFeedHandle:
             if loaded.index.dataset_id == dataset.id:
                 return loaded
             await asyncio.to_thread(loaded.index.close)
-        raise StaticDataUnavailableError(
+        raise StaticDataInterruptedError(
             "The feed's index was replaced twice by concurrent builds of "
             "another dataset; try again later"
         )

@@ -30,7 +30,11 @@ from ._documents import cached_document
 from ._extra import load_transit_handle
 from ._freshness import FreshnessCache
 from ._urls import redact, require_caller_inputs
-from .exceptions import FeedParseError, StaticDataUnavailableError
+from .exceptions import (
+    FeedParseError,
+    StaticDataUnavailableError,
+    WrongFeedTypeError,
+)
 from .models import (
     PublicGbfsFeed,
     PublicGtfsFeed,
@@ -193,7 +197,7 @@ class PublicCatalog:
         rebuilds.
 
         Raises :class:`MobilityDatabaseNotFoundError` for an id no feed has,
-        ``ValueError`` for a GBFS id, and
+        :class:`WrongFeedTypeError` (a ``ValueError``) for a GBFS id, and
         :class:`StaticDataUnavailableError` when the static feed has no
         hosted dataset or a realtime feed references none, or names a
         GTFS Realtime or GBFS feed first. A realtime id whose first
@@ -213,7 +217,9 @@ class PublicCatalog:
         rows = await self._rows()
         feed = rows.by_id.get(key)
         if isinstance(feed, PublicGbfsFeed):
-            raise ValueError(f"Feed {key} is GBFS; use get_gbfs_feed_from_url()")
+            raise WrongFeedTypeError(
+                f"Feed {key} is GBFS; use get_gbfs_feed_from_url()"
+            )
         if isinstance(feed, PublicGtfsRtFeed):
             if not feed.feed_references:
                 raise StaticDataUnavailableError(

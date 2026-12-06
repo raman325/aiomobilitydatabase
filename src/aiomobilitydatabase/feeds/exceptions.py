@@ -79,7 +79,25 @@ class FeedParseError(MobilityFeedsError):
 class StaticDataUnavailableError(MobilityFeedsError):
     """The feed has no usable hosted static dataset.
 
-    Also raised, rarely, when concurrent builds of another dataset into the
-    same cache keep replacing this one's: that passes, and a later attempt
-    succeeds.
+    From the catalog API or the public catalog this lasts until the catalog
+    changes (no hosted dataset, a realtime feed referencing no static feed,
+    or one that isn't GTFS). The passing cases are the subclass
+    :class:`StaticDataInterruptedError`.
+    """
+
+
+class StaticDataInterruptedError(StaticDataUnavailableError):
+    """The static index couldn't be opened this time; a later attempt can succeed.
+
+    Concurrent builds of another dataset kept replacing this one's, a purge
+    of the feed's cache ran meanwhile (from any client in the process), or
+    the handle was closed during a refresh. Nothing about the feed is wrong.
+    """
+
+
+class WrongFeedTypeError(MobilityFeedsError, ValueError):
+    """The feed id names a feed of another type than the method serves.
+
+    A GBFS id given to a transit factory, for instance. Still a
+    ``ValueError``, which it was before it had a type of its own.
     """

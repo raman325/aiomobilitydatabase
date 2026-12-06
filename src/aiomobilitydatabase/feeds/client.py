@@ -285,7 +285,8 @@ class MobilityFeedsClient:
         all: a parse from such a response is reused while younger than the
         interval. It never extends a declared lifetime (``no-cache``,
         ``max-age=0``, an expired ``max-age``/``Expires``) or ``no-store``.
-        A negative interval raises ``ValueError``.
+        A negative interval raises ``ValueError``. A GBFS feed id raises
+        :class:`WrongFeedTypeError` (a ``ValueError``).
 
         ``skip_failed_realtime`` makes a realtime source that fails to
         fetch or parse drop out of that query instead of raising, so its

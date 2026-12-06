@@ -15,7 +15,9 @@ from .exceptions import (
     MobilityFeedsError,
     SourceAuthenticationError,
     SourceConnectionError,
+    StaticDataInterruptedError,
     StaticDataUnavailableError,
+    WrongFeedTypeError,
 )
 from .gbfs import GbfsFeedHandle
 from .geo import Circle
@@ -131,6 +133,7 @@ __all__ = [
     "SourceConnectionError",
     "StaticBuildPhase",
     "StaticBuildProgress",
+    "StaticDataInterruptedError",
     "StaticDataUnavailableError",
     "StationGroup",
     "Stop",
@@ -143,4 +146,5 @@ __all__ = [
     "VehiclePosition",
     "VehicleStopStatus",
     "WheelchairAccess",
+    "WrongFeedTypeError",
 ]
