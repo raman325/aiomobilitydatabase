@@ -366,6 +366,59 @@ async def test_an_abandoned_lookup_still_sets_the_timer_and_pins_nothing(
         assert export() is None  # body and parse with it: nothing pins it
 
 
+@pytest.mark.parametrize("release", ["drop", "close", "replace"])
+async def test_a_released_export_lets_go_of_its_body_too(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch, release: str
+) -> None:
+    _serve_export(mock_api, etag=None)
+    url = mock_api.url(CSV_PATH)
+    async with MobilityFeedsClient(public_catalog_url=url) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        read = public_catalog._read
+        reading, resume = asyncio.Event(), asyncio.Event()
+
+        async def held_read(raw: bytes, shown: str | None) -> public_catalog._Export:
+            reading.set()
+            await resume.wait()
+            return await read(raw, shown)
+
+        monkeypatch.setattr(public_catalog, "_read", held_read)
+        lookup = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await reading.wait()
+        (fetch,) = catalog._cache._sent
+        lookup.cancel()
+        resume.set()
+        await asyncio.wait({fetch})
+        del fetch
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+        monkeypatch.setattr(public_catalog, "_read", read)
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        # Held as a kept error's frames would hold it, body still on it.
+        kept = stored.value
+        del stored
+        assert kept.raw is not None
+        clock.now += 3600
+        if release == "drop":
+            ((_delay, expire),) = timers.scheduled
+            expire()
+            await asyncio.gather(*catalog._expiring)
+        elif release == "close":
+            await client.close()
+        else:
+            _serve_export(mock_api, etag=None)
+            await catalog.get_gtfs_feed("mdb-10")  # a new export replaces it
+            stored = catalog._cache.stored(url)
+            assert stored is not None
+            assert stored.value is not kept
+        assert kept.rows is None
+        assert kept.raw is None
+
+
 class Handle:
     """A timer handle Timers hands out, for what keeps or cancels it."""
 

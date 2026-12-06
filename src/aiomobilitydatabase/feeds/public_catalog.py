@@ -234,7 +234,7 @@ class PublicCatalog:
         current = None if stored is None else stored.value
         seen = None if self._seen is None else self._seen()
         if seen is not None and seen is not current:
-            seen.rows = None
+            seen.rows = seen.raw = None
         self._seen = None if current is None else weakref.ref(current)
         if stored is None or Validators.from_fields(stored.fields) is not None:
             return
@@ -272,7 +272,7 @@ class PublicCatalog:
         await self._cache.discard_if_stale(self._url, export)
         stored = self._cache.stored(self._url)
         if stored is None or stored.value is not export:
-            export.rows = None
+            export.rows = export.raw = None
 
     def _forget(self, export: _Export) -> None:
         """Discard the stored response if it is ``export`` (its parse is gone)."""
@@ -291,7 +291,7 @@ class PublicCatalog:
             self._release_timer = None
         stored = self._cache.stored(self._url)
         if stored is not None:
-            stored.value.rows = None
+            stored.value.rows = stored.value.raw = None
         self._cache.discard(self._url)
         if expiring := set(self._expiring):
             for task in expiring:
