@@ -126,6 +126,8 @@ class MobilityFeedsClient:
         if self._catalog is not None:
             await self._catalog.close()
             self._catalog = None
+        if self._public_catalog is not None:
+            await self._public_catalog._drop_export()  # deliberate friend access
         self._public_catalog = None
         if (
             self._owns_session
