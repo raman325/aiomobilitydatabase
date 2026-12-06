@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -1282,3 +1283,148 @@ async def test_a_close_during_the_hash_opens_nothing(
         closed.set()
         assert await refresh is False
     assert opens.asked == []
+
+
+def _one_byte_then(rest: asyncio.Event) -> Any:
+    """A dataset body that sends one byte, then stalls until ``rest`` is set."""
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(headers={"Content-Type": "application/zip"})
+        resp.content_length = len(BIG_BODY)
+        await resp.prepare(request)
+        await resp.write(BIG_BODY[:1])
+        await rest.wait()  # the client is gone by then
+        return resp
+
+    return respond
+
+
+class _ResponseCloses:
+    """Every aiohttp ClientResponse.close, counted (installed before the GET)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.count = 0
+        close = aiohttp.ClientResponse.close
+
+        def counted(resp: aiohttp.ClientResponse) -> None:
+            self.count += 1
+            close(resp)
+
+        monkeypatch.setattr(aiohttp.ClientResponse, "close", counted)
+
+
+async def _stalled_refresh(
+    mock_api: MockApi,
+    handle: TransitFeedHandle,
+    monkeypatch: pytest.MonkeyPatch,
+    rest: asyncio.Event,
+) -> asyncio.Task[bool]:
+    """A refresh whose second body read waits on a stalled source."""
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v2"'})
+    mock_api.get(STATIC_PATH, respond=_one_byte_then(rest))
+    waiting = asyncio.Event()
+
+    async def note(n: int) -> None:
+        if n == 2:
+            waiting.set()
+
+    _counted_reads(monkeypatch, before=note)
+    refresh = asyncio.create_task(handle.refresh_static())
+    # When this resumes, the second read has started and waits for data.
+    await waiting.wait()
+    return refresh
+
+
+async def test_closing_the_handle_then_the_client_ends_a_stalled_read(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    # A read timer long past the wait below: only the abort can end it.
+    async with MobilityFeedsClient(request_timeout=60) as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        rest = asyncio.Event()
+        refresh = await _stalled_refresh(mock_api, handle, monkeypatch, rest)
+        handle.close()
+        await client.close()  # a closed client's read timer never fires
+        # The timeout only turns a hang into a failure.
+        assert await asyncio.wait_for(refresh, 10) is False
+        rest.set()
+
+
+async def test_closing_the_handle_ends_a_stalled_read_at_once(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient(request_timeout=60) as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        rest = asyncio.Event()
+        closes = _ResponseCloses(monkeypatch)
+        refresh = await _stalled_refresh(mock_api, handle, monkeypatch, rest)
+        before = closes.count
+        handle.close()
+        # On the loop, the abort runs within close() itself.
+        assert closes.count == before + 1
+        assert await asyncio.wait_for(refresh, 10) is False
+        rest.set()
+
+
+async def test_closing_the_handle_off_the_loop_ends_a_stalled_read(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient(request_timeout=60) as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        rest = asyncio.Event()
+        refresh = await _stalled_refresh(mock_api, handle, monkeypatch, rest)
+        await asyncio.to_thread(handle.close)
+        assert await asyncio.wait_for(refresh, 10) is False
+        rest.set()
+
+
+async def test_an_abort_registered_after_the_close_runs_at_once() -> None:
+    closing = transit._Closing()
+    closing.set()
+    ran: list[str] = []
+    with closing.aborting(lambda: ran.append("aborted")):
+        assert ran == ["aborted"]
+    assert ran == ["aborted"]
+
+
+async def test_a_finished_transfer_leaves_no_abort_for_a_later_close(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        closes = _ResponseCloses(monkeypatch)
+        _serve(mock_api, etag='"v2"')
+        assert await handle.refresh_static() is True
+        before = closes.count
+        handle.close()
+        assert closes.count == before  # no stale resp.close
+        await _workers_settled()
+        assert closes.count == before
+
+
+def test_an_abort_on_a_closed_loop_is_skipped() -> None:
+    closing = transit._Closing()
+    ran: list[str] = []
+    entered: list[Any] = []
+
+    async def register() -> None:
+        aborting = closing.aborting(lambda: ran.append("aborted"))
+        aborting.__enter__()
+        entered.append(aborting)  # left registered as its loop closes
+
+    asyncio.run(register())
+    closing.set()  # off any loop: the registering loop is closed
+    assert ran == []
+
+
+async def test_a_second_close_runs_no_abort_again() -> None:
+    closing = transit._Closing()
+    ran: list[str] = []
+    with closing.aborting(lambda: ran.append("aborted")):
+        closing.set()
+        closing.set()
+    assert ran == ["aborted"]

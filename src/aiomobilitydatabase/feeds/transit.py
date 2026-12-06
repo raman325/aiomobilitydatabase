@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -473,6 +473,74 @@ def _stop_if(stopped: Callable[[], bool]) -> None:
     """
     if stopped():
         raise BuildCancelledError
+
+
+class _Closing:
+    """A handle's close as its refreshes see it: a flag, and aborts to run.
+
+    A transfer checks the flag before each read, but a read already waiting
+    on a stalled source would wait for data, or for its read timer -- which
+    never fires once the client's session is closed (Home Assistant closes
+    the handle, then the client). So the transfer registers its response's
+    ``close`` (see :meth:`aborting`), which wakes such a read at once.
+
+    :meth:`set` may be called from any thread (``close()`` is synchronous):
+    each abort runs on the loop that registered it, directly when ``set``
+    runs there, else through ``call_soon_threadsafe``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._set = False
+        self._aborts: dict[
+            object, tuple[asyncio.AbstractEventLoop, Callable[[], object]]
+        ] = {}
+
+    def is_set(self) -> bool:
+        """Whether the handle is closing."""
+        return self._set
+
+    def set(self) -> None:
+        """Mark the handle closing and run every registered abort, once."""
+        with self._lock:
+            self._set = True
+            aborts = list(self._aborts.values())
+            self._aborts.clear()
+        try:
+            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, abort in aborts:
+            if loop is running:
+                abort()
+                continue
+            try:
+                loop.call_soon_threadsafe(abort)
+            except RuntimeError:
+                # The registering loop is closed: no read waits on it.
+                continue
+
+    @contextmanager
+    def aborting(self, abort: Callable[[], object]) -> Iterator[None]:
+        """Register ``abort`` (on the running loop) for the block's duration.
+
+        Under the same lock as :meth:`set`, so no close slips between a
+        transfer's check of the flag and its registration: registered after
+        the close, ``abort`` runs at once.
+        """
+        loop = asyncio.get_running_loop()
+        key = object()
+        with self._lock:
+            closing = self._set
+            if not closing:
+                self._aborts[key] = (loop, abort)
+        if closing:
+            abort()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._aborts.pop(key, None)
 
 
 def _open_loaded(db_path: Path, dataset_id: str) -> _Loaded | None:
@@ -2106,9 +2174,10 @@ class TransitFeedHandle:
         # on it (see _index_read), and close() takes its turn too.
         self._read_lock = threading.Lock()
         self._closed = False
-        # Set by close(): a refresh build running meanwhile stops at its
-        # next checkpoint, and its result is never published.
-        self._closing = threading.Event()
+        # Set by close(): a refresh running meanwhile stops -- its build at
+        # its next checkpoint, its transfer's waiting read aborted -- and its
+        # result is never published.
+        self._closing = _Closing()
         self._refresh_lock = asyncio.Lock()
         # Per-url parsed messages, reused only as the producer allows: within
         # its declared freshness (RFC 9111), after a 304, or -- opted into
@@ -2444,7 +2513,7 @@ class TransitFeedHandle:
         static_feed: GtfsFeed,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         *,
-        closing: threading.Event | None = None,
+        closing: _Closing | None = None,
     ) -> _Loaded:
         """Catalog strategy: translate latest-dataset metadata to a source.
 
@@ -2485,7 +2554,7 @@ class TransitFeedHandle:
         source: _StaticSource,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
         *,
-        closing: threading.Event | None = None,
+        closing: _Closing | None = None,
     ) -> _Loaded:
         """Shared download+build core behind both acquisition strategies.
 
@@ -2500,20 +2569,23 @@ class TransitFeedHandle:
         snapshot; build with its snapshot) runs once, under the feed
         directory's purge ticket. Cancelling the awaiting task -- or
         ``closing`` being set, a handle closed mid-refresh -- stops a
-        running build at its next checkpoint, and an index a worker hands
+        running build at its next checkpoint (``closing`` also aborts the
+        transfer's waiting read), and an index a worker hands
         back after its awaiter left is closed, never dropped. No
         ``on_progress`` call is made once the acquisition has ended. A
         purge of the feed's cache meanwhile (from any client in the
         process), or ``closing``, raises :class:`StaticDataInterruptedError`.
         """
         ended = threading.Event()
+        # An open's acquisition: nothing closes it.
+        aborts = closing if closing is not None else _Closing()
 
         def stopped() -> bool:
-            return ended.is_set() or (closing is not None and closing.is_set())
+            return ended.is_set() or aborts.is_set()
 
         try:
             return await cls._acquire(
-                client, source, _gated(on_progress, ended), stopped
+                client, source, _gated(on_progress, ended), stopped, aborts
             )
         except (DirectoryPurgedError, BuildCancelledError) as err:
             # Chained only to what went wrong on the way (an index whose
@@ -2532,8 +2604,12 @@ class TransitFeedHandle:
         source: _StaticSource,
         on_progress: Callable[[StaticBuildProgress], None] | None,
         stopped: Callable[[], bool],
+        closing: _Closing,
     ) -> _Loaded:
-        """Acquire the index: cached, else downloaded and built (see above)."""
+        """Acquire the index: cached, else downloaded and built (see above).
+
+        ``closing`` aborts the transfer's waiting read (see :class:`_Closing`).
+        """
         db_path: Path | None = None
         held: Ticket | None = None
         if client.cache_dir is not None:
@@ -2567,7 +2643,13 @@ class TransitFeedHandle:
         try:
             zip_path = Path(scratch.path) / "dataset.zip"
             etag = await cls._download_zip(
-                client, source, zip_path, on_progress, scratch=scratch, stopped=halted
+                client,
+                source,
+                zip_path,
+                on_progress,
+                scratch=scratch,
+                stopped=halted,
+                closing=closing,
             )
             dataset_id = source.dataset_id
             if source.direct:
@@ -2628,6 +2710,7 @@ class TransitFeedHandle:
         *,
         scratch: _Scratch,
         stopped: Callable[[], bool],
+        closing: _Closing,
     ) -> str | None:
         """Stream the dataset zip to disk, emitting download progress.
 
@@ -2635,8 +2718,9 @@ class TransitFeedHandle:
         or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
         left unfollowed raise :class:`SourceConnectionError`. Once
         ``stopped()`` says so, the transfer stops before its next read and
-        raises :class:`BuildCancelledError`, as a build's checkpoint does;
-        a read already waiting ends as its socket timeout allows. ``scratch``
+        raises :class:`BuildCancelledError`, as a build's checkpoint does.
+        ``closing`` setting closes the response, so a read already waiting
+        raises :class:`SourceConnectionError` at once. ``scratch``
         holds ``zip_path``: a file whose open finishes after a cancel is
         closed on its thread before the directory is removed. One opened
         just before the cancel is closed by :meth:`_Handoff.leave`, which may
@@ -2679,26 +2763,29 @@ class TransitFeedHandle:
                 lambda: zip_path.open("wb"), lambda opened: opened.close(), scratch
             )
             try:
-                while True:
-                    _stop_if(stopped)
-                    chunk = await network(resp.content.read(1 << 16), source.url)
-                    if not chunk:
-                        break
-                    await asyncio.to_thread(fp.write, chunk)
-                    done_bytes += len(chunk)
-                    if on_progress is not None and (
-                        first_chunk
-                        or done_bytes - last_emitted >= _PROGRESS_CHUNK_BYTES
-                    ):
-                        on_progress(
-                            StaticBuildProgress(
-                                phase=StaticBuildPhase.DOWNLOAD,
-                                done_bytes=done_bytes,
-                                total_bytes=total_bytes,
+                # A read waiting on a stalled source wakes when the handle
+                # closes (see _Closing).
+                with closing.aborting(resp.close):
+                    while True:
+                        _stop_if(stopped)
+                        chunk = await network(resp.content.read(1 << 16), source.url)
+                        if not chunk:
+                            break
+                        await asyncio.to_thread(fp.write, chunk)
+                        done_bytes += len(chunk)
+                        if on_progress is not None and (
+                            first_chunk
+                            or done_bytes - last_emitted >= _PROGRESS_CHUNK_BYTES
+                        ):
+                            on_progress(
+                                StaticBuildProgress(
+                                    phase=StaticBuildPhase.DOWNLOAD,
+                                    done_bytes=done_bytes,
+                                    total_bytes=total_bytes,
+                                )
                             )
-                        )
-                        last_emitted = done_bytes
-                        first_chunk = False
+                            last_emitted = done_bytes
+                            first_chunk = False
             finally:
                 await asyncio.to_thread(fp.close)
             if on_progress is not None:
@@ -4399,15 +4486,17 @@ class TransitFeedHandle:
 
         A :meth:`close` before the new index is published makes the
         refresh return False, publishing nothing: it stops before any
-        request when the handle is already closed, else before the
-        transfer's next read or at the build's next checkpoint, and no
-        library error after the close (a source's answer, the client
-        closed after the handle) is raised. A read already waiting on the
-        source when the close lands ends as the client's timeout allows. A
-        close landing after the publish leaves the result standing: the
-        refresh returns True, and the new index is the one the close
-        released. A purge of the feed's cache meanwhile, on an open handle,
-        raises :class:`StaticDataInterruptedError`.
+        request when the handle is already closed, else at once in a read
+        waiting on the source (the close aborts it, from any thread), before
+        the transfer's next read, or at the build's next checkpoint, and no
+        library error after the close (a source's answer, the client closed
+        after the handle) is raised. A close landing after the publish
+        leaves the result standing: the refresh returns True, and the new
+        index is the one the close released. A purge of the feed's cache
+        meanwhile, on an open handle, raises
+        :class:`StaticDataInterruptedError`: at the transfer's next read or
+        the build's next checkpoint (a read waiting on a stalled source
+        first ends with data or the client's read timeout).
 
         Safe to call concurrently with queries and with itself. Queries
         keep running against the old index while a new dataset downloads
