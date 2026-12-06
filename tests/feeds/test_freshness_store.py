@@ -105,9 +105,20 @@ async def test_a_seeded_entry_is_revalidated_with_its_validators() -> None:
     assert cache.remaining(URL) == 60
 
 
-async def test_a_seeded_entry_is_stale_whatever_its_fields_say() -> None:
+@pytest.mark.parametrize(
+    "fields",
+    [
+        # No Date: dated now, so an hour of max-age would still be fresh.
+        {"etag": ('"e1"',), "cache-control": ("max-age=3600",)},
+        # Dated, with a max-age beyond any time since DATE.
+        {"etag": ('"e1"',), "cache-control": ("max-age=2147483648",), "date": (DATE,)},
+    ],
+    ids=["undated", "longest-max-age"],
+)
+async def test_a_seeded_entry_is_stale_whatever_its_fields_say(
+    fields: dict[str, tuple[str, ...]],
+) -> None:
     cache: FreshnessCache[str] = FreshnessCache(Clock())
-    fields = {"etag": ('"e1"',), "cache-control": ("max-age=3600",), "date": (DATE,)}
     assert cache.seed(URL, "from disk", fields, URL)
     assert cache.remaining(URL) == 0
     fetch = Script(_not_modified())
@@ -217,6 +228,11 @@ async def test_discard_if_stale_drops_only_the_stale_stored_value() -> None:
     assert await cache.discard_if_stale(URL, value) is False  # still fresh
     clock.now += 61
     assert await cache.discard_if_stale(URL, "another value") is False
+    # Equal, but not the stored object: some other parse, not this entry's.
+    equal = "".join(["v", "1"])
+    assert equal == value
+    assert equal is not value
+    assert await cache.discard_if_stale(URL, equal) is False
     assert await cache.discard_if_stale(URL, value) is True
     assert cache.stored(URL) is None
 

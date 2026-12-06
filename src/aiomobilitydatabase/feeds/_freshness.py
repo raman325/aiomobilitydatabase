@@ -899,7 +899,9 @@ class FreshnessCache[T]:
 
         ``request_fields`` are the predicted header fields ``fetch``'s
         request will carry (see :func:`request_fields`; default none; None:
-        unknown), which a stored response's Vary must match.
+        unknown), which a stored response's Vary must match. A fetch holds
+        the key's lock, so awaiting ``get`` for the same key from inside
+        ``fetch`` deadlocks.
         """
         entry = self._entries.get(key)
         if entry is not None and self._fresh(entry, request_fields):
@@ -990,6 +992,8 @@ class FreshnessCache[T]:
         key holds it while its request is out, so a revalidation in flight
         finishes before the check, and one that made the entry fresh again
         keeps it. For a timer dropping an entry when its freshness ends.
+        Awaiting it for a key from inside that key's fetch deadlocks, since
+        the fetch holds the lock it waits for.
         """
         lock = self._locks.get(key)
         if lock is None:
