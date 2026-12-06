@@ -40,7 +40,7 @@ from ..models import (
 )
 from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
 from ._freshness import FreshnessCache, _etag, header_fields
-from ._realtime_sources import fetched, is_live, key_applies
+from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
 from ._redirects import get_withholding, network
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
@@ -2167,6 +2167,13 @@ class TransitFeedHandle:
             if fetched(feed)
             for entity_type in feed.entity_types or ()
         }
+        # Fixed for the handle's life, like its siblings: where a key would go.
+        self._api_key_layers = frozenset(
+            entity_type
+            for feed in self._rt_feeds
+            if takes_api_key(feed)
+            for entity_type in feed.entity_types or ()
+        )
         self._index = index
         self._api_key = api_key
         self._guard = _IndexGuard()
@@ -2276,6 +2283,32 @@ class TransitFeedHandle:
         fields), not the object the caller caught.
         """
         return MappingProxyType(dict(self._realtime_errors))
+
+    @property
+    def realtime_layers(self) -> frozenset[EntityType]:
+        """The realtime layers this handle has a source to fetch for.
+
+        The keys of :attr:`realtime_errors`: each entity type a live sibling
+        with a ``producer_url`` declares (for :meth:`create_from_urls`, the
+        layers URLs were given for). A layer outside this set is always
+        schedule only. Fixed for the handle's life.
+        """
+        return frozenset(self._realtime_errors)
+
+    @property
+    def api_key_layers(self) -> frozenset[EntityType]:
+        """The realtime layers with a source whose requests carry the ``api_key``.
+
+        Each layer of a sibling that :func:`takes_api_key`: one the handle
+        fetches whose ``source_info`` places a key (authentication type 1 or
+        2 with an ``api_key_parameter_name`` a key can go under). A layer
+        with several sources is here when any of them takes the key; a
+        subset of :attr:`realtime_layers`. Whether a key was given doesn't
+        matter: this says where one would go, so a caller can ask for it.
+        Empty for :meth:`create_from_urls` handles, which send ``headers``
+        instead. Fixed for the handle's life.
+        """
+        return self._api_key_layers
 
     @property
     def stops(self) -> tuple[Stop, ...]:

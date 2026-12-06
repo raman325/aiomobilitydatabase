@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from aiomobilitydatabase import GtfsRtFeed, MobilityDatabaseNotFoundError
+from aiomobilitydatabase import EntityType, GtfsRtFeed, MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import MobilityFeedsClient, takes_api_key
 from aiomobilitydatabase.feeds._catalog_csv import read_catalog
 from aiomobilitydatabase.feeds._realtime_sources import fetched, is_live
@@ -402,6 +402,56 @@ async def test_takes_api_key_agrees_with_what_a_handle_sends(
         and "secret" in (*request.headers.values(), *request.query.values())
     ]
     assert bool(sent) is takes
+
+
+@pytest.mark.parametrize(("changes", "takes"), TAKES_API_KEY_CASES)
+async def test_a_handle_s_layers_follow_fetched_and_takes_api_key(
+    changes: dict[str, Any],
+    takes: bool,
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    tmp_path: Path,
+) -> None:
+    # realtime_layers holds a sibling's layers exactly when fetched(),
+    # api_key_layers exactly when takes_api_key(); and the handle fetches
+    # the source, and sends its key, exactly as the two sets say. (A key
+    # name the handle refuses fails the source before any request.)
+    changes = copy.deepcopy(changes)
+    source = changes.setdefault("source_info", dict(GTFS_RT_FEED["source_info"]))
+    if source.get("producer_url", "") is not None:
+        source["producer_url"] = mock_api.url("/rt/all")
+    feed = _api(**changes)
+    layers = frozenset(feed.entity_types or ())
+    zip_path = tmp_path / "feed.zip"
+    zip_path.write_bytes(build_gtfs_zip_bytes())
+    handle = TransitFeedHandle(
+        feeds_client,
+        None,
+        [feed],
+        StaticIndex.build(zip_path, ":memory:", "ds", None),
+        "secret",
+        direct=_DirectUrls(static_url="https://e.com/g.zip", headers=None),
+        skip_failed_realtime=True,
+    )
+    try:
+        assert handle.realtime_layers == (layers if fetched(feed) else frozenset())
+        assert handle.api_key_layers == (layers if takes else frozenset())
+        mock_api.get("/rt/all", body=b"", content_type="application/x-protobuf")
+        await handle.get_vehicles()
+    finally:
+        handle.close()
+    requested = [request for request in mock_api.requests if request.path == "/rt/all"]
+    keyed = [
+        request
+        for request in requested
+        if "secret" in (*request.headers.values(), *request.query.values())
+    ]
+    fetched_vp = (
+        bool(requested)
+        or handle.realtime_errors.get(EntityType.VEHICLE_POSITIONS) is not None
+    )
+    assert fetched_vp is (EntityType.VEHICLE_POSITIONS in handle.realtime_layers)
+    assert bool(keyed) is (EntityType.VEHICLE_POSITIONS in handle.api_key_layers)
 
 
 def test_takes_api_key_reads_export_feeds_too() -> None:
