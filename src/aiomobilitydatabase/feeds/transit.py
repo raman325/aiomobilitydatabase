@@ -2009,16 +2009,22 @@ class _Snapshot:
     # None when the dataset ships no feed_info.txt (an optional file).
     feed_info: FeedInfo | None
     flex: _FlexRecords
+    stops_by_id: Mapping[str, Stop]
+    routes_by_id: Mapping[str, Route]
 
     @classmethod
     def of(cls, index: StaticIndex) -> _Snapshot:
         """Read the snapshot (synchronous: call via ``asyncio.to_thread``)."""
+        stops = tuple(index.stops())
+        routes = tuple(index.routes())
         return cls(
-            tuple(index.stops()),
-            tuple(index.routes()),
+            stops,
+            routes,
             tuple(index.agencies()),
             index.feed_info(),
             _FlexRecords.of(index),
+            MappingProxyType({stop.id: stop for stop in stops}),
+            MappingProxyType({route.id: route for route in routes}),
         )
 
 
@@ -2204,6 +2210,7 @@ class TransitFeedHandle:
         )
         if snapshot is None:
             snapshot = _Snapshot.of(index)
+        self._snapshot = snapshot
         self._stops = snapshot.stops
         self._routes = snapshot.routes
         self._agencies = snapshot.agencies
@@ -2341,6 +2348,16 @@ class TransitFeedHandle:
     def routes(self) -> tuple[Route, ...]:
         """Every route in the indexed dataset; replaced atomically on refresh."""
         return self._routes
+
+    @property
+    def stops_by_id(self) -> Mapping[str, Stop]:
+        """Every stop by id, in :attr:`stops`' order (read-only; swaps on refresh)."""
+        return self._snapshot.stops_by_id
+
+    @property
+    def routes_by_id(self) -> Mapping[str, Route]:
+        """Every route by id, in :attr:`routes`' order (read-only; swaps on refresh)."""
+        return self._snapshot.routes_by_id
 
     @property
     def agencies(self) -> tuple[Agency, ...]:
@@ -3584,11 +3601,11 @@ class TransitFeedHandle:
             rt_stops.update(stops_from_message(message))
             modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
-            stops_by_id = await self._index_read(self._index.stops_by_id)
+            stops_by_id = self._snapshot.stops_by_id
             rt_stops = _inherited_rt_stops(
                 rt_stops, stops_by_id, self._index.timezone_name
             )
-            routes_by_id = await self._index_read(self._index.routes_by_id)
+            routes_by_id = self._snapshot.routes_by_id
             updates, vehicles = await self._matched_realtime(
                 tu_messages,
                 vehicle_messages,
@@ -3963,8 +3980,8 @@ class TransitFeedHandle:
             rt_stops.update(stops_from_message(message))
             modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
-            routes_by_id = await self._index_read(self._index.routes_by_id)
-            stops_by_id = await self._index_read(self._index.stops_by_id)
+            routes_by_id = self._snapshot.routes_by_id
+            stops_by_id = self._snapshot.stops_by_id
             rt_stops = _inherited_rt_stops(
                 rt_stops, stops_by_id, self._index.timezone_name
             )
@@ -4219,8 +4236,8 @@ class TransitFeedHandle:
         """
         messages = await self._fetch_entity_messages(EntityType.VEHICLE_POSITIONS)
         async with self._guard.reader():
-            routes_by_id = await self._index_read(self._index.routes_by_id)
-            stops_by_id = await self._index_read(self._index.stops_by_id)
+            routes_by_id = self._snapshot.routes_by_id
+            stops_by_id = self._snapshot.stops_by_id
             vehicles = [
                 vehicle
                 for feed in await self._vehicles_from(
@@ -4486,8 +4503,8 @@ class TransitFeedHandle:
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
         async with self._guard.reader():
-            stops_by_id = await self._index_read(self._index.stops_by_id)
-            routes_by_id = await self._index_read(self._index.routes_by_id)
+            stops_by_id = self._snapshot.stops_by_id
+            routes_by_id = self._snapshot.routes_by_id
             ceilings = [
                 await self._index_read(self._index.departures_ceiling, *_filters(q))
                 for q in queries
@@ -4716,6 +4733,7 @@ class TransitFeedHandle:
                     self._static_feed = static_feed
                 (
                     self._index,
+                    self._snapshot,
                     self._stops,
                     self._routes,
                     self._agencies,
@@ -4723,6 +4741,7 @@ class TransitFeedHandle:
                     self._flex,
                 ) = (
                     new_index,
+                    snapshot,
                     snapshot.stops,
                     snapshot.routes,
                     snapshot.agencies,
@@ -4927,6 +4946,23 @@ class TransitFeedHandle:
         """Routes with scheduled service at the stop (route-filter picker)."""
         async with self._guard.reader():
             return await self._index_read(self._index.routes_serving, stop_id)
+
+    async def get_routes_serving_stops(self, stop_ids: Sequence[str]) -> list[Route]:
+        """Routes with scheduled service at any of the stops, each once, by id.
+
+        One query for a board's whole stop set (a station's platforms, a
+        nearby-stations list) where :meth:`get_routes_serving` takes one
+        stop. An id no stop has adds nothing.
+        """
+        if isinstance(stop_ids, str):
+            raise TypeError("stop_ids must be a sequence of ids, not a str")
+        wanted = tuple(dict.fromkeys(stop_ids))
+        async with self._guard.reader():
+            snapshot = self._snapshot
+            route_ids = await self._index_read(
+                self._index.route_ids_serving_stops, wanted
+            )
+        return [snapshot.routes_by_id[route_id] for route_id in route_ids]
 
     async def get_headsigns_serving(
         self, stop_id: str, route_id: str | None = None

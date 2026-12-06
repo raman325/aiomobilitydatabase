@@ -3517,6 +3517,21 @@ class StaticIndex:
             )
         ]
 
+    def route_ids_serving_stops(self, stop_ids: Sequence[str]) -> list[str]:
+        """Return the ids of routes with a scheduled stop_time at the stops, sorted.
+
+        Ids only: the handle takes the routes from its snapshot.
+        """
+        rows = self._select(
+            "SELECT DISTINCT r.id FROM stop_times st "
+            "JOIN trips t ON t.id = st.trip_id "
+            "JOIN routes r ON r.id = t.route_id "
+            f"WHERE st.stop_id IN {_IDS}",
+            [_ids(stop_ids)],
+        )
+        # Slices of a long id list each answer DISTINCT on their own.
+        return sorted({route_id for (route_id,) in rows})
+
     def headsigns_serving(self, stop_id: str, route_id: str | None = None) -> list[str]:
         """Distinct headsigns shown at a stop, optionally narrowed to one route.
 
