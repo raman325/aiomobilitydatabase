@@ -486,3 +486,11 @@ async def test_pre_23_vehicles_have_no_deadline(
     assert vehicle.available_until is None
     assert vehicle.unreadable_fields == ()
     assert vehicle.is_available(_AT) is True
+
+
+@pytest.mark.parametrize("is_reserved", [False, True, None])
+def test_is_available_refuses_a_naive_instant(is_reserved: bool | None) -> None:
+    # No deadline, and a flag that decides alone: only the refusal raises.
+    vehicle = _vehicle(is_reserved=is_reserved)
+    with pytest.raises(ValueError, match="at must be timezone-aware"):
+        vehicle.is_available(datetime(2026, 7, 1))

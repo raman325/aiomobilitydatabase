@@ -355,3 +355,27 @@ def test_arrivals_query_rejects_a_negative_limit(limit: int) -> None:
 
 def test_arrivals_query_allows_a_zero_limit() -> None:
     assert ArrivalsQuery(["S1"], limit=0).limit == 0
+
+
+def test_a_service_alert_refuses_a_naive_instant() -> None:
+    # No periods: nothing to compare with, so only the refusal can raise.
+    alert = ServiceAlert(
+        id="a1",
+        header=None,
+        description=None,
+        tts_header=None,
+        tts_description=None,
+        cause=None,
+        cause_detail=None,
+        effect=None,
+        effect_detail=None,
+        severity=None,
+        images=(),
+        image_alternative_text=None,
+        informed_entities=(),
+        active_periods=(),
+        url=None,
+    )
+    assert alert.is_active(datetime(2026, 7, 1, tzinfo=UTC))
+    with pytest.raises(ValueError, match="at must be timezone-aware"):
+        alert.is_active(datetime(2026, 7, 1))

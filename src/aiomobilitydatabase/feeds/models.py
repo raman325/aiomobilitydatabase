@@ -25,6 +25,12 @@ def _freeze_mappings(model: object, *names: str) -> None:
             object.__setattr__(model, name, FrozenDict(value))
 
 
+def _require_aware(at: datetime) -> None:
+    """Refuse a naive ``at``: it names no instant to compare with."""
+    if at.utcoffset() is None:
+        raise ValueError(f"at must be timezone-aware, got {at!r}")
+
+
 def _effective_departure(
     predicted_departure: datetime | None,
     scheduled_departure: datetime | None,
@@ -1025,8 +1031,9 @@ class ServiceAlert:
         An alert with no active periods is always active. A period "is
         considered active at time t if t is greater than or equal to the
         start time and less than the end time"; an absent bound is
-        unbounded on that side.
+        unbounded on that side. A naive ``at`` raises ``ValueError``.
         """
+        _require_aware(at)
         if not self.active_periods:
             return True
         return any(
@@ -1144,8 +1151,10 @@ class GbfsVehicle:
         This reads the vehicle's own fields only. GBFS 3.0 keeps
         ``is_disabled`` False for a vehicle that is rentable but for the
         system being closed, and a docked vehicle is also subject to its
-        station's ``is_renting``; neither is weighed here.
+        station's ``is_renting``; neither is weighed here. A naive ``at``
+        raises ``ValueError``.
         """
+        _require_aware(at)
         if self.is_reserved or self.is_disabled:
             return False
         if self.available_until is not None and self.available_until <= at:
@@ -1487,8 +1496,10 @@ class GbfsAlert:
         An alert with no times is in effect while it is in the feed (GBFS's
         times are optional). A period is in effect from its start, up to
         but not including its end -- as :meth:`ServiceAlert.is_active`
-        reads GTFS-RT's -- and with no end, from its start on.
+        reads GTFS-RT's -- and with no end, from its start on. A naive
+        ``at`` raises ``ValueError``.
         """
+        _require_aware(at)
         if not self.active_periods:
             return True
         return any(
