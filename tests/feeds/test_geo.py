@@ -1560,3 +1560,11 @@ def test_a_zero_radius_zone_overlaps_exactly_when_inside_or_on_the_polygon(  # n
     ]
     polygon = FlexPolygon(exterior=ring, holes=())
     assert polygon_overlaps_circle(polygon, zone) is _exactly_inside_or_on(exact)
+
+
+def test_distance_helpers_are_exported_from_the_package() -> None:
+    from aiomobilitydatabase import feeds  # noqa: PLC0415
+
+    assert feeds.great_circle_m is geo.great_circle_m
+    assert feeds.in_circle is geo.in_circle
+    assert {"great_circle_m", "in_circle"} <= set(feeds.__all__)

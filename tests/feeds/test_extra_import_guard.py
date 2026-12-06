@@ -119,3 +119,9 @@ def test_takes_api_key_works_without_extra(feeds_without_extra: ModuleType) -> N
 
     feed = GtfsRtFeed.from_dict({"id": "x", "data_type": "gtfs_rt"})
     assert feeds_without_extra.takes_api_key(feed) is False
+
+
+def test_distance_helpers_work_without_extra(feeds_without_extra: ModuleType) -> None:
+    zone = feeds_without_extra.Circle(34.05, -118.25, 10.0)
+    assert feeds_without_extra.in_circle(zone, 34.05, -118.25)
+    assert feeds_without_extra.great_circle_m(0.0, 0.0, 0.0, 0.0) == 0.0

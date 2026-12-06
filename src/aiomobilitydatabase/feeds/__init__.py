@@ -22,7 +22,7 @@ from .exceptions import (
     WrongFeedTypeError,
 )
 from .gbfs import GbfsFeedHandle
-from .geo import Circle
+from .geo import Circle, great_circle_m, in_circle
 from .models import (
     Agency,
     AlertCause,
@@ -150,5 +150,7 @@ __all__ = [
     "WheelchairAccess",
     "WrongFeedTypeError",
     "feed_url_problem",
+    "great_circle_m",
+    "in_circle",
     "takes_api_key",
 ]
