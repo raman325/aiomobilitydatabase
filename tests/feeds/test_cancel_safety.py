@@ -745,3 +745,40 @@ async def test_an_open_both_cancelled_and_purged_is_closed_once(
     assert len(opened) == 1
     assert opened[0] is not None
     assert closes.closed == opened
+
+
+async def test_a_failing_close_of_a_purged_build_is_chained_to_the_interruption(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve(mock_api)
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    finished, release = threading.Event(), threading.Event()
+    build = StaticIndex.build.__func__  # type: ignore[attr-defined]
+    close = StaticIndex.close
+
+    def held(cls: type[StaticIndex], *args: Any, **kwargs: Any) -> StaticIndex:
+        index = build(cls, *args, **kwargs)  # past its last cancelled check
+        finished.set()
+        assert release.wait(10)
+        return index
+
+    def failing_close(index: StaticIndex) -> None:
+        close(index)
+        raise OSError("close failed")
+
+    monkeypatch.setattr(StaticIndex, "build", classmethod(held))
+    monkeypatch.setattr(StaticIndex, "close", failing_close)
+    async with (
+        MobilityFeedsClient(cache_dir=tmp_path) as opener,
+        MobilityFeedsClient(cache_dir=tmp_path) as purger,
+    ):
+        task = asyncio.create_task(opener.get_transit_feed_from_urls(url))
+        assert await asyncio.to_thread(finished.wait, 10)
+        purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+        assert await asyncio.to_thread(_purging, feed_dir)
+        release.set()
+        with pytest.raises(StaticDataInterruptedError) as caught:
+            await task
+        await purge
+    assert isinstance(caught.value.__cause__, OSError)

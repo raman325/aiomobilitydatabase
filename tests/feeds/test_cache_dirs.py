@@ -185,6 +185,42 @@ def test_a_purge_waits_for_a_running_write_and_its_result_is_discarded(
     assert len(outcome) == 1
 
 
+def test_a_failing_discard_still_raises_directory_purged(tmp_path: Path) -> None:
+    held = ticket(tmp_path, tmp_path / "mdb-1")
+    started, release = threading.Event(), threading.Event()
+    outcome: list[BaseException] = []
+
+    def write() -> str:
+        started.set()
+        assert release.wait(10)
+        return "index"
+
+    def discard(_result: str) -> None:
+        raise OSError("close failed")
+
+    def writer() -> None:
+        try:
+            run(held, write, discard)
+        except BaseException as err:  # the test asserts what it is
+            outcome.append(err)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert started.wait(10)
+    purger = threading.Thread(target=purge, args=(tmp_path / "mdb-1", lambda: None))
+    purger.start()
+    with _changed:
+        assert _changed.wait_for(held._stale_locked, timeout=10)
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+    purger.join(10)
+    assert not purger.is_alive()
+    # The caller learns its directory was purged, with the close error chained.
+    assert [type(err) for err in outcome] == [DirectoryPurgedError]
+    assert isinstance(outcome[0].__cause__, OSError)
+
+
 def test_a_purged_write_is_discarded_before_the_purge_deletes(tmp_path: Path) -> None:
     target = tmp_path / "mdb-1"
     held = ticket(tmp_path, target)

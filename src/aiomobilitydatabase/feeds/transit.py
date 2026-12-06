@@ -2478,11 +2478,13 @@ class TransitFeedHandle:
             return await cls._acquire(
                 client, source, _gated(on_progress, ended), stopped
             )
-        except (DirectoryPurgedError, BuildCancelledError):
+        except (DirectoryPurgedError, BuildCancelledError) as err:
+            # Chained only to what went wrong on the way (an index whose
+            # close failed under the purge); otherwise to nothing.
             raise StaticDataInterruptedError(
                 "The feed's static index build was interrupted: its cache was "
                 "purged or its handle closed; try again"
-            ) from None
+            ) from err.__cause__
         finally:
             ended.set()
 

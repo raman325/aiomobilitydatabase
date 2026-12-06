@@ -181,7 +181,8 @@ def run[T](
     the result goes to ``discard`` and the error is raised: nothing
     written under a purged directory is handed on. The discard still
     counts as the write, so the purge deletes only once it is done (an
-    index closed first, which Windows needs to delete its file).
+    index closed first, which Windows needs to delete its file). A discard
+    that fails raises :class:`DirectoryPurgedError` from its error.
 
     It never waits: a purge running under one of ``held``'s directories
     bumped its generation when it began, and :func:`ticket` waits out a
@@ -196,7 +197,12 @@ def run[T](
         result = work()
         if held.stale():
             if discard is not None:
-                discard(result)
+                try:
+                    discard(result)
+                except Exception as err:
+                    # The purge is what the caller must learn of; a close
+                    # that failed on the way is chained to it.
+                    raise DirectoryPurgedError from err
             raise DirectoryPurgedError
         return result
     finally:
