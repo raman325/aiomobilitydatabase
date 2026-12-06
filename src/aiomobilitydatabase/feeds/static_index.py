@@ -3532,6 +3532,45 @@ class StaticIndex:
         # Slices of a long id list each answer DISTINCT on their own.
         return sorted({route_id for (route_id,) in rows})
 
+    def route_directions(
+        self,
+        *,
+        stop_ids: Sequence[str] | None,
+        route_ids: Sequence[str] | None,
+    ) -> dict[str, set[int | None]]:
+        """Each route's directions among its trips calling at the stops.
+
+        With ``stop_ids``, trips with a scheduled call at one of them; with
+        ``route_ids``, those routes only; without ``stop_ids``, every trip
+        of the routes. A trip without ``direction_id`` adds None. One of
+        the two must be given.
+        """
+        if stop_ids is None:
+            assert route_ids is not None
+            rows = self._select(
+                "SELECT DISTINCT route_id, direction_id FROM trips "
+                f"WHERE route_id IN {_IDS}",
+                [_ids(route_ids)],
+            )
+        elif route_ids is None:
+            rows = self._select(
+                "SELECT DISTINCT t.route_id, t.direction_id FROM stop_times st "
+                f"JOIN trips t ON t.id = st.trip_id WHERE st.stop_id IN {_IDS}",
+                [_ids(stop_ids)],
+            )
+        else:
+            rows = self._select(
+                "SELECT DISTINCT t.route_id, t.direction_id FROM stop_times st "
+                f"JOIN trips t ON t.id = st.trip_id WHERE st.stop_id IN {_IDS} "
+                f"AND t.route_id IN {_IDS}",
+                [_ids(stop_ids), _ids(route_ids)],
+            )
+        # Slices of a long id list each answer DISTINCT on their own.
+        found: dict[str, set[int | None]] = {}
+        for route_id, direction_id in rows:
+            found.setdefault(route_id, set()).add(direction_id)
+        return found
+
     def headsigns_serving(self, stop_id: str, route_id: str | None = None) -> list[str]:
         """Distinct headsigns shown at a stop, optionally narrowed to one route.
 

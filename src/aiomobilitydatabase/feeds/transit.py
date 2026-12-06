@@ -681,6 +681,35 @@ class _Vehicles:
     by_trip_id: Mapping[str, VehiclePosition | None]
 
 
+def _route_facts(
+    routes_by_id: Mapping[str, Route], sole_agency_id: str | None, route_id: str | None
+) -> tuple[str | None, int | None]:
+    """Return a route's agency and route type, as alert matching reads them.
+
+    The agency is the route's ``agency_id``, else the feed's sole agency (a
+    route naming none is that agency's); a route the feed doesn't have, or
+    none, has no type and still the sole agency.
+    """
+    route = routes_by_id.get(route_id) if route_id else None
+    agency_id = (route.agency_id if route is not None else None) or sole_agency_id
+    return agency_id, route.type if route is not None else None
+
+
+def _places(stops_by_id: Mapping[str, Stop], stop_ids: Iterable[str]) -> list[str]:
+    """Return the stops with each one's parent station, for alert matching.
+
+    A station alert reaches its platforms, where a rider "will not be able
+    to board or alight" under one with no service.
+    """
+    places: list[str] = []
+    for stop_id in stop_ids:
+        places.append(stop_id)
+        stop = stops_by_id.get(stop_id)
+        if stop is not None and stop.parent_station:
+            places.append(stop.parent_station)
+    return places
+
+
 @dataclass(frozen=True)
 class _Alerts:
     """The service alerts a query attaches to its rows, and what matching needs.
@@ -724,14 +753,10 @@ class _Alerts:
         trip_id, start_date, start_secs = run
         if start_secs is None:
             start_secs = self.plain_starts.get(trip_id)
-        route = self.routes_by_id.get(route_id) if route_id else None
-        agency_id = (route.agency_id if route else None) or self.sole_agency_id
-        places: list[str] = []
-        for stop_id in stop_ids:
-            places.append(stop_id)
-            stop = self.stops_by_id.get(stop_id)
-            if stop is not None and stop.parent_station:
-                places.append(stop.parent_station)
+        agency_id, route_type = _route_facts(
+            self.routes_by_id, self.sole_agency_id, route_id
+        )
+        places = _places(self.stops_by_id, stop_ids)
         return tuple(
             alert
             for alert, matched in self.alerts
@@ -739,7 +764,7 @@ class _Alerts:
                 matched.applies_to(
                     agency_id=agency_id,
                     route_id=route_id,
-                    route_type=route.type if route else None,
+                    route_type=route_type,
                     direction_id=direction_id,
                     stop_id=place,
                     trip_id=trip_id,
@@ -2034,6 +2059,33 @@ class _Loaded:
 
     index: StaticIndex
     snapshot: _Snapshot
+
+
+# One description of a route on a board: (agency_id, route_id, route_type,
+# direction_id), any of them None when unknown or not given.
+_RouteDescription = tuple[str | None, str | None, int | None, int | None]
+
+
+@dataclass(frozen=True)
+class _BoardScope:
+    """What a board shows, as ServiceAlert.applies_to describes it."""
+
+    routes: tuple[_RouteDescription, ...]
+    places: tuple[str | None, ...]
+
+    def covers(self, alert: ServiceAlert) -> bool:
+        """Whether one of the alert's selectors matches a route at a place."""
+        return any(
+            alert.applies_to(
+                agency_id=agency_id,
+                route_id=route_id,
+                route_type=route_type,
+                direction_id=direction_id,
+                stop_id=place,
+            )
+            for agency_id, route_id, route_type, direction_id in self.routes
+            for place in self.places
+        )
 
 
 def _serialized[T](lock: threading.Lock, call: Callable[[], T]) -> T:
@@ -4573,18 +4625,89 @@ class TransitFeedHandle:
         async with self._guard.reader():
             return await self._index_read(self._index.active_service_ids, service_date)
 
-    async def get_alerts(self) -> list[ServiceAlert]:
+    async def get_alerts(
+        self,
+        *,
+        stop_ids: Sequence[str] | None = None,
+        route_ids: Sequence[str] | None = None,
+    ) -> list[ServiceAlert]:
         """Service alerts across the feed's SA-capable RT sources.
 
         Each alert keeps its selectors as sent (see
         :class:`~.models.ServiceAlert`): :meth:`ServiceAlert.applies_to`
         says what it applies to, trip ids being the producer's plain ones.
+
+        With ``stop_ids`` or ``route_ids``, only the alerts for a board
+        showing them: one whose selector matches a given stop or its parent
+        station, a route described in full (its type, its agency -- its
+        ``agency_id``, else the feed's sole agency -- and each direction its
+        trips take at the stops), or both. Without ``route_ids`` the routes
+        are those calling at the stops, and an alert naming only the
+        agency, or only a stop, applies too. Without ``stop_ids`` no stop
+        is shown, so an alert naming only a stop doesn't apply, nor one
+        naming a route at a stop: give the board's stops to see those. A
+        trip selector never applies to a board; row alerts carry those.
+        An empty list shows nothing of its kind without hiding what the
+        other shows: ``stop_ids=[]`` is a board with no stop (its routes'
+        alerts still apply), ``route_ids=[]`` one with no route (its
+        stops' and the agency's still do).
         """
+        for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
+            if isinstance(ids, str):
+                raise TypeError(f"{name} must be a sequence of ids, not a str")
+        scope = None
+        if stop_ids is not None or route_ids is not None:
+            scope = await self._board_scope(
+                None if stop_ids is None else tuple(dict.fromkeys(stop_ids)),
+                None if route_ids is None else tuple(dict.fromkeys(route_ids)),
+            )
         messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS)
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
-        return alerts
+        if scope is None:
+            return alerts
+        return [alert for alert in alerts if scope.covers(alert)]
+
+    async def _board_scope(
+        self, stop_ids: tuple[str, ...] | None, route_ids: tuple[str, ...] | None
+    ) -> _BoardScope:
+        """Describe a board's routes and places for :meth:`get_alerts`.
+
+        An empty ``stop_ids`` shows no place, as None does (the routes
+        then run anywhere), but calls at no stop, so it derives no route.
+        """
+        stops = stop_ids or None
+        async with self._guard.reader():
+            snapshot = self._snapshot
+            directions: dict[str, set[int | None]] = {}
+            if stops is not None or route_ids:
+                directions = await self._index_read(
+                    self._index.route_directions, stop_ids=stops, route_ids=route_ids
+                )
+        agencies = snapshot.agencies
+        sole = agencies[0].id if len(agencies) == 1 else None
+        if route_ids is not None:
+            shown = {
+                route_id: directions.get(route_id) or {None} for route_id in route_ids
+            }
+        else:
+            shown = directions
+        routes: list[_RouteDescription] = []
+        for route_id in sorted(shown):
+            agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
+            routes.extend(
+                (agency_id, route_id, route_type, direction_id)
+                for direction_id in sorted(
+                    shown[route_id], key=lambda d: (d is None, d or 0)
+                )
+            )
+        if not route_ids:
+            routes.append((sole, None, None, None))
+        places: tuple[str | None, ...] = (None,)
+        if stops is not None:
+            places = tuple(dict.fromkeys(_places(snapshot.stops_by_id, stops)))
+        return _BoardScope(tuple(routes), places)
 
     async def refresh_static(self) -> bool:
         """Re-check the dataset's identity; rebuild the index only on change.
