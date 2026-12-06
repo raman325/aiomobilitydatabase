@@ -2061,20 +2061,20 @@ class _Loaded:
     snapshot: _Snapshot
 
 
-# One description of a route on a board: (agency_id, route_id, route_type,
-# direction_id), any of them None when unknown or not given.
-_RouteDescription = tuple[str | None, str | None, int | None, int | None]
+# One thing a board shows, as ServiceAlert.applies_to describes it:
+# (agency_id, route_id, route_type, direction_id, stop_id), any of them None
+# when unknown or not shown.
+_BoardEntry = tuple[str | None, str | None, int | None, int | None, str | None]
 
 
 @dataclass(frozen=True)
 class _BoardScope:
-    """What a board shows, as ServiceAlert.applies_to describes it."""
+    """What a board shows: each entry one call (or place) it shows."""
 
-    routes: tuple[_RouteDescription, ...]
-    places: tuple[str | None, ...]
+    entries: frozenset[_BoardEntry]
 
     def covers(self, alert: ServiceAlert) -> bool:
-        """Whether one of the alert's selectors matches a route at a place."""
+        """Whether one of the alert's selectors matches one entry in full."""
         return any(
             alert.applies_to(
                 agency_id=agency_id,
@@ -2083,8 +2083,7 @@ class _BoardScope:
                 direction_id=direction_id,
                 stop_id=place,
             )
-            for agency_id, route_id, route_type, direction_id in self.routes
-            for place in self.places
+            for agency_id, route_id, route_type, direction_id, place in self.entries
         )
 
 
@@ -4638,15 +4637,21 @@ class TransitFeedHandle:
         says what it applies to, trip ids being the producer's plain ones.
 
         With ``stop_ids`` or ``route_ids``, only the alerts for a board
-        showing them: one whose selector matches a given stop or its parent
-        station, a route described in full (its type, its agency -- its
-        ``agency_id``, else the feed's sole agency -- and each direction its
-        trips take at the stops), or both. Without ``route_ids`` the routes
-        are those calling at the stops, and an alert naming only the
-        agency, or only a stop, applies too. Without ``stop_ids`` no stop
-        is shown, so an alert naming only a stop doesn't apply, nor one
-        naming a route at a stop: give the board's stops to see those. A
-        trip selector never applies to a board; row alerts carry those.
+        showing them. The board shows each scheduled call at its stops (of
+        the given routes, when there are any): a route -- its type, its
+        agency (its ``agency_id``, else the feed's sole agency) and the
+        call's direction -- at the stop, and at the stop's parent station.
+        An alert applies when one of its selectors matches one such call
+        in full: a route, direction and stop it names together must meet
+        in one call the board shows. Without ``route_ids``, an alert naming
+        only a stop, only the agency, or both, applies at each given stop,
+        one no route serves too. With ``route_ids``, an alert naming only a
+        given stop applies, and a given route with no call at the stops
+        keeps its route-wide alerts (naming its route, type or agency, no
+        direction) but none naming a stop. Without ``stop_ids`` no stop is
+        shown: the routes' calls anywhere, so an alert naming a stop
+        doesn't apply; give the board's stops to see those. A trip
+        selector never applies to a board; row alerts carry those.
         An empty ``route_ids`` narrows nothing, as in
         :class:`~.models.ArrivalsQuery`: it is no ``route_ids``. An empty
         ``stop_ids`` is a board with no stop: its routes' alerts still
@@ -4671,43 +4676,52 @@ class TransitFeedHandle:
     async def _board_scope(
         self, stop_ids: tuple[str, ...] | None, route_ids: tuple[str, ...] | None
     ) -> _BoardScope:
-        """Describe a board's routes and places for :meth:`get_alerts`.
+        """Describe what a board shows, call by call, for :meth:`get_alerts`.
 
-        ``route_ids`` is None or names a route. An empty ``stop_ids`` shows
-        no place, as None does (the routes then run anywhere), but calls
-        at no stop, so it derives no route.
+        ``route_ids`` is None or names a route. Each call at the stops (of
+        the given routes) is an entry at its stop and one at the stop's
+        parent station, with the call's route facts and direction. Without
+        ``route_ids``, each place (each stop and its parent) has an entry
+        with the sole agency and no route, for stop and agency alerts.
+        With ``route_ids``, each place has an entry with nothing but the
+        place, for an alert naming only it, and a given route with no call
+        is an entry with no direction and no place. An empty ``stop_ids``
+        shows no place, as None does (the routes' calls then run anywhere,
+        at place None), but calls at no stop, so it derives no route.
         """
         stops = stop_ids or None
         async with self._guard.reader():
             snapshot = self._snapshot
-            directions: dict[str, set[int | None]] = {}
+            calls: set[tuple[str | None, str, int | None]] = set()
             if stops is not None or route_ids is not None:
-                directions = await self._index_read(
-                    self._index.route_directions, stop_ids=stops, route_ids=route_ids
+                calls = await self._index_read(
+                    self._index.route_calls, stop_ids=stops, route_ids=route_ids
                 )
         agencies = snapshot.agencies
         sole = agencies[0].id if len(agencies) == 1 else None
-        if route_ids is not None:
-            shown = {
-                route_id: directions.get(route_id) or {None} for route_id in route_ids
-            }
-        else:
-            shown = directions
-        routes: list[_RouteDescription] = []
-        for route_id in sorted(shown):
+        entries: set[_BoardEntry] = set()
+        for stop_id, route_id, direction_id in calls:
             agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
-            routes.extend(
-                (agency_id, route_id, route_type, direction_id)
-                for direction_id in sorted(
-                    shown[route_id], key=lambda d: (d is None, d or 0)
-                )
+            at = [None] if stop_id is None else _places(snapshot.stops_by_id, [stop_id])
+            entries.update(
+                (agency_id, route_id, route_type, direction_id, place) for place in at
             )
-        if route_ids is None:
-            routes.append((sole, None, None, None))
-        places: tuple[str | None, ...] = (None,)
+        places: list[str | None] = [None]
         if stops is not None:
-            places = tuple(dict.fromkeys(_places(snapshot.stops_by_id, stops)))
-        return _BoardScope(tuple(routes), places)
+            places = list(_places(snapshot.stops_by_id, stops))
+        if route_ids is None:
+            entries.update((sole, None, None, None, place) for place in places)
+            return _BoardScope(frozenset(entries))
+        if stops is not None:
+            entries.update((None, None, None, None, place) for place in places)
+        called = {route_id for _, route_id, _ in calls}
+        for route_id in route_ids:
+            if route_id not in called:
+                agency_id, route_type = _route_facts(
+                    snapshot.routes_by_id, sole, route_id
+                )
+                entries.add((agency_id, route_id, route_type, None, None))
+        return _BoardScope(frozenset(entries))
 
     async def refresh_static(self) -> bool:
         """Re-check the dataset's identity; rebuild the index only on change.

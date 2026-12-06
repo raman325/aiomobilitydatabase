@@ -207,14 +207,85 @@ def test_a_route_is_described_by_its_agency_type_and_directions_at_the_stops(
     assert _run_with(_DIRECTIONS_FEED, body, alerts=[_DIRECTION_ALERTS]) == expected
 
 
-def test_route_directions_reads_the_routes_and_stops_asked_for() -> None:
+def test_route_calls_reads_the_calls_at_the_stops_asked_for() -> None:
     index = _build_index_from_files(_DIRECTIONS_FEED)
     try:
-        assert index.route_directions(stop_ids=["S0"], route_ids=None) == {"R": {0}}
-        assert index.route_directions(stop_ids=["S1"], route_ids=["Q"]) == {
-            "Q": {0, None}
+        assert index.route_calls(stop_ids=["S0"], route_ids=None) == {("S0", "R", 0)}
+        assert index.route_calls(stop_ids=["S0", "S1"], route_ids=None) == {
+            ("S0", "R", 0),
+            ("S1", "R", 0),
+            ("S1", "R", 1),
+            ("S1", "Q", 0),
+            ("S1", "Q", None),
         }
-        assert index.route_directions(stop_ids=None, route_ids=["R"]) == {"R": {0, 1}}
-        assert index.route_directions(stop_ids=["S0"], route_ids=["Q"]) == {}
+        assert index.route_calls(stop_ids=["S1"], route_ids=["Q"]) == {
+            ("S1", "Q", 0),
+            ("S1", "Q", None),
+        }
+        # Without stops, the routes run anywhere: no stop.
+        assert index.route_calls(stop_ids=None, route_ids=["R"]) == {
+            (None, "R", 0),
+            (None, "R", 1),
+        }
+        assert index.route_calls(stop_ids=["S0"], route_ids=["Q"]) == set()
     finally:
         index.close()
+
+
+# One agency X. A's direction-0 trip calls at S1, its direction-1 trip only
+# at S2 (under station ST2); B calls only at S2, C only at S1.
+_CALLS_FEED = _feed(
+    agency="agency_id,agency_name,agency_url,agency_timezone\nX,X,https://e.com,UTC\n",
+    stops=(
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
+        "S1,One,0,0,0,\nS2,Two,0,0,0,ST2\nST2,Station,0,0,1,\n"
+    ),
+    routes="route_id,route_short_name,route_type\nA,A,3\nB,B,3\nC,C,3\n",
+    trips=(
+        "route_id,service_id,trip_id,direction_id\n"
+        "A,S,A0,0\nA,S,A1,1\nB,S,B0,\nC,S,C0,\n"
+    ),
+    stop_times=(
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        "A0,08:00:00,08:00:00,S1,1\nA1,08:00:00,08:00:00,S2,1\n"
+        "B0,08:00:00,08:00:00,S2,1\nC0,08:00:00,08:00:00,S1,1\n"
+    ),
+)
+_CALL_ALERTS = _alerts(
+    ("A-direction-1-at-S1", [{"route_id": "A", "direction_id": 1, "stop_id": "S1"}]),
+    ("A-direction-1-at-S2", [{"route_id": "A", "direction_id": 1, "stop_id": "S2"}]),
+    ("A-at-S2", [{"route_id": "A", "stop_id": "S2"}]),
+    ("C-at-S2", [{"route_id": "C", "stop_id": "S2"}]),
+    ("A", [{"route_id": "A"}]),
+    ("S2", [{"stop_id": "S2"}]),
+    ("B-at-ST2", [{"route_id": "B", "stop_id": "ST2"}]),
+    ("C-at-ST2", [{"route_id": "C", "stop_id": "ST2"}]),
+    ("B", [{"route_id": "B"}]),
+    ("B-at-S1", [{"route_id": "B", "stop_id": "S1"}]),
+)
+
+
+@pytest.mark.parametrize(
+    ("stop_ids", "route_ids", "expected"),
+    [
+        # A selector's route, direction and stop must meet in one call.
+        pytest.param(
+            ["S1", "S2"],
+            None,
+            ["A-direction-1-at-S2", "A-at-S2", "A", "S2", "B-at-ST2", "B"],
+            id="each-call-on-its-own",
+        ),
+        # B has no call at S1: its route-wide alerts apply, not one at S1.
+        pytest.param(["S1"], ["B"], ["B"], id="given-route-without-a-call"),
+        # The board shows S2 though C never calls there.
+        pytest.param(["S2"], ["C"], ["S2"], id="given-route-elsewhere"),
+    ],
+)
+def test_an_alert_applies_only_to_a_call_the_board_shows(
+    stop_ids: list[str], route_ids: list[str] | None, expected: list[str]
+) -> None:
+    async def body(handle: TransitFeedHandle) -> list[str]:
+        alerts = await handle.get_alerts(stop_ids=stop_ids, route_ids=route_ids)
+        return [alert.id for alert in alerts]
+
+    assert _run_with(_CALLS_FEED, body, alerts=[_CALL_ALERTS]) == expected
