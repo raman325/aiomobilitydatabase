@@ -18,6 +18,7 @@ from aiomobilitydatabase.feeds._cache_dirs import (
     DirectoryPurgedError,
     _changed,
     _key,
+    _State,
     _states,
     feed_dir_problem,
     purge,
@@ -176,7 +177,9 @@ def test_a_purge_waits_for_a_running_write_and_its_result_is_discarded(
     assert removed == []
     release.set()
     thread.join(10)
+    assert not thread.is_alive()
     purger.join(10)
+    assert not purger.is_alive()
     assert removed == [True]
     assert discarded == ["index"]
     assert len(outcome) == 1
@@ -209,7 +212,9 @@ def test_a_stale_ticket_raises_at_once_while_its_purge_deletes(
     assert refused.wait(10)
     release.set()
     thread.join(10)
+    assert not thread.is_alive()
     purger.join(10)
+    assert not purger.is_alive()
 
 
 @pytest.fixture
@@ -237,7 +242,7 @@ def _purging(root: Path, feed_id: str | None, errors: list[BaseException]) -> No
         errors.append(err)
 
 
-def test_two_purges_of_one_feed_both_succeed(
+def test_a_purge_passes_over_what_another_purge_of_its_feed_deleted(
     tmp_path: Path, held_rmtree: tuple[threading.Event, ...]
 ) -> None:
     inside, release = held_rmtree
@@ -253,9 +258,75 @@ def test_two_purges_of_one_feed_both_succeed(
         assert _changed.wait_for(lambda: state.purges == 2, timeout=10)
     release.set()
     first.join(10)
+    assert not first.is_alive()
     second.join(10)
+    assert not second.is_alive()
     assert errors == []
     assert not (tmp_path / "mdb-1").exists()
+
+
+class _Watched(_State):
+    """A registry entry that signals when ``removing`` is read while set."""
+
+    def __init__(self) -> None:
+        self.saw_removing = threading.Event()
+        super().__init__()
+
+    def __getattribute__(self, name: str) -> object:
+        value = object.__getattribute__(self, name)
+        if name == "removing" and value:
+            object.__getattribute__(self, "saw_removing").set()
+        return value
+
+
+def test_two_purges_of_one_feed_remove_one_after_the_other(tmp_path: Path) -> None:
+    target = tmp_path / "mdb-1"
+    state = _Watched()
+    with _changed:
+        _states[_key(target)] = state
+    log: list[str] = []
+    removing = threading.Event()
+
+    def first_remove() -> None:
+        log.append("first starts")
+        removing.set()
+        # The second purge reads ``removing`` while it is set, and waits.
+        assert state.saw_removing.wait(10)
+        log.append("first ends")
+
+    def second_remove() -> None:
+        log.append("second starts")
+        state.saw_removing.set()  # a second remove that didn't wait frees the first
+
+    first = threading.Thread(target=purge, args=(target, first_remove))
+    first.start()
+    assert removing.wait(10)
+    second = threading.Thread(target=purge, args=(target, second_remove))
+    second.start()
+    first.join(10)
+    assert not first.is_alive()
+    second.join(10)
+    assert not second.is_alive()
+    assert log == ["first starts", "first ends", "second starts"]
+
+
+def test_a_purge_of_everything_passes_over_a_feed_another_purge_deleted(
+    tmp_path: Path, held_rmtree: tuple[threading.Event, ...]
+) -> None:
+    inside, release = held_rmtree
+    (tmp_path / "mdb-1" / "nested").mkdir(parents=True)
+    errors: list[BaseException] = []
+    everything = threading.Thread(target=_purging, args=(tmp_path, None, errors))
+    everything.start()
+    # Held in its rmtree of mdb-1, which a feed purge then deletes whole.
+    assert inside.wait(10)
+    _purging(tmp_path, "mdb-1", errors)
+    assert not (tmp_path / "mdb-1").exists()
+    release.set()
+    everything.join(10)
+    assert not everything.is_alive()
+    assert errors == []
+    assert os.listdir(tmp_path) == []
 
 
 def test_a_purge_of_everything_during_a_feed_purge_both_succeed(
@@ -272,6 +343,7 @@ def test_a_purge_of_everything_during_a_feed_purge_both_succeed(
     _purging(tmp_path, None, errors)
     release.set()
     first.join(10)
+    assert not first.is_alive()
     assert errors == []
     assert os.listdir(tmp_path) == []
 
@@ -302,11 +374,22 @@ def test_a_transit_ticket_covers_the_cache_root(tmp_path: Path) -> None:
 
 
 def _under_coverage() -> bool:
-    """Whether coverage's tracer is on the stack."""
+    """Whether coverage, not the library, made the spied call.
+
+    Called from the spy: its own frame is skipped. Coverage's frames sit at
+    the bottom of every stack under ``coverage run``, so the walk stops at
+    the nearest library or tests frame rather than reaching them.
+    """
     frame = inspect.currentframe()
+    # From the spied call's caller outward, to the nearest coverage or
+    # library frame: coverage's lookups run above whatever code it traces.
+    frame = frame.f_back.f_back if frame and frame.f_back else None
     while frame is not None:
-        if str(frame.f_globals.get("__name__", "")).startswith("coverage."):
+        module = str(frame.f_globals.get("__name__", ""))
+        if module.startswith("coverage."):
             return True
+        if module.startswith(("aiomobilitydatabase.", "tests.")):
+            return False
         frame = frame.f_back
     return False
 
