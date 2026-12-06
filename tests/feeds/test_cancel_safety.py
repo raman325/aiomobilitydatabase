@@ -359,6 +359,8 @@ def test_a_result_landed_before_its_awaiter_left_is_discarded_off_the_loop() -> 
     assert done.wait(10)
     assert [result for result, _thread in discarded] == ["index"]
     assert discarded[0][1] is not threading.current_thread()
+    # Not a daemon: interpreter exit waits for the close instead of dropping it.
+    assert discarded[0][1].daemon is False
 
 
 async def test_a_failing_leave_still_raises_the_cancellation(

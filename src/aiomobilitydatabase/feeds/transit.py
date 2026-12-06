@@ -320,7 +320,9 @@ class _Handoff[T]:
     discards an abandoned result: the thread when it lands after the
     awaiter left, the awaiter when it leaves with the result already
     there -- on a thread of its own, since the awaiter is on the loop and
-    a discard (closing an index) blocks.
+    a discard (closing an index) blocks. That last discard runs outside
+    the purge ticket and scratch reader the work ran under (see
+    :func:`_worker`).
     """
 
     def __init__(self, discard: Callable[[T], None]) -> None:
@@ -343,9 +345,10 @@ class _Handoff[T]:
     def leave(self) -> None:
         """Mark the awaiter gone (loop); discard a result already landed.
 
-        The discard runs on a short-lived thread, off the loop. A discard
-        that fails there is reported by ``threading.excepthook``: nobody is
-        left to raise it to.
+        The discard runs on a short-lived thread, off the loop, and not a
+        daemon one: interpreter exit waits for the close rather than
+        dropping it. A discard that fails there is reported by
+        ``threading.excepthook``: nobody is left to raise it to.
         """
         with self._lock:
             self._left = True
@@ -355,7 +358,7 @@ class _Handoff[T]:
                 target=self._discard,
                 args=(result,),
                 name="aiomobilitydatabase-discard",
-                daemon=True,
+                daemon=False,
             ).start()
 
 
@@ -396,12 +399,23 @@ async def _worker[T](
     thread the leaving awaiter starts. The loop only starts that thread;
     nothing it must still do can be lost to a loop shutting down meanwhile.
 
-    With ``held``, the work and any discard on its thread run as one write
-    under that purge ticket (:func:`run`), so a purge deletes only once an
-    abandoned or purged result is discarded. With ``scratch``, they run as
-    one reader of that directory, and the thread removes it when it is the
-    last reader (:class:`_Scratch`), after the discard: a file the work
-    opened there is closed before its directory goes.
+    With ``held``, the work and a discard made on its thread run as one
+    write under that purge ticket (:func:`run`): a purge deletes only once
+    such a discard is done. With ``scratch``, they run as one reader of
+    that directory, and the thread removes it when it is the last reader
+    (:class:`_Scratch`), after such a discard: a file the work opened there
+    is closed before its directory goes.
+
+    That order holds only for a discard on the worker thread: a result
+    landing after its awaiter left, or one a purge overtook. A result that
+    landed just before its awaiter was cancelled is discarded by
+    :meth:`_Handoff.leave` on a thread of its own, after the work left the
+    ticket and the reader, so a purge or the scratch removal may run before
+    that close (on Windows the purge then raises ``PermissionError``, or
+    the removal leaves the file behind). Keeping both until the awaiter
+    decides would close that window, but would make the worker wait on the
+    loop, which may never decide: a loop stopped, or closed, with the
+    awaiting task still pending.
     """
     once = _once(discard)
     handoff: _Handoff[T] = _Handoff(once)
@@ -2512,7 +2526,7 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        # A directory made after a cancel is removed by the thread that made it.
+        # A directory made after a cancel is removed, not left (see _worker).
         scratch = _Scratch(
             await _worker(tempfile.mkdtemp, partial(shutil.rmtree, ignore_errors=True))
         )
@@ -2582,8 +2596,10 @@ class TransitFeedHandle:
         Returns the response's strong ETag, if it carries one. Only a 200
         or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
         left unfollowed raise :class:`SourceConnectionError`. ``scratch``
-        holds ``zip_path``: a file opened there after a cancel is closed
-        before the directory is removed.
+        holds ``zip_path``: a file whose open finishes after a cancel is
+        closed on its thread before the directory is removed. One opened
+        just before the cancel is closed by :meth:`_Handoff.leave`, which may
+        come after the removal (see :func:`_worker`).
         """
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
