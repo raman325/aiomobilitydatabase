@@ -2174,6 +2174,14 @@ class TransitFeedHandle:
             if takes_api_key(feed)
             for entity_type in feed.entity_types or ()
         )
+        # Each fetched sibling's last fetch error, by its id (None: no
+        # error yet, or its last fetch succeeded): realtime_errors per source.
+        # Its keys never change, like _realtime_errors'.
+        self._source_errors: dict[str, MobilityFeedsError | None] = {
+            feed.id: None
+            for feed in self._rt_feeds
+            if fetched(feed) and feed.id is not None
+        }
         self._index = index
         self._api_key = api_key
         self._guard = _IndexGuard()
@@ -2309,6 +2317,20 @@ class TransitFeedHandle:
         instead. Fixed for the handle's life.
         """
         return self._api_key_layers
+
+    @property
+    def realtime_source_errors(self) -> Mapping[str, MobilityFeedsError | None]:
+        """Each fetched realtime source's last fetch error, or None after a success.
+
+        Keyed by the id of every sibling the handle fetches (in
+        :attr:`rt_feeds`; for :meth:`create_from_urls`, the id is the URL),
+        so a failing layer in :attr:`realtime_errors` can be traced to its
+        sources and their URLs. Kept as :attr:`realtime_errors` is: updated
+        by every query that fetches the source, whether or not
+        ``skip_failed_realtime`` is set, each error a copy without its
+        traceback; a read-only copy.
+        """
+        return MappingProxyType(dict(self._source_errors))
 
     @property
     def stops(self) -> tuple[Stop, ...]:
@@ -2921,10 +2943,19 @@ class TransitFeedHandle:
             return True
         return isinstance(err, SourceAuthenticationError) and err.credentials_sent
 
+    def _record_source(
+        self, feed: GtfsRtFeed, error: MobilityFeedsError | None
+    ) -> None:
+        """Record a sibling's fetch outcome in :attr:`realtime_source_errors`."""
+        if feed.id in self._source_errors:
+            self._source_errors[feed.id] = None if error is None else _detached(error)
+
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
         memo: _RtMemo | None = None,
+        *,
+        closing: _Closing | None = None,
     ) -> list[gtfs_realtime_pb2.FeedMessage]:
         """Fetch and parse every feed declaring ``entity_type``.
 
@@ -2940,79 +2971,103 @@ class TransitFeedHandle:
         revalidated with its ETag/Last-Modified (an unchanged feed costs a
         304, not a re-download), and concurrent calls share one request.
 
-        A source that fails is recorded in :attr:`realtime_errors`; it then
-        raises, or with ``skip_failed_realtime`` is left out of this call
+        A source that fails is recorded in :attr:`realtime_errors` and
+        :attr:`realtime_source_errors`; it then raises, or with
+        ``skip_failed_realtime`` is left out of this call
         (see :meth:`_raises`), so its layer reads as schedule only. A source
         that failed earlier in the same call, for the same request (the URL, and
         how the key is sent), is not retried for the next entity type.
+
+        Once ``closing`` is set (:meth:`refresh_realtime` passes the
+        handle's), the call stops: no further request goes out, and
+        nothing is recorded or raised, a fetch that ends after the close
+        included.
         """
-        session = self._client._get_session()
-        messages = []
+        messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
         for feed in self._rt_feeds_for(entity_type):
+            if closing is not None and closing.is_set():
+                return messages
             source = feed.source_info
             # _rt_feeds_for yields only fetched siblings: each has a URL.
             assert source is not None and source.producer_url
             url = source.producer_url
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn
-            # nothing. A memoed failure counts as this source failing again
-            # for this layer, without another request (and its timeout),
-            # but only for a request sent the same way.
-            failure: MobilityFeedsError
-            failed_as = _failure_key(source, url, self._api_key)
+            # nothing.
             if memo is not None and (memoed := memo.messages.get(url)) is not None:
+                self._record_source(feed, None)
                 messages.append(memoed)
                 continue
-            if (
-                memo is not None
-                and (remembered := memo.failures.get(failed_as)) is not None
-            ):
-                failure = remembered
-            else:
-                try:
-                    message = await self._rt_cache.get(
-                        url,
-                        partial(
-                            fetch_feed_message,
-                            session,
-                            url,
-                            auth_type=source.authentication_type,
-                            api_key_name=source.api_key_parameter_name,
-                            api_key=self._api_key,
-                            headers=self._headers,
-                            timeout_seconds=self._client.timeout_seconds,
-                            caller_url=self._caller_urls,
-                        ),
-                        request_fields=feed_request_fields(
-                            session,
-                            url,
-                            auth_type=source.authentication_type,
-                            api_key_name=source.api_key_parameter_name,
-                            api_key=self._api_key,
-                            headers=self._headers,
-                        ),
-                    )
-                except MobilityFeedsError as err:
-                    if memo is not None:
-                        memo.failures[failed_as] = err
-                    failure = err
-                else:
-                    if memo is not None:
-                        memo.messages[url] = message
-                    messages.append(message)
-                    continue
-            if self._raises(failure):
+            outcome = await self._fetch_source(source, url, memo)
+            if closing is not None and closing.is_set():
+                # Closed while the request was out: whatever it brought
+                # (a failure because the client closed after the handle,
+                # say) is no longer the caller's concern.
+                return messages
+            if not isinstance(outcome, MobilityFeedsError):
+                self._record_source(feed, None)
+                messages.append(outcome)
+                continue
+            self._record_source(feed, outcome)
+            if self._raises(outcome):
                 if entity_type in self._realtime_errors:
-                    self._realtime_errors[entity_type] = _detached(failure)
-                raise failure
+                    self._realtime_errors[entity_type] = _detached(outcome)
+                raise outcome
             # Each layer its own copy, without the traceback (see
             # _detached): a failure replayed from the memo for another
             # layer is the same object.
-            error = _detached(failure)
+            error = _detached(outcome)
         if entity_type in self._realtime_errors:
             self._realtime_errors[entity_type] = error
         return messages
+
+    async def _fetch_source(
+        self, source: SourceInfo, url: str, memo: _RtMemo | None
+    ) -> gtfs_realtime_pb2.FeedMessage | MobilityFeedsError:
+        """Fetch one source through the handle's cache: its parse or its failure.
+
+        A failure ``memo`` holds counts as this source failing again,
+        without another request (and its timeout), but only for a request
+        sent the same way; a new outcome is added to ``memo``.
+        """
+        failed_as = _failure_key(source, url, self._api_key)
+        if (
+            memo is not None
+            and (remembered := memo.failures.get(failed_as)) is not None
+        ):
+            return remembered
+        session = self._client._get_session()
+        try:
+            message = await self._rt_cache.get(
+                url,
+                partial(
+                    fetch_feed_message,
+                    session,
+                    url,
+                    auth_type=source.authentication_type,
+                    api_key_name=source.api_key_parameter_name,
+                    api_key=self._api_key,
+                    headers=self._headers,
+                    timeout_seconds=self._client.timeout_seconds,
+                    caller_url=self._caller_urls,
+                ),
+                request_fields=feed_request_fields(
+                    session,
+                    url,
+                    auth_type=source.authentication_type,
+                    api_key_name=source.api_key_parameter_name,
+                    api_key=self._api_key,
+                    headers=self._headers,
+                ),
+            )
+        except MobilityFeedsError as err:
+            if memo is not None:
+                memo.failures[failed_as] = err
+            return err
+        if memo is not None:
+            memo.messages[url] = message
+        return message
 
     async def _matched_realtime(
         self,
@@ -4568,6 +4623,30 @@ class TransitFeedHandle:
                 if self._closing.is_set():
                     return False
                 raise
+
+    async def refresh_realtime(self) -> Mapping[EntityType, MobilityFeedsError | None]:
+        """Fetch every realtime layer now; return :attr:`realtime_errors`.
+
+        Each layer in :attr:`realtime_layers` is fetched as a query would
+        fetch it, through the handle's cache: a source still fresh costs no
+        request, an expired one is revalidated, and a feed serving several
+        layers is fetched once. Failures follow ``skip_failed_realtime``:
+        without it the first failure raises (recorded first); with it each
+        is recorded and the rest are still fetched. For a connection check
+        or a first refresh; :attr:`realtime_source_errors` maps a failure
+        back to its source.
+
+        A :meth:`close` stops it: no request goes out once the handle is
+        closed, a request already out ends with its answer or the client's
+        timeout (it is not aborted) and is then neither recorded nor
+        raised, and :attr:`realtime_errors` is returned as it stood at the
+        close. Like :meth:`refresh_static`, no library error after the
+        close reaches the caller.
+        """
+        memo = _RtMemo()
+        for entity_type in list(self._realtime_errors):
+            await self._fetch_entity_messages(entity_type, memo, closing=self._closing)
+        return self.realtime_errors
 
     async def _refresh_static_catalog(self) -> bool:
         """Catalog strategy: compare the latest dataset ID against ours."""

@@ -31,6 +31,7 @@ _ACTIONS = {
     "create_from_public_catalog",
     "create_from_urls",
     "purge_cache",
+    "refresh_realtime",
     "refresh_static",
 }
 

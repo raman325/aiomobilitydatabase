@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from typing import Any
 
 import pytest
+from aiohttp import web
 
 from aiomobilitydatabase import EntityType
-from aiomobilitydatabase.feeds import MobilityFeedsClient
+from aiomobilitydatabase.feeds import MobilityFeedsClient, SourceConnectionError
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import (
     GTFS_FEED,
     GTFS_RT_FEED,
     TOKEN_RESPONSE,
+    TRIP_UPDATES_T1_DELAYED,
+    VEHICLE_POSITIONS,
     build_gtfs_zip_bytes,
     with_base,
 )
-from tests.feeds.test_realtime_errors import _handle
+from tests.feeds.test_realtime_errors import PB, STATIC_PATH, TU_PATH, VP_PATH, _handle
 from tests.mock_server import MockApi
 
 ZIP_PATH = "/hosted/mdb-100.zip"
@@ -43,6 +47,7 @@ async def _catalog_handle(
     client: MobilityFeedsClient,
     *siblings: dict[str, Any],
     api_key: str | None = None,
+    skip: bool = False,
 ) -> TransitFeedHandle:
     base = mock_api.url()
     mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
@@ -53,7 +58,9 @@ async def _catalog_handle(
         payload=[with_base(feed, base) for feed in siblings],
     )
     mock_api.get(ZIP_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip")
-    return await client.get_transit_feed("mdb-100", api_key=api_key)
+    return await client.get_transit_feed(
+        "mdb-100", api_key=api_key, skip_failed_realtime=skip
+    )
 
 
 @pytest.mark.parametrize("api_key", [None, "secret"])
@@ -130,5 +137,197 @@ async def test_direct_urls_have_their_declared_layers_and_take_no_key(
                 EntityType.VEHICLE_POSITIONS,
             }
             assert handle.api_key_layers == frozenset()
+        finally:
+            handle.close()
+
+
+def _paths(mock_api: MockApi, path: str) -> int:
+    return sum(request.path == path for request in mock_api.requests)
+
+
+async def test_refresh_realtime_fetches_every_layer_and_records_each_source(
+    mock_api: MockApi,
+) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True, vehicles=True)
+        try:
+            assert dict(handle.realtime_source_errors) == {
+                mock_api.url(TU_PATH): None,
+                mock_api.url(VP_PATH): None,
+            }
+            mock_api.get(TU_PATH, status=500)
+            mock_api.get(VP_PATH, body=VEHICLE_POSITIONS, content_type=PB)
+            errors = await handle.refresh_realtime()
+            assert errors == handle.realtime_errors
+            assert isinstance(errors[EntityType.TRIP_UPDATES], SourceConnectionError)
+            assert errors[EntityType.VEHICLE_POSITIONS] is None
+            by_source = handle.realtime_source_errors
+            assert isinstance(by_source[mock_api.url(TU_PATH)], SourceConnectionError)
+            assert by_source[mock_api.url(VP_PATH)] is None
+            assert by_source[mock_api.url(TU_PATH)].__traceback__ is None
+        finally:
+            handle.close()
+
+
+async def test_refresh_realtime_raises_without_skip_failed_realtime(
+    mock_api: MockApi,
+) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=False)
+        try:
+            mock_api.get(TU_PATH, status=500)
+            with pytest.raises(SourceConnectionError):
+                await handle.refresh_realtime()
+            assert isinstance(
+                handle.realtime_source_errors[mock_api.url(TU_PATH)],
+                SourceConnectionError,
+            )
+            assert isinstance(
+                handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+            )
+        finally:
+            handle.close()
+
+
+async def test_refresh_realtime_fetches_a_combined_feed_once(mock_api: MockApi) -> None:
+    combined = "/direct/rt/combined"
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(combined)],
+            vehicle_positions_urls=[mock_api.url(combined)],
+        )
+        try:
+            mock_api.get(combined, body=TRIP_UPDATES_T1_DELAYED, content_type=PB)
+            errors = await handle.refresh_realtime()
+            assert set(errors.values()) == {None}
+            assert _paths(mock_api, combined) == 1
+        finally:
+            handle.close()
+
+
+async def test_a_fresh_source_costs_refresh_realtime_no_request(
+    mock_api: MockApi,
+) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True)
+        try:
+            mock_api.get(
+                TU_PATH,
+                body=TRIP_UPDATES_T1_DELAYED,
+                content_type=PB,
+                headers={"Cache-Control": "max-age=60"},
+            )
+            await handle.refresh_realtime()
+            await handle.refresh_realtime()
+            assert _paths(mock_api, TU_PATH) == 1
+        finally:
+            handle.close()
+
+
+async def test_realtime_source_errors_is_read_only(mock_api: MockApi) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True)
+        try:
+            with pytest.raises(TypeError):
+                handle.realtime_source_errors["x"] = None  # type: ignore[index]
+        finally:
+            handle.close()
+
+
+async def test_siblings_sharing_a_url_are_each_recorded(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """One request answers for both: its failure, then its success."""
+    first = _sibling("mdb-201", ["tu"], auth=0)
+    second = _sibling("mdb-202", ["vp"], auth=0)
+    second["source_info"]["producer_url"] = first["source_info"]["producer_url"]
+    handle = await _catalog_handle(mock_api, feeds_client, first, second, skip=True)
+    try:
+        mock_api.get("/rt/mdb-201", status=500)
+        await handle.refresh_realtime()
+        assert all(
+            isinstance(error, SourceConnectionError)
+            for error in handle.realtime_source_errors.values()
+        )
+        mock_api.get("/rt/mdb-201", body=VEHICLE_POSITIONS, content_type=PB)
+        assert set((await handle.refresh_realtime()).values()) == {None}
+        assert dict(handle.realtime_source_errors) == {
+            "mdb-201": None,
+            "mdb-202": None,
+        }
+        assert _paths(mock_api, "/rt/mdb-201") == 2
+    finally:
+        handle.close()
+
+
+async def test_refresh_realtime_on_a_closed_handle_sends_nothing(
+    mock_api: MockApi,
+) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=False, vehicles=True)
+        handle.close()
+        errors = await handle.refresh_realtime()
+        assert set(errors.values()) == {None}
+        assert set(handle.realtime_source_errors.values()) == {None}
+        assert _paths(mock_api, TU_PATH) == _paths(mock_api, VP_PATH) == 0
+
+
+async def test_a_close_during_refresh_realtime_stops_it_and_records_nothing(
+    mock_api: MockApi,
+) -> None:
+    """A failure landing after the close is neither raised nor recorded,
+    and no later layer is fetched."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)
+
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=False, vehicles=True)
+        mock_api.get(TU_PATH, respond=respond)
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        handle.close()
+        release.set()
+        async with asyncio.timeout(10):
+            errors = await refresh
+        assert set(errors.values()) == {None}
+        assert set(handle.realtime_errors.values()) == {None}
+        assert set(handle.realtime_source_errors.values()) == {None}
+        assert _paths(mock_api, VP_PATH) == 0
+
+
+async def test_only_fetched_siblings_have_a_source_record(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    unfetched = _sibling("mdb-202", ["vp"], auth=0)
+    unfetched["source_info"]["producer_url"] = None
+    handle = await _catalog_handle(
+        mock_api, feeds_client, _sibling("mdb-201", ["tu"], auth=0), unfetched
+    )
+    try:
+        assert dict(handle.realtime_source_errors) == {"mdb-201": None}
+    finally:
+        handle.close()
+
+
+async def test_realtime_source_errors_is_a_copy(mock_api: MockApi) -> None:
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True)
+        try:
+            before = handle.realtime_source_errors
+            mock_api.get(TU_PATH, status=500)
+            await handle.refresh_realtime()
+            assert before[mock_api.url(TU_PATH)] is None
+            assert handle.realtime_source_errors[mock_api.url(TU_PATH)] is not None
         finally:
             handle.close()
