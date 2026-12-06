@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import math
 import re
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -58,7 +59,7 @@ _GBFS_FEEDS_MAX_LIMIT = 500
 _HEURISTIC_LIFETIME = 3600.0  # seconds
 
 
-@dataclass(eq=False, slots=True)
+@dataclass(eq=False, slots=True, weakref_slot=True)
 class _Export:
     """One export as the cache holds it.
 
@@ -153,6 +154,12 @@ class PublicCatalog:
         # it starts to drop one (see _expire).
         self._release_timer: asyncio.TimerHandle | None = None
         self._expiring: set[asyncio.Task[None]] = set()
+        # The export stored when _keep last looked, weakly: one replaced
+        # since is released even if something else still refers to it.
+        self._seen: weakref.ref[_Export] | None = None
+        # Set by close(), cleared by the next lookup: a fetch still running
+        # at close() stores nothing a closed catalog would keep.
+        self._closed = False
 
     async def _rows(self) -> CatalogRows:
         """Return the export's parse, revalidating it once stale.
@@ -163,6 +170,7 @@ class PublicCatalog:
         when its freshness ends (see :meth:`_expire`), and the next lookup
         fetches the export whole. ``close()`` releases it at once.
         """
+        self._closed = False  # a catalog kept past close() is used again
         for _attempt in range(3):
             export = await cached_document(
                 self._cache,
@@ -210,11 +218,24 @@ class PublicCatalog:
         None is needed while the stored export has a validator: a 304
         answers with its parse, held until the client closes. A timer set
         before, for this export or one no longer stored, is cancelled.
+
+        An export replaced since the last call is released: an error from
+        a failed fetch of it (its traceback) may still refer to it. After
+        ``close()`` -- a fetch still running then stored this one --
+        nothing is kept; lookups waiting for that fetch have its parse.
         """
         if self._release_timer is not None:
             self._release_timer.cancel()
             self._release_timer = None
+        if self._closed:
+            self._cache.discard(self._url)
+            return
         stored = self._cache.stored(self._url)
+        current = None if stored is None else stored.value
+        seen = None if self._seen is None else self._seen()
+        if seen is not None and seen is not current:
+            seen.rows = None
+        self._seen = None if current is None else weakref.ref(current)
         if stored is None or Validators.from_fields(stored.fields) is not None:
             return
         delay = self._cache.remaining(self._url) or 0.0
@@ -264,6 +285,7 @@ class PublicCatalog:
 
         Waits for each drop it cancels, so none is left pending.
         """
+        self._closed = True
         if self._release_timer is not None:
             self._release_timer.cancel()
             self._release_timer = None

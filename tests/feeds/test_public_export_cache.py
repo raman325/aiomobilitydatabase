@@ -282,14 +282,16 @@ async def test_closing_the_client_cancels_a_drop_waiting_for_a_fetch(
         clock.now += 3600
         lock = catalog._cache._locks[url]  # held as a fetch in flight holds it
         await lock.acquire()
-        expire()
-        (dropping,) = catalog._expiring
-        await asyncio.sleep(0)
-        assert not dropping.done()
-    # close() cancelled the drop instead of leaving it waiting on the lock.
-    done, _pending = await asyncio.wait({dropping}, timeout=1)
-    lock.release()
-    assert dropping in done
+        try:
+            expire()
+            (dropping,) = catalog._expiring
+            await asyncio.sleep(0)
+            assert not dropping.done()
+            # close() cancels the drop instead of waiting on the lock with it.
+            async with asyncio.timeout(10):
+                await client.close()
+        finally:
+            lock.release()
     assert dropping.cancelled()
 
 
@@ -346,14 +348,14 @@ async def test_an_abandoned_lookup_still_sets_the_timer_and_pins_nothing(
         lookup.cancel()
         resume.set()
         await asyncio.wait({fetch})
+        del fetch  # its result is the export
         with pytest.raises(asyncio.CancelledError):
             await lookup
         ((_delay, expire),) = timers.scheduled  # set when it was stored
         stored = catalog._cache.stored(url)
         assert stored is not None
         assert stored.value.raw is not None  # no lookup took the body off
-        assert stored.value.rows is not None
-        rows = weakref.ref(stored.value.rows)
+        export = weakref.ref(stored.value)
         del stored
         clock.now += 3600
         expire()
@@ -361,8 +363,7 @@ async def test_an_abandoned_lookup_still_sets_the_timer_and_pins_nothing(
         timers.scheduled.clear()
         await asyncio.gather(*catalog._expiring)
         gc.collect()
-        assert rows() is None
-        assert catalog._cache.stored(url) is None
+        assert export() is None  # body and parse with it: nothing pins it
 
 
 class Handle:
@@ -420,7 +421,8 @@ async def test_close_waits_for_the_drops_it_cancels(
         expire()
         (dropping,) = catalog._expiring
         try:
-            await client.close()
+            async with asyncio.timeout(10):
+                await client.close()
             assert dropping.cancelled()  # finished by close(), not left pending
         finally:
             lock.release()
@@ -496,3 +498,152 @@ async def test_closing_releases_a_parse_a_kept_error_refers_to(
     gc.collect()
     assert excinfo.value.__traceback__ is not None
     assert rows() is None
+
+
+async def test_a_fetch_finishing_after_close_leaves_nothing_kept(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api, etag=None)
+    url = mock_api.url(CSV_PATH)
+    read = public_catalog._read
+    reading, resume = asyncio.Event(), asyncio.Event()
+    parsed: list[weakref.ref[CatalogRows]] = []
+
+    async def held_read(raw: bytes, shown: str | None) -> public_catalog._Export:
+        reading.set()
+        await resume.wait()
+        export = await read(raw, shown)
+        assert export.rows is not None
+        parsed.append(weakref.ref(export.rows))
+        return export
+
+    monkeypatch.setattr(public_catalog, "_read", held_read)
+    # An injected session, as Home Assistant's: close() leaves it open.
+    async with aiohttp.ClientSession() as session:
+        client = MobilityFeedsClient(session=session, public_catalog_url=url)
+        catalog = client.public_catalog
+        lookup = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await reading.wait()
+        (fetch,) = catalog._cache._sent
+        lookup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+        await client.close()
+        resume.set()  # the fetch finishes after the close and stores it
+        await asyncio.wait({fetch})
+        del fetch
+        assert catalog._release_timer is None  # no timer outliving the close
+        assert catalog._cache.stored(url) is None
+        gc.collect()
+        assert parsed[0]() is None
+
+
+async def test_a_lookup_after_close_keeps_what_a_fetch_still_running_stores(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api, etag=None)
+    url = mock_api.url(CSV_PATH)
+    read = public_catalog._read
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def held_read(raw: bytes, shown: str | None) -> public_catalog._Export:
+        reading.set()
+        await resume.wait()
+        return await read(raw, shown)
+
+    monkeypatch.setattr(public_catalog, "_read", held_read)
+    async with aiohttp.ClientSession() as session:
+        client = MobilityFeedsClient(session=session, public_catalog_url=url)
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        first = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await reading.wait()
+        await client.close()
+        # A catalog kept past close() is used again: the fetch still running
+        # answers this lookup too (it waits for the key's lock, then finds
+        # the export fresh), so the export is kept, with its timer.
+        second = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await asyncio.sleep(0)
+        resume.set()
+        assert (await first).id == (await second).id == "mdb-10"
+        assert len(mock_api.requests) == 1
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.rows is not None
+        assert len(timers.scheduled) == 1
+
+
+async def test_a_timer_for_an_export_since_replaced_does_nothing(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api, etag=None)
+    url = mock_api.url(CSV_PATH)
+    async with MobilityFeedsClient(public_catalog_url=url) as client:
+        catalog = client.public_catalog
+        clock, timers = Clock(), Timers()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        monkeypatch.setattr(catalog, "_schedule", timers)
+        await catalog.get_gtfs_feed("mdb-10")
+        clock.now += 3600
+        _serve_export(mock_api, etag=None)
+        await catalog.get_gtfs_feed("mdb-10")  # E2 replaces the stale E1
+        (_first, expire_first), _second = timers.scheduled
+        expire_first()  # E1's timer, fired late: E2 has its own
+        assert len(timers.scheduled) == 2
+        assert not catalog._expiring
+
+
+async def test_a_replaced_export_s_parse_goes_though_a_kept_error_refers_to_it(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api)
+    url = mock_api.url(CSV_PATH)
+    async with MobilityFeedsClient(public_catalog_url=url) as client:
+        catalog = client.public_catalog
+        clock = Clock()
+        monkeypatch.setattr(catalog._cache, "_clock", clock)
+        await catalog.get_gtfs_feed("mdb-10")
+        stored = catalog._cache.stored(url)
+        assert stored is not None
+        assert stored.value.rows is not None
+        rows = weakref.ref(stored.value.rows)
+        del stored
+        clock.now += 3600
+        mock_api.get(CSV_PATH, status=500)
+        # The failed revalidation's traceback refers to the stored export.
+        with pytest.raises(MobilityFeedsError) as excinfo:
+            await catalog.get_gtfs_feed("mdb-10")
+        _serve_export(mock_api, etag='"e2"')
+        await catalog.get_gtfs_feed("mdb-10")  # a 200 replaces it
+        gc.collect()
+        assert excinfo.value.__traceback__ is not None
+        assert rows() is None
+
+
+async def test_a_lookup_waiting_across_close_still_gets_its_feed(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_export(mock_api, etag=None)
+    url = mock_api.url(CSV_PATH)
+    read = public_catalog._read
+    reading, resume = asyncio.Event(), asyncio.Event()
+
+    async def held_read(raw: bytes, shown: str | None) -> public_catalog._Export:
+        reading.set()
+        await resume.wait()
+        return await read(raw, shown)
+
+    monkeypatch.setattr(public_catalog, "_read", held_read)
+    async with aiohttp.ClientSession() as session:
+        client = MobilityFeedsClient(session=session, public_catalog_url=url)
+        catalog = client.public_catalog
+        lookup = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
+        await reading.wait()
+        await client.close()
+        resume.set()
+        # Answered by the fetch's parse; the closed catalog keeps none.
+        assert (await lookup).id == "mdb-10"
+        assert len(mock_api.requests) == 1
+        assert catalog._cache.stored(url) is None
