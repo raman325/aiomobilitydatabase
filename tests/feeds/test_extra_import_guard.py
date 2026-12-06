@@ -97,3 +97,7 @@ def test_transit_handle_resolves_to_transit_module_with_extra() -> None:
         aiomobilitydatabase.feeds.TransitFeedHandle
         is aiomobilitydatabase.feeds.transit.TransitFeedHandle
     )
+
+
+def test_feed_url_problem_works_without_extra(feeds_without_extra: ModuleType) -> None:
+    assert feeds_without_extra.feed_url_problem("https://example.com/gbfs.json") is None

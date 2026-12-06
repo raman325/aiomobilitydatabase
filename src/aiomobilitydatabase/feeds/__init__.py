@@ -9,6 +9,7 @@ without it raises an ``ImportError`` naming the extra.
 from typing import TYPE_CHECKING, Any
 
 from . import _extra
+from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
 from .exceptions import (
     FeedParseError,
@@ -147,4 +148,5 @@ __all__ = [
     "VehicleStopStatus",
     "WheelchairAccess",
     "WrongFeedTypeError",
+    "feed_url_problem",
 ]
