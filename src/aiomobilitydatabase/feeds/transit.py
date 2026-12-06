@@ -259,11 +259,12 @@ def _feed_dir(root: Path, key: str) -> tuple[Path, Ticket]:
 class _Scratch:
     """A download's temporary directory, removed once nothing reads it.
 
-    A build reads the zip on a worker thread (:meth:`reading`), and the
-    acquisition calls :meth:`release` when it ends. Whichever comes last
-    removes the directory: the acquisition when no build reads it, else
-    the build's thread once it is done. Never under a reader, and never
-    left to the loop, which may be shutting down by then.
+    The zip's open, its hash and the build each read it on a worker
+    thread (:meth:`reading`), and the acquisition calls :meth:`release`
+    when it ends. Whichever comes last removes the directory: the
+    acquisition when nothing reads it, else the last reader's thread
+    once it is done. Never under a reader, and never left to the loop,
+    which may be shutting down by then.
     """
 
     def __init__(self, path: str) -> None:
@@ -2563,8 +2564,8 @@ class TransitFeedHandle:
                 scratch=scratch,
             )
         finally:
-            # A hash or build its awaiter left still reads the zip: its
-            # thread removes the directory once done (see _Scratch).
+            # An open, hash or build its awaiter left still reads the zip:
+            # its thread removes the directory once done (see _Scratch).
             if scratch.release():
                 await asyncio.to_thread(scratch.remove)
 
