@@ -243,7 +243,7 @@ class PublicCatalog:
             raise MobilityDatabaseNotFoundError(
                 f"Feed {static_id} (referenced by {key}) not found"
             ) from None
-        latest_url = rows.gtfs_latest_urls.get(static_feed.id)
+        latest_url = static_feed.latest_url
         if latest_url is None:
             raise StaticDataUnavailableError("The feed has no hosted static dataset")
         # Mirrors the API's feed.gtfs_rt_feeds relationship, which does not

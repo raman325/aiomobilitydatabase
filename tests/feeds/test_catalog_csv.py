@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import csv
+import dataclasses
 from datetime import datetime
 from itertools import chain
 
@@ -58,6 +59,7 @@ def test_a_gtfs_row_maps_to_a_public_gtfs_feed() -> None:
                 Redirect(target_id="mdb-12", comment=None),
             ),
             bounding_box=BoundingBox(40.5, 40.9, -74.3, -73.7),
+            latest_url="https://files.mobilitydatabase.org/mdb-10/latest.zip",
         ),
     )
     assert rows.by_id["mdb-10"] is rows.gtfs[0]
@@ -464,15 +466,17 @@ def test_records_end_where_the_csv_module_s_strict_reader_ends_them(
     assert _splits(text, by_csv=False) == _splits(text, by_csv=True)
 
 
-def test_gtfs_latest_urls_map_each_gtfs_feed_with_one() -> None:
+def test_latest_url_is_on_each_gtfs_feed_with_one() -> None:
     without = {**GTFS_ROW, "id": "mdb-99", "urls.latest": ""}
     rows = read_catalog(export(GTFS_ROW, without, GTFS_RT_ROW, GBFS_ROW))
-    assert dict(rows.gtfs_latest_urls) == {
-        "mdb-10": "https://files.mobilitydatabase.org/mdb-10/latest.zip"
-    }
+    by_id = {feed.id: feed for feed in rows.gtfs}
+    assert by_id["mdb-10"].latest_url == (
+        "https://files.mobilitydatabase.org/mdb-10/latest.zip"
+    )
+    assert by_id["mdb-99"].latest_url is None
 
 
-def test_gtfs_latest_urls_ignore_other_feed_types() -> None:
+def test_latest_url_is_only_a_gtfs_field() -> None:
     latest = "https://files.mobilitydatabase.org/other/latest.zip"
     rows = read_catalog(
         export(
@@ -480,26 +484,26 @@ def test_gtfs_latest_urls_ignore_other_feed_types() -> None:
             {**GBFS_ROW, "urls.latest": latest},
         )
     )
-    assert dict(rows.gtfs_latest_urls) == {}
     assert len(rows.by_id) == 2
+    assert not any(hasattr(feed, "latest_url") for feed in rows.by_id.values())
 
 
-def test_gtfs_latest_urls_first_record_wins() -> None:
+def test_latest_url_comes_from_the_first_record() -> None:
     later = {**GTFS_ROW, "urls.latest": "https://example.com/later.zip"}
-    kept = read_catalog(export(GTFS_ROW, later))
-    assert dict(kept.gtfs_latest_urls) == {"mdb-10": GTFS_ROW["urls.latest"]}
+    (kept,) = read_catalog(export(GTFS_ROW, later)).gtfs
+    assert kept.latest_url == GTFS_ROW["urls.latest"]
 
     empty_first = {**GTFS_ROW, "urls.latest": ""}
-    absent = read_catalog(export(empty_first, later))
-    assert dict(absent.gtfs_latest_urls) == {}
+    (absent,) = read_catalog(export(empty_first, later)).gtfs
+    assert absent.latest_url is None
 
 
-def test_gtfs_latest_urls_keys_are_catalog_feeds() -> None:
-    rows = read_catalog(export(GTFS_ROW, GTFS_RT_ROW, GBFS_ROW))
-    assert set(rows.gtfs_latest_urls) <= set(rows.by_id)
-
-
-def test_gtfs_latest_urls_is_read_only() -> None:
-    rows = read_catalog(export(GTFS_ROW))
-    with pytest.raises(TypeError):
-        rows.gtfs_latest_urls["mdb-10"] = "x"  # type: ignore[index]
+def test_latest_url_defaults_to_none() -> None:
+    (feed,) = read_catalog(export(GTFS_ROW)).gtfs
+    assert dataclasses.replace(feed, latest_url=None) == PublicGtfsFeed(
+        **{
+            field.name: getattr(feed, field.name)
+            for field in dataclasses.fields(feed)
+            if field.name != "latest_url"
+        }
+    )

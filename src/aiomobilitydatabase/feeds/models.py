@@ -1440,6 +1440,13 @@ class PublicGtfsFeed:
     ``locations``). A field the export leaves empty is None, and
     ``source_info``'s fields the export lacks (the license's id, SPDX flag,
     notes and tags, ``is_producer_url_unstable``) are None.
+
+    One exception: ``latest_url`` (the export's ``urls.latest``) is the
+    catalog's hosted copy of the feed's latest dataset, at a URL that stays
+    the same across datasets. The API has no field that means this (its
+    ``hosted_url`` names one dataset), so it is the export's own column,
+    kept because it tells whether the feed has a hosted schedule at all.
+    None when the export gives none.
     """
 
     id: str
@@ -1452,6 +1459,7 @@ class PublicGtfsFeed:
     source_info: SourceInfo
     redirects: tuple[Redirect, ...]
     bounding_box: BoundingBox | None
+    latest_url: str | None = None
 
 
 @dataclass(frozen=True)

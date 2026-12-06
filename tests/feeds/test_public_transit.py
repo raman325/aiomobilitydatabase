@@ -15,6 +15,7 @@ from aiomobilitydatabase.feeds._catalog_csv import read_catalog
 from aiomobilitydatabase.feeds.exceptions import (
     FeedParseError,
     SourceAuthenticationError,
+    SourceConnectionError,
     StaticDataUnavailableError,
 )
 from aiomobilitydatabase.feeds.models import (
@@ -147,6 +148,16 @@ async def test_a_feed_without_a_hosted_dataset_has_no_static_data(
 ) -> None:
     _serve(mock_api, **{"urls.latest": ""})
     with pytest.raises(StaticDataUnavailableError):
+        await client.public_catalog.get_transit_feed("mdb-10")
+
+
+async def test_a_hosted_url_that_is_not_http_is_refused_before_any_request(
+    mock_api: MockApi, client: MobilityFeedsClient
+) -> None:
+    _serve(mock_api, **{"urls.latest": "ftp://example.com/latest.zip"})
+    (feed,) = await client.public_catalog.get_gtfs_feeds()
+    assert feed.latest_url == "ftp://example.com/latest.zip"
+    with pytest.raises(SourceConnectionError, match="hosted GTFS dataset URL"):
         await client.public_catalog.get_transit_feed("mdb-10")
 
 
