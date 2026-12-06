@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from aiomobilitydatabase.feeds import static_index
 from aiomobilitydatabase.feeds.static_index import BuildCancelledError, StaticIndex
 
 from tests.feeds.fixtures import build_gtfs_zip_bytes
@@ -92,3 +95,44 @@ def test_a_build_cancelled_midway_writes_nothing(
             zip_path, str(tmp_path / "static.db"), "ds", None, cancelled=cancelled
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_each_checkpoint_runs_where_the_build_says(
+    zip_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What is true at each cancelled() call of one build never cancelled:
+    # whether the zip was opened yet, and the files beside the target.
+    opened: list[bool] = []
+    open_zip = static_index._open_zip
+
+    def recorded_open_zip(path: Path) -> Any:
+        opened.append(True)
+        return open_zip(path)
+
+    monkeypatch.setattr(static_index, "_open_zip", recorded_open_zip)
+    checks: list[tuple[bool, list[str]]] = []
+    reports: list[int] = []
+
+    def cancelled() -> bool:
+        checks.append((bool(opened), sorted(p.name for p in tmp_path.iterdir())))
+        return False
+
+    StaticIndex.build(
+        zip_path,
+        str(tmp_path / "static.db"),
+        "ds",
+        None,
+        lambda done, _total: reports.append(done),
+        cancelled=cancelled,
+    ).close()
+    assert reports
+    # Before the zip opens; before each progress report; before the commit;
+    # before the rename.
+    assert checks[0] == (False, [])
+    assert len(checks) == len(reports) + 3
+    before_commit, before_rename = checks[-2][1], checks[-1][1]
+    assert len(before_commit) == 2
+    building, journal = before_commit
+    assert re.fullmatch(r"static\.db\..+\.building", building)
+    assert journal == f"{building}-journal"
+    assert before_rename == [building]
