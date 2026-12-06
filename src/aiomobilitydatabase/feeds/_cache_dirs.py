@@ -24,9 +24,10 @@ The registry covers writes, not reads: a purge doesn't wait for a handle's
 open index connection. On POSIX the file is unlinked under it and the
 handle keeps reading what it opened; on Windows deleting an open file
 fails, and the purge raises that ``PermissionError``. It keeps a few
-integers for each directory written or purged in the process, for the
-life of the process, since a generation must never restart under a held
-ticket; that is one entry per feed ever cached, not per request.
+integers for each directory a ticket was ever taken for, for the life of
+the process, since a generation must never restart under a held ticket;
+that is one entry per feed ever cached, not per request. A purge of a
+directory no ticket names drops its entry when it ends.
 
 Everything here touches the filesystem or blocks: call it on a worker
 thread, never on the event loop.
@@ -34,6 +35,7 @@ thread, never on the event loop.
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import unicodedata
@@ -46,14 +48,18 @@ EXPORT_DIR = ".public-catalog"
 _NOT_A_CHILD = "escapes the cache directory: it does not name a direct child"
 _RESERVED = "is reserved: the public catalog export is kept there"
 
+# On Windows a colon in a name selects an alternate data stream:
+# ``name::$INDEX_ALLOCATION`` is the directory ``name`` itself.
+_WINDOWS = os.name == "nt"
+
 
 def _folded(name: str) -> str:
     """Return ``name`` as a case- and normalization-insensitive filesystem sees it.
 
-    NFKC then casefold covers case-insensitive and normalization-insensitive
-    filesystems (APFS, NTFS); NFKC is wider than the canonical forms they
-    fold, so it only ever refuses more. Trailing dots and spaces go because
-    Windows drops them from a name.
+    APFS is case- and normalization-insensitive, NTFS case-insensitive:
+    NFKC then casefold covers both, and NFKC is wider than the canonical
+    forms APFS folds, so it only ever refuses more. Trailing dots and
+    spaces go because Windows drops them from a name.
     """
     return unicodedata.normalize("NFKC", name).casefold().rstrip(". ")
 
@@ -61,19 +67,17 @@ def _folded(name: str) -> str:
 def feed_dir_problem(root: Path, key: str) -> str | None:
     """Why ``key`` can't name a feed directory under ``root``; None if it can.
 
-    It must be a bare child name -- not absolute, no separator, no NUL --
-    that is no symlink and resolves to a direct child of ``root`` (not
-    ``root`` itself, where ``""`` and ``"."`` resolve, nor its parent, where
-    ``".."`` does), and not the export's directory under any spelling a
-    filesystem takes for that name. The text completes "feed id ...".
+    It must be a bare child name -- not absolute, no separator, no NUL,
+    and on Windows no colon (a stream) -- that is no symlink and resolves
+    to a direct child of ``root`` (not ``root`` itself, where ``""`` and
+    ``"."`` resolve, nor its parent, where ``".."`` does), and not the
+    export's directory under any spelling a filesystem takes for that
+    name, before resolving or after (an NTFS 8.3 short name such as
+    ``PUBLIC~1`` resolves to the long name). The text completes "feed id
+    ...".
     """
-    if "\x00" in key:
-        return _NOT_A_CHILD
-    candidate = Path(key)
-    if candidate.is_absolute() or candidate.name != key:
-        return _NOT_A_CHILD
-    if _folded(key) == EXPORT_DIR:
-        return _RESERVED
+    if (problem := _name_problem(key)) is not None:
+        return problem
     target = root / key
     if target.is_symlink():
         return _NOT_A_CHILD
@@ -81,7 +85,17 @@ def feed_dir_problem(root: Path, key: str) -> str | None:
     real_root = root.resolve()
     if resolved == real_root or resolved.parent != real_root:
         return _NOT_A_CHILD
-    return None
+    return _RESERVED if _folded(resolved.name) == EXPORT_DIR else None
+
+
+def _name_problem(key: str) -> str | None:
+    """Why ``key`` itself, before resolving, can't name a feed directory."""
+    if "\x00" in key or (_WINDOWS and ":" in key):
+        return _NOT_A_CHILD
+    candidate = Path(key)
+    if candidate.is_absolute() or candidate.name != key:
+        return _NOT_A_CHILD
+    return _RESERVED if _folded(key) == EXPORT_DIR else None
 
 
 class DirectoryPurgedError(Exception):
@@ -93,12 +107,15 @@ class _State:
     generation: int = 0
     workers: int = 0
     purges: int = 0
+    removing: bool = False  # a purge's remove() runs: one at a time per key
+    ticketed: bool = False  # a ticket was taken: keep the entry for good
 
 
 # One lock for the whole registry (an RLock: Ticket.stale may run inside a
-# wait_for predicate that already holds it). States are kept for the life
-# of the process (see the module docstring): one per directory, never per
-# request, and a generation must never restart under a held ticket.
+# wait_for predicate that already holds it). A ticketed directory's state
+# is kept for the life of the process (see the module docstring): one per
+# directory, never per request, and a generation must never restart under
+# a held ticket.
 _changed = threading.Condition()
 _states: dict[Path, _State] = {}
 
@@ -147,7 +164,10 @@ def ticket(*paths: Path) -> Ticket:
     keys = tuple(_key(path) for path in paths)
     with _changed:
         _changed.wait_for(lambda: not any(_state(key).purges for key in keys))
-        return Ticket(keys, tuple(_state(key).generation for key in keys))
+        states = [_state(key) for key in keys]
+        for state in states:
+            state.ticketed = True
+        return Ticket(keys, tuple(state.generation for state in states))
 
 
 def run[T](
@@ -156,12 +176,16 @@ def run[T](
     """Run one write under ``held``: never while a purge of its directories runs.
 
     Raises :class:`DirectoryPurgedError` without running ``work`` when a
-    purge invalidated the ticket. When one does while ``work`` runs (the
-    purge waits for it), the result goes to ``discard`` and the error is
-    raised: nothing written under a purged directory is handed on.
+    purge invalidated the ticket, at once, even while that purge still
+    deletes. When one does while ``work`` runs (the purge waits for it),
+    the result goes to ``discard`` and the error is raised: nothing
+    written under a purged directory is handed on.
+
+    It never waits: a purge running under one of ``held``'s directories
+    bumped its generation when it began, and :func:`ticket` waits out a
+    purge before taking one, so a valid ticket means no purge runs there.
     """
     with _changed:
-        _changed.wait_for(lambda: not any(_state(path).purges for path in held.paths))
         if held._stale_locked():
             raise DirectoryPurgedError
         for path in held.paths:
@@ -181,19 +205,32 @@ def run[T](
 
 
 def purge(path: Path, remove: Callable[[], None]) -> None:
-    """Invalidate the tickets under ``path``, wait out its writes, ``remove()``."""
+    """Invalidate the tickets under ``path``, wait out its writes, ``remove()``.
+
+    Two purges of one directory remove one after the other. The entry of a
+    directory no ticket was ever taken for is dropped when the last purge
+    of it ends: no ticket can be taken while a purge runs, so none holds a
+    generation from it.
+    """
+    key = _key(path)
     with _changed:
-        state = _state(_key(path))
+        state = _state(key)
         state.generation += 1
         state.purges += 1
         _changed.notify_all()  # a build waiting on its stale() check wakes
+    removing = False
     try:
         with _changed:
-            _changed.wait_for(lambda: state.workers == 0)
+            _changed.wait_for(lambda: state.workers == 0 and not state.removing)
+            state.removing = removing = True
         remove()
     finally:
         with _changed:
+            if removing:
+                state.removing = False
             state.purges -= 1
+            if not (state.purges or state.workers or state.ticketed):
+                _states.pop(key, None)
             _changed.notify_all()
 
 
@@ -217,9 +254,16 @@ def purge_cache(root: Path, feed_id: str | None) -> None:
     purge(root, lambda: _remove_children(root))
 
 
+def _gone(_function: object, _path: object, exc: BaseException) -> None:
+    """Let rmtree pass over what another purge deleted first."""
+    if not isinstance(exc, FileNotFoundError):
+        raise exc
+
+
 def _remove_tree(target: Path) -> None:
-    if target.exists():
-        shutil.rmtree(target)
+    # No exists() check first: another purge (of everything, under another
+    # key) may delete it between the check and rmtree.
+    shutil.rmtree(target, onexc=_gone)
 
 
 def _remove_children(root: Path) -> None:
@@ -228,4 +272,4 @@ def _remove_children(root: Path) -> None:
     # target isn't the cache's to delete.
     for path in root.iterdir():
         if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
+            shutil.rmtree(path, onexc=_gone)

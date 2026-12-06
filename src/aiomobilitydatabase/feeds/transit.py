@@ -244,6 +244,8 @@ def _feed_dir(root: Path, key: str) -> tuple[Path, Ticket]:
     The key is catalog or export data (or a generated ``url-`` hash): the
     check refuses one that escapes ``root`` or names the export's
     directory, as a data problem (FeedParseError), before anything is made.
+    ``run`` raises ``DirectoryPurgedError`` when a purge comes between the
+    ticket and the ``mkdir``.
     """
     if (problem := feed_dir_problem(root, key)) is not None:
         raise FeedParseError(f"The feed id {problem}")

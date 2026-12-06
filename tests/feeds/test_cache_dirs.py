@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
+import shutil
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from aiomobilitydatabase.feeds import MobilityFeedsClient
+from aiomobilitydatabase.feeds import MobilityFeedsClient, _cache_dirs
 from aiomobilitydatabase.feeds._cache_dirs import (
     EXPORT_DIR,
     DirectoryPurgedError,
     _changed,
+    _key,
+    _states,
     feed_dir_problem,
     purge,
+    purge_cache,
     run,
     ticket,
 )
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
+from aiomobilitydatabase.feeds.transit import _feed_dir
 
 from tests.feeds.fixtures import (
     GTFS_FEED,
@@ -70,6 +76,42 @@ def test_a_symlinked_entry_escapes(tmp_path: Path) -> None:
     problem = feed_dir_problem(tmp_path, "link")
     assert problem is not None
     assert problem.startswith("escapes")
+
+
+def test_a_short_name_resolving_to_the_export_directory_is_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On NTFS an 8.3 short name such as PUBLIC~1 resolves to the long name.
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "PUBLIC~1":
+            return real_resolve(self.parent, strict) / EXPORT_DIR
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    problem = feed_dir_problem(tmp_path, "PUBLIC~1")
+    assert problem is not None
+    assert problem.startswith("is reserved")
+    with pytest.raises(ValueError, match="reserved"):
+        purge_cache(tmp_path, "PUBLIC~1")
+
+
+@pytest.mark.parametrize("key", [f"{EXPORT_DIR}::$INDEX_ALLOCATION", "mdb-1:data"])
+def test_a_colon_on_windows_names_a_stream_and_escapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setattr(_cache_dirs, "_WINDOWS", True)
+    problem = feed_dir_problem(tmp_path, key)
+    assert problem is not None
+    assert problem.startswith("escapes")
+
+
+def test_a_colon_elsewhere_is_part_of_the_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_cache_dirs, "_WINDOWS", False)
+    assert feed_dir_problem(tmp_path, "mdb:1") is None
 
 
 def test_a_write_after_a_purge_of_its_directory_does_not_start(tmp_path: Path) -> None:
@@ -140,9 +182,160 @@ def test_a_purge_waits_for_a_running_write_and_its_result_is_discarded(
     assert len(outcome) == 1
 
 
+def test_a_stale_ticket_raises_at_once_while_its_purge_deletes(
+    tmp_path: Path,
+) -> None:
+    held = ticket(tmp_path, tmp_path / "mdb-1")
+    removing, release = threading.Event(), threading.Event()
+
+    def remove() -> None:
+        removing.set()
+        assert release.wait(10)
+
+    purger = threading.Thread(target=purge, args=(tmp_path / "mdb-1", remove))
+    purger.start()
+    assert removing.wait(10)
+    refused = threading.Event()
+
+    def writer() -> None:
+        try:
+            run(held, lambda: None)
+        except DirectoryPurgedError:
+            refused.set()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    # Refused while the purge is still deleting, not after it.
+    assert refused.wait(10)
+    release.set()
+    thread.join(10)
+    purger.join(10)
+
+
+@pytest.fixture
+def held_rmtree(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, ...]:
+    """Hold the first rmtree call before it deletes, until released."""
+    real_rmtree = shutil.rmtree
+    inside, release = threading.Event(), threading.Event()
+    calls: list[object] = []
+
+    def rmtree(path: object, *args: object, **kwargs: object) -> None:
+        calls.append(path)
+        if len(calls) == 1:
+            inside.set()
+            assert release.wait(10)
+        real_rmtree(path, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    return inside, release
+
+
+def _purging(root: Path, feed_id: str | None, errors: list[BaseException]) -> None:
+    try:
+        purge_cache(root, feed_id)
+    except BaseException as err:  # the test asserts there is none
+        errors.append(err)
+
+
+def test_two_purges_of_one_feed_both_succeed(
+    tmp_path: Path, held_rmtree: tuple[threading.Event, ...]
+) -> None:
+    inside, release = held_rmtree
+    (tmp_path / "mdb-1" / "nested").mkdir(parents=True)
+    errors: list[BaseException] = []
+    first = threading.Thread(target=_purging, args=(tmp_path, "mdb-1", errors))
+    first.start()
+    assert inside.wait(10)
+    second = threading.Thread(target=_purging, args=(tmp_path, "mdb-1", errors))
+    second.start()
+    state = _states[_key(tmp_path / "mdb-1")]
+    with _changed:
+        assert _changed.wait_for(lambda: state.purges == 2, timeout=10)
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert errors == []
+    assert not (tmp_path / "mdb-1").exists()
+
+
+def test_a_purge_of_everything_during_a_feed_purge_both_succeed(
+    tmp_path: Path, held_rmtree: tuple[threading.Event, ...]
+) -> None:
+    inside, release = held_rmtree
+    (tmp_path / "mdb-1" / "nested").mkdir(parents=True)
+    (tmp_path / "mdb-2").mkdir()
+    errors: list[BaseException] = []
+    first = threading.Thread(target=_purging, args=(tmp_path, "mdb-1", errors))
+    first.start()
+    assert inside.wait(10)
+    # Purging everything waits for no feed purge: it deletes mdb-1 first.
+    _purging(tmp_path, None, errors)
+    release.set()
+    first.join(10)
+    assert errors == []
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_purge_still_raises_other_filesystem_errors(tmp_path: Path) -> None:
+    (tmp_path / "mdb-1").write_text("not a feed directory")
+    with pytest.raises(NotADirectoryError):
+        purge_cache(tmp_path, "mdb-1")
+
+
+def test_a_purge_of_a_directory_never_written_leaves_no_entry(tmp_path: Path) -> None:
+    purge(tmp_path / "never", lambda: None)
+    assert _key(tmp_path / "never") not in _states
+
+
+def test_a_purge_keeps_the_entry_of_a_ticketed_directory(tmp_path: Path) -> None:
+    held = ticket(tmp_path, tmp_path / "mdb-1")
+    purge(tmp_path / "mdb-1", lambda: None)
+    assert _key(tmp_path / "mdb-1") in _states
+    assert held.stale()
+
+
+def test_a_transit_ticket_covers_the_cache_root(tmp_path: Path) -> None:
+    feed_dir, held = _feed_dir(tmp_path, "mdb-1")
+    assert feed_dir.is_dir()
+    purge(tmp_path, lambda: None)
+    assert held.stale()
+
+
+def _under_coverage() -> bool:
+    """Whether coverage's tracer is on the stack."""
+    frame = inspect.currentframe()
+    while frame is not None:
+        if str(frame.f_globals.get("__name__", "")).startswith("coverage."):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _recording(
+    original: Callable[..., object], name: str, calls: list[str]
+) -> Callable[..., object]:
+    """Wrap ``original`` to record ``name`` when called on a loop's thread.
+
+    Calls coverage makes deciding whether to trace a file (it resolves the
+    file's path when a function first runs) are not the library's.
+    """
+
+    def spy(*args: object, **kwargs: object) -> object:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            if not _under_coverage():
+                calls.append(name)
+        return original(*args, **kwargs)
+
+    return spy
+
+
 @pytest.fixture
 def loop_fs_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record each filesystem call a Path makes on the event loop's thread."""
+    """Record each filesystem call (Path or os) made on the event loop's thread."""
     calls: list[str] = []
     names = (
         "resolve",
@@ -157,24 +350,11 @@ def loop_fs_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "unlink",
     )
     for name in names:
-        original = getattr(Path, name)
-
-        def spy(
-            self: Path,
-            *args: object,
-            _original: Callable[..., object] = original,
-            _name: str = name,
-            **kwargs: object,
-        ) -> object:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                pass
-            else:
-                calls.append(_name)
-            return _original(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, name, spy)
+        monkeypatch.setattr(Path, name, _recording(getattr(Path, name), name, calls))
+    for name in ("stat", "lstat", "scandir"):
+        monkeypatch.setattr(
+            os, name, _recording(getattr(os, name), f"os.{name}", calls)
+        )
     return calls
 
 
