@@ -94,11 +94,18 @@ async def _ids(
         # No place shown: "R1-at-S2" (route and stop) can't match.
         pytest.param(None, ["R1"], ["agency-A1", "type-3"], id="route-only-board"),
         pytest.param(None, None, ALL_IDS, id="everything"),
-        # An empty list shows nothing of its kind, as None does for the
-        # other dimension: it never hides what the other list shows.
+        # An empty stop list is a board with no stop: it shows no place
+        # (it never hides its routes' alerts) and no route calls there.
         pytest.param([], ["R2"], ["route-R2", "agency-A1", "type-3"], id="no-stops"),
-        pytest.param(["S1"], [], ["stop-S1", "agency-A1"], id="no-routes"),
         pytest.param([], None, ["agency-A1"], id="empty-stop-list"),
+        # An empty route list narrows nothing, as in ArrivalsQuery.
+        pytest.param(
+            ["S1"],
+            [],
+            ["stop-S1", "route-R2", "agency-A1", "type-3"],
+            id="empty-route-list-at-a-stop",
+        ),
+        pytest.param(None, [], ALL_IDS, id="empty-route-list"),
         pytest.param([], [], ["agency-A1"], id="empty-lists"),
     ],
 )

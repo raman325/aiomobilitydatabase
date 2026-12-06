@@ -4647,20 +4647,19 @@ class TransitFeedHandle:
         is shown, so an alert naming only a stop doesn't apply, nor one
         naming a route at a stop: give the board's stops to see those. A
         trip selector never applies to a board; row alerts carry those.
-        An empty list shows nothing of its kind without hiding what the
-        other shows: ``stop_ids=[]`` is a board with no stop (its routes'
-        alerts still apply), ``route_ids=[]`` one with no route (its
-        stops' and the agency's still do).
+        An empty ``route_ids`` narrows nothing, as in
+        :class:`~.models.ArrivalsQuery`: it is no ``route_ids``. An empty
+        ``stop_ids`` is a board with no stop: its routes' alerts still
+        apply (or, with no ``route_ids``, the agency's alone).
         """
         for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
             if isinstance(ids, str):
                 raise TypeError(f"{name} must be a sequence of ids, not a str")
+        stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
+        routes = tuple(dict.fromkeys(route_ids)) if route_ids else None
         scope = None
-        if stop_ids is not None or route_ids is not None:
-            scope = await self._board_scope(
-                None if stop_ids is None else tuple(dict.fromkeys(stop_ids)),
-                None if route_ids is None else tuple(dict.fromkeys(route_ids)),
-            )
+        if stops is not None or routes is not None:
+            scope = await self._board_scope(stops, routes)
         messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS)
         alerts: list[ServiceAlert] = []
         for message in messages:
@@ -4674,14 +4673,15 @@ class TransitFeedHandle:
     ) -> _BoardScope:
         """Describe a board's routes and places for :meth:`get_alerts`.
 
-        An empty ``stop_ids`` shows no place, as None does (the routes
-        then run anywhere), but calls at no stop, so it derives no route.
+        ``route_ids`` is None or names a route. An empty ``stop_ids`` shows
+        no place, as None does (the routes then run anywhere), but calls
+        at no stop, so it derives no route.
         """
         stops = stop_ids or None
         async with self._guard.reader():
             snapshot = self._snapshot
             directions: dict[str, set[int | None]] = {}
-            if stops is not None or route_ids:
+            if stops is not None or route_ids is not None:
                 directions = await self._index_read(
                     self._index.route_directions, stop_ids=stops, route_ids=route_ids
                 )
@@ -4702,7 +4702,7 @@ class TransitFeedHandle:
                     shown[route_id], key=lambda d: (d is None, d or 0)
                 )
             )
-        if not route_ids:
+        if route_ids is None:
             routes.append((sole, None, None, None))
         places: tuple[str | None, ...] = (None,)
         if stops is not None:
