@@ -30,7 +30,10 @@ refusing a URL before any request -- a malformed `urls.latest`,
 `hosted_url` or producer URL, or an `api_key_parameter_name` no key can go
 under -- lasts until the catalog changes. One refusing a malformed GBFS
 URL before any request lasts too, until the source that gave it changes:
-the catalog, or the feed's discovery document (`gbfs.json`). A `SourceAuthenticationError`
+the catalog, or the feed's discovery document (`gbfs.json`). One refusing
+a URL you passed before any request -- `get_gbfs_feed_from_url`'s, or
+`get_transit_feed_from_urls`' static or realtime URLs (an `ftp://` URL,
+say) -- lasts until you change the URL. A `SourceAuthenticationError`
 with `credentials_sent` True lasts until your credentials change; with
 `credentials_sent` False, until the source changes its access rule (or you
 give credentials it accepts).
