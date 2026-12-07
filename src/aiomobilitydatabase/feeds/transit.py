@@ -2250,8 +2250,10 @@ def _board_settles(
     """Whether one board read over ``[start, horizon]`` is final.
 
     ``times`` are the board's effective departures, sorted and cut to
-    ``limit``, keeping ties (``None`` = unlimited). Every row realtime can move was read
-    in full before the scan began (see :meth:`TransitFeedHandle.get_arrivals`),
+    ``limit`` (``None`` = unlimited) -- a stop-set trip query's pair keeps
+    the rows tied with the ``limit``-th too (see :func:`_pair_cut`), so it
+    may hold more. Every row realtime can move was read in full before the
+    scan began (see :meth:`TransitFeedHandle.get_arrivals`),
     so a wider horizon only adds rows realtime leaves at their scheduled
     time, after ``horizon``. Such a row changes the board only if the
     board has room for it (an unlimited board always has, so only its
