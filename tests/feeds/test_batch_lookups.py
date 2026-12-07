@@ -118,3 +118,20 @@ async def test_the_maps_swap_with_a_refreshed_dataset(
     routes = await handle.get_routes_serving_stops(["S3"])
     assert routes == [handle.routes_by_id["R1"]]
     assert routes[0] is handle.routes_by_id["R1"]
+
+
+def test_a_board_without_stop_ids_is_refused() -> None:
+    """``stop_ids`` is required: None is a TypeError, as in 0.9.0, not an
+    empty board (only an empty sequence matches nothing)."""
+    with pytest.raises(
+        TypeError, match=r"^stop_ids must be a sequence of ids, not None$"
+    ):
+        ArrivalsQuery(None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="stop_ids"):
+        ArrivalsQuery(stop_ids=None)  # type: ignore[arg-type]
+    assert ArrivalsQuery([]).stop_ids == ()
+
+
+async def test_routes_serving_no_stop_ids_is_refused(handle: TransitFeedHandle) -> None:
+    with pytest.raises(TypeError, match="stop_ids"):
+        await handle.get_routes_serving_stops(None)  # type: ignore[arg-type]

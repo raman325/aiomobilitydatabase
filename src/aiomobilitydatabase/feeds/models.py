@@ -377,9 +377,10 @@ class ArrivalsQuery:
     """One stop-board request inside a :meth:`TransitFeedHandle.get_arrivals` batch.
 
     ``stop_ids`` is the set of GTFS stops the board covers (a station's
-    platforms, a direction pair). ``route_ids`` and ``headsigns`` narrow
-    the rows; ``None``, their default, is no filter. An empty sequence,
-    in any of the three, matches nothing: the board is empty, answered
+    platforms, a direction pair); it is required (None is a ``TypeError``).
+    ``route_ids`` and ``headsigns`` narrow the rows; ``None``, their
+    default, is no filter. An empty sequence, in any of the three, matches
+    nothing: the board is empty, answered
     without a read, and leaves the other boards of its batch as they
     would be without it. ``headsigns``
     matches the headsign shown at the stop -- the stop_time's
@@ -413,6 +414,10 @@ class ArrivalsQuery:
                 raise TypeError(f"{name} must be a sequence of ids, not a str")
             if value is not None:
                 object.__setattr__(self, name, tuple(value))
+            elif name == "stop_ids":
+                # Required: None is no board, unlike the optional filters'
+                # None (no filter).
+                raise TypeError("stop_ids must be a sequence of ids, not None")
         # A negative limit would slice rows off the END of the board.
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit must be non-negative, got {self.limit}")

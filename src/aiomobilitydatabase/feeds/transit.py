@@ -2184,9 +2184,10 @@ def _matches_nothing(query: ArrivalsQuery) -> bool:
     """Whether a query's board is empty whatever the feed holds.
 
     An empty ``stop_ids``, ``route_ids`` or ``headsigns`` matches no row
-    (None is no filter), so such a board needs no read at all.
+    (a filter's None is no filter; ``stop_ids`` is never None), so such a
+    board needs no read at all.
     """
-    return not query.stop_ids or query.route_ids == () or query.headsigns == ()
+    return query.stop_ids == () or query.route_ids == () or query.headsigns == ()
 
 
 def _past_ceiling(ceiling: datetime | None, horizon: datetime) -> bool:
@@ -6039,6 +6040,8 @@ class TransitFeedHandle:
         self._require_open()
         if isinstance(stop_ids, str):
             raise TypeError("stop_ids must be a sequence of ids, not a str")
+        if stop_ids is None:
+            raise TypeError("stop_ids must be a sequence of ids, not None")
         wanted = tuple(dict.fromkeys(stop_ids))
         async with self._guard.reader():
             snapshot = self._snapshot

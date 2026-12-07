@@ -31,9 +31,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   filters apply *before* its `limit`, and `limit` caps that board as a whole
   rather than per GTFS stop — so a narrow filter can never come back empty
   because busier routes used up the limit. **One rule for every id/name
-  filter** (`stop_ids`, `route_ids`, `headsigns`, and the filters of the
-  other methods that refer here): `None` is no filter, and an empty
-  sequence matches nothing. Such a board is `[]`, answered with no read
+  filter**: an empty sequence matches nothing. A board's `stop_ids` is
+  required (`None` is a `TypeError`); for the optional filters --
+  `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and
+  `route_ids`, and the GTFS-Flex methods' `route_ids` -- `None` is no
+  filter. A board that matches nothing is `[]`, answered with no read
   and no request, and it neither widens nor narrows the other boards in
   its batch. A `grace` window (default one hour)
   keeps a delayed trip listed past its scheduled time until its prediction
