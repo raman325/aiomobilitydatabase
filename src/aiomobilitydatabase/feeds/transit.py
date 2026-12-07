@@ -42,6 +42,7 @@ from ..models import (
 from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
 from ._freshness import (
     FreshnessCache,
+    Response,
     Validators,
     _etag,
     header_fields,
@@ -493,6 +494,15 @@ def _stop_if(stopped: Callable[[], bool]) -> None:
     """
     if stopped():
         raise BuildCancelledError
+
+
+class _HandleClosedError(Exception):
+    """A realtime fetch found its handle closed before sending its request.
+
+    Raised inside the handle's cache, so it ends every caller sharing that
+    fetch; :meth:`TransitFeedHandle._fetch_source` turns it into a silent
+    stop.
+    """
 
 
 class _Closing:
@@ -3607,8 +3617,8 @@ class TransitFeedHandle:
                 self._record_source(feed, None)
                 messages.append(memoed)
                 continue
-            outcome = await self._fetch_source(source, url, memo)
-            if closing is not None and closing.is_set():
+            outcome = await self._fetch_source(source, url, memo, closing)
+            if outcome is None or (closing is not None and closing.is_set()):
                 # Closed while the request was out: whatever it brought
                 # (a failure because the client closed after the handle,
                 # say) is no longer the caller's concern.
@@ -3631,13 +3641,22 @@ class TransitFeedHandle:
         return messages
 
     async def _fetch_source(
-        self, source: SourceInfo, url: str, memo: _RtMemo | None
-    ) -> gtfs_realtime_pb2.FeedMessage | MobilityFeedsError:
+        self,
+        source: SourceInfo,
+        url: str,
+        memo: _RtMemo | None,
+        closing: _Closing | None = None,
+    ) -> gtfs_realtime_pb2.FeedMessage | MobilityFeedsError | None:
         """Fetch one source through the handle's cache: its parse or its failure.
 
         A failure ``memo`` holds counts as this source failing again,
         without another request (and its timeout), but only for a request
         sent the same way; a new outcome is added to ``memo``.
+
+        Once ``closing`` is set, the request is not sent -- checked as it
+        would be, after any wait for another fetch of ``url`` (the cache
+        runs one at a time) -- and None is returned, to every caller
+        sharing that fetch.
         """
         failed_as = _failure_key(source, url, self._api_key)
         if (
@@ -3645,23 +3664,33 @@ class TransitFeedHandle:
             and (remembered := memo.failures.get(failed_as)) is not None
         ):
             return remembered
-        session = self._client._get_session()
+        predicted_on = self._client._get_session()
+
+        async def fetch(
+            *, validators: Validators | None
+        ) -> Response[gtfs_realtime_pb2.FeedMessage]:
+            if closing is not None and closing.is_set():
+                # Closed while this fetch waited: no request goes out, nor
+                # does a closed client's owned session reopen for it.
+                raise _HandleClosedError
+            return await fetch_feed_message(
+                self._client._get_session(),
+                url,
+                auth_type=source.authentication_type,
+                api_key_name=source.api_key_parameter_name,
+                api_key=self._api_key,
+                headers=self._headers,
+                timeout_seconds=self._client.timeout_seconds,
+                validators=validators,
+                caller_url=self._caller_urls,
+            )
+
         try:
             message = await self._rt_cache.get(
                 url,
-                partial(
-                    fetch_feed_message,
-                    session,
-                    url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                    timeout_seconds=self._client.timeout_seconds,
-                    caller_url=self._caller_urls,
-                ),
+                fetch,
                 request_fields=feed_request_fields(
-                    session,
+                    predicted_on,
                     url,
                     auth_type=source.authentication_type,
                     api_key_name=source.api_key_parameter_name,
@@ -3669,6 +3698,8 @@ class TransitFeedHandle:
                     headers=self._headers,
                 ),
             )
+        except _HandleClosedError:
+            return None
         except MobilityFeedsError as err:
             if memo is not None:
                 memo.failures[failed_as] = err
@@ -5526,6 +5557,16 @@ class TransitFeedHandle:
                 )
                 published = True
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+                if self._closing.is_set():
+                    # An off-loop close() (which sets this before reading
+                    # the index) read the old index between the check
+                    # above and the publish, and closed that one:
+                    # the new one is closed the same way (closing an
+                    # index twice is harmless).
+                    await asyncio.to_thread(
+                        _serialized, self._read_lock, new_index.close
+                    )
+                    return False
         except asyncio.CancelledError:
             if not published:
                 # Closed on the loop, as a cancel can't await: a fresh

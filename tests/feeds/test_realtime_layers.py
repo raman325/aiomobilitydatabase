@@ -331,3 +331,47 @@ async def test_realtime_source_errors_is_a_copy(mock_api: MockApi) -> None:
             assert handle.realtime_source_errors[mock_api.url(TU_PATH)] is not None
         finally:
             handle.close()
+
+
+@pytest.mark.parametrize("client_too", [False, True])
+async def test_a_close_while_refresh_realtime_waits_for_a_query_s_fetch_sends_nothing(
+    mock_api: MockApi, client_too: bool
+) -> None:
+    """A refresh waiting for another query's fetch of the same URL (the
+    cache runs one per URL at a time) sends nothing once the handle closed,
+    and raises nothing -- the client's own session closed too included."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)  # stores nothing: the refresh must ask
+
+    client = MobilityFeedsClient()
+    try:
+        handle = await _handle(mock_api, client, skip=True)
+        mock_api.get(TU_PATH, respond=respond)
+        # A query's fetch (as an ArrivalsQuery makes), holding the URL.
+        query = asyncio.ensure_future(
+            handle._fetch_entity_messages(EntityType.TRIP_UPDATES)
+        )
+        async with asyncio.timeout(10):
+            await reached.wait()
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        lock = handle._rt_cache._locks[mock_api.url(TU_PATH)]
+        async with asyncio.timeout(10):
+            while not getattr(lock, "_waiters", None):  # noqa: ASYNC110
+                await asyncio.sleep(0)  # the refresh now waits for the query
+        handle.close()
+        if client_too:
+            await client.close()  # the client owns its session: it is gone
+        release.set()
+        async with asyncio.timeout(10):
+            await asyncio.gather(query, return_exceptions=True)
+            await refresh  # raises nothing
+        assert _paths(mock_api, TU_PATH) == 1  # the query's only
+        if client_too:
+            assert client._session is None  # no session opened after the close
+    finally:
+        await client.close()

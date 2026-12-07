@@ -1659,3 +1659,47 @@ async def test_a_close_while_the_scratch_directory_is_made_sends_no_get(
     finally:
         await client.close()
     assert len(_gets(mock_api)) == 1
+
+
+class _ClosingSnapshot:
+    """A snapshot whose read during the publish closes the handle first.
+
+    The close then reads the handle's index before the swap assigns the new
+    one, as an off-loop ``close()`` racing the swap can.
+    """
+
+    def __init__(self, real: Any, handle: TransitFeedHandle) -> None:
+        self._real = real
+        self._handle = handle
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    @property
+    def stops(self) -> Any:
+        self._handle.close()
+        return self._real.stops
+
+
+async def test_a_close_racing_the_publish_closes_the_new_index(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_zip(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        swap = TransitFeedHandle._swap_index
+        published: list[StaticIndex] = []
+
+        async def racing(self: TransitFeedHandle, loaded: Any, *args: Any) -> bool:
+            published.append(loaded.index)
+            raced = dataclasses.replace(
+                loaded, snapshot=_ClosingSnapshot(loaded.snapshot, self)
+            )
+            return await swap(self, raced, *args)
+
+        monkeypatch.setattr(TransitFeedHandle, "_swap_index", racing)
+        _serve_zip(mock_api, body=_zip_with_extra_stop())
+        assert await handle.refresh_static() is False
+    (new_index,) = published
+    with pytest.raises(sqlite3.ProgrammingError):
+        new_index._conn.execute("SELECT 1")
