@@ -53,7 +53,7 @@ from ._freshness import (
     vary_of,
 )
 from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
-from ._redirects import get_withholding, network
+from ._redirects import get_withholding, network, refused
 from ._static_validators import DatasetValidators, load_validators, save_validators
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
@@ -843,6 +843,9 @@ class _StaticSource:
     # means the handle is current (_NotModifiedError); without any for
     # this URL, those kept beside the cached index are used, as for an open.
     revalidate: DatasetValidators | None = None
+    # Whether url is the caller's own (its credentials count as sent); a
+    # catalog's or the export's URL is data, credentials included.
+    caller_url: bool = False
 
 
 @dataclass(frozen=True)
@@ -2559,9 +2562,10 @@ class TransitFeedHandle:
     ) -> None:
         """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead.
 
-        ``caller_urls`` says the realtime feeds' URLs are the caller's own
-        (:meth:`create_from_urls`), so credentials in them are the caller's
-        to fix (see :meth:`_raises`); otherwise they are catalog or export
+        ``caller_urls`` says the realtime feeds' and the static dataset's
+        URLs are the caller's own (:meth:`create_from_urls`), so credentials
+        in them are the caller's to fix (see :meth:`_raises`, and a
+        refresh's static download); otherwise they are catalog or export
         data, whatever they hold.
         """
         self._client = client
@@ -2903,6 +2907,7 @@ class TransitFeedHandle:
             timezone_name=None,  # always sourced from agency.txt at build
             headers=headers,
             direct=True,
+            caller_url=True,
         )
         loaded = await cls._ensure_index_from_source(client, source, on_progress)
         return cls(
@@ -3322,7 +3327,10 @@ class TransitFeedHandle:
 
         Only a 200 or 203 carries the dataset: a 204, a 206 nobody asked
         for, a 3xx left unfollowed raise :class:`SourceConnectionError`, as
-        does a 304 to an unconditional request. ``validators`` go with the
+        does a 304 to an unconditional request; a 401 or 403 raises
+        :class:`SourceAuthenticationError`, its ``credentials_sent`` counting
+        credentials in ``source.url`` only when ``source.caller_url`` (see
+        :func:`._redirects.refused`). ``validators`` go with the
         request only when :func:`_sendable` for the fields predicted for it,
         just before it is sent. A 304 identifying them is ``not_modified``
         (with them updated by its fields); any other 304 raises
@@ -3360,7 +3368,7 @@ class TransitFeedHandle:
             secret=None,
             sock_read=client.timeout_seconds,
             conditional=None if sent is None else _as_http(sent).request_headers(),
-        ) as (resp, history, _carried):
+        ) as (resp, history, carried):
             received_at = datetime.now(UTC)
             if resp.status == HTTPStatus.NOT_MODIFIED:
                 if sent is None:
@@ -3377,6 +3385,15 @@ class TransitFeedHandle:
                     not_modified=True,
                     validators=_revalidated(sent, resp.headers, received_at, predicted),
                 )
+            refusal = refused(
+                resp.status,
+                carried,
+                source="Dataset URL",
+                url=shown,
+                caller_url=source.caller_url,
+            )
+            if refusal is not None:
+                raise refusal
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -5412,6 +5429,7 @@ class TransitFeedHandle:
             headers=direct.headers,
             direct=True,
             revalidate=self._index.validators,
+            caller_url=self._caller_urls,
         )
         try:
             loaded = await self._ensure_index_from_source(

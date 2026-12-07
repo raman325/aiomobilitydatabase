@@ -143,12 +143,15 @@ class PublicCatalog:
     The export is fetched as the feeds layer fetches a GBFS document:
     redirects followed, cached as HTTP allows (RFC 9111; an hour when the
     answer declares no freshness at all), shared by concurrent callers, and
-    parsed off the event loop. Errors are the feeds
-    layer's: :class:`SourceConnectionError` when it can't be fetched (with
-    the ``status`` of an error answer), :class:`FeedParseError` when it is
-    no export -- or carries no GBFS feeds at all, for a GBFS lookup, which
-    then can't say whether a system exists (MobilityData's carries none
-    until mobility-feed-api #1888 is deployed). An id no feed of the asked
+    parsed off the event loop. Errors are the feeds layer's:
+    :class:`SourceAuthenticationError` when its host refuses the request
+    (401/403; ``credentials_sent`` when the credentials of the
+    ``public_catalog_url`` given went with it),
+    :class:`SourceConnectionError` when it can't be fetched otherwise
+    (with the ``status`` of an error answer), :class:`FeedParseError` when
+    it is no export -- or carries no GBFS feeds at all, for a GBFS lookup,
+    which then can't say whether a system exists (MobilityData's carries
+    none until mobility-feed-api #1888 is deployed). An id no feed of the asked
     type has is :class:`MobilityDatabaseNotFoundError`, as in the API.
     """
 
@@ -206,6 +209,9 @@ class PublicCatalog:
                 label="Public catalog",
                 missing="an export",
                 parse=partial(self._parse, held),
+                # public_catalog_url is the caller's setting (the default
+                # holds no credentials)
+                caller_url=True,
             )
             rows = export.rows
             raw, export.raw = export.raw, None

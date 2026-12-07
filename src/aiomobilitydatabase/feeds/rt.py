@@ -18,10 +18,10 @@ from ._language import is_preferred_language
 from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
 from ._realtime_sources import key_applies, key_name_problem
-from ._redirects import get_withholding, network
+from ._redirects import get_withholding, network, refused
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
-from .exceptions import FeedParseError, SourceAuthenticationError, SourceConnectionError
+from .exceptions import FeedParseError, SourceConnectionError
 from .models import (
     AlertCause,
     AlertEffect,
@@ -46,7 +46,6 @@ from .static_index import TripCall, parse_gtfs_time
 
 # Only these carry the requested representation (RFC 9110 sections 15.3.1, 15.3.4).
 _FEED_STATUSES = frozenset({HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMATION})
-_AUTH_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
 
 # The RT identity a TripDescriptor addresses: (trip_id, start_date,
 # start_secs). start_date pins ONE service day's instance of the trip
@@ -184,18 +183,12 @@ async def fetch_feed_message(
         conditional_url=None if validators is None else validators.url,
     ) as (resp, history, carried):
         received_at = datetime.now(UTC)
-        if resp.status in _AUTH_STATUSES:
-            # params hold only the key; headers, the caller's and the key.
-            raise SourceAuthenticationError(
-                f"Producer rejected credentials ({resp.status})",
-                status=resp.status,
-                url=shown,
-                credentials_sent=(
-                    carried.params
-                    or bool(carried.headers)
-                    or (carried.userinfo and caller_url)
-                ),
-            )
+        # params hold only the key; headers, the caller's and the key.
+        refusal = refused(
+            resp.status, carried, source="Producer", url=shown, caller_url=caller_url
+        )
+        if refusal is not None:
+            raise refusal
         fields = header_fields(resp.headers)
         # 304 is the producer confirming the bytes are unchanged, so
         # reusing the previous parse is not a staleness risk.

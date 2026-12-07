@@ -36,12 +36,18 @@ class SourceConnectionError(MobilityFeedsError):
 class SourceAuthenticationError(MobilityFeedsError):
     """The producer rejected the request's credentials, or their lack (401/403).
 
-    ``status`` is that status, and ``url`` the URL asked for without its
-    credentials, query or fragment. ``credentials_sent`` is whether the
-    request that was rejected carried the caller's credentials: the
-    ``api_key``, any of a handle's ``headers`` (the library can't tell
-    which of them are credentials), or credentials in a URL the caller
-    passed. False when there were none, or a redirect left them behind (a
+    Raised for a 401 or 403 on every fetch: a GTFS-RT feed, a static
+    dataset, a GBFS document and the public catalog export. It is not a
+    :class:`SourceConnectionError`. ``status`` is that status, and ``url``
+    the URL asked for without its credentials, query or fragment.
+    ``credentials_sent`` is whether the request that was rejected carried
+    the caller's credentials: the ``api_key``, any of the ``headers`` given
+    (the library can't tell which of them are credentials), or credentials
+    in a URL the caller passed (a ``get_transit_feed_from_urls`` URL, a
+    GBFS discovery URL, ``public_catalog_url``) -- not in one taken from
+    the catalog or a producer's data, nor a key in a URL's query, which
+    can't be told from any other parameter. False when there were none,
+    or a redirect left them behind (a
     hop to another origin sheds the key header, the Authorization, Cookie
     and Proxy-Authorization headers and a URL's credentials; any redirect,
     a query-parameter key, unless its Location repeats the key's name with

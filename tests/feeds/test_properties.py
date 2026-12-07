@@ -1656,7 +1656,11 @@ def _run_gbfs_probe(status: int, body: bytes, content_type: str) -> str:
                 )
                 try:
                     await handle._document("system_information")
-                except (SourceConnectionError, FeedParseError):
+                except (
+                    SourceAuthenticationError,
+                    SourceConnectionError,
+                    FeedParseError,
+                ):
                     return "ours"
                 return "success"
         finally:

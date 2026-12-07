@@ -23,6 +23,7 @@ from aiomobilitydatabase.feeds import (
     FeedParseError,
     MobilityFeedsClient,
     PublicCatalog,
+    SourceAuthenticationError,
     SourceConnectionError,
     public_catalog,
 )
@@ -138,11 +139,23 @@ async def test_parsing_runs_off_the_event_loop(
     assert threads[0] is not threading.main_thread()
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 204, 302])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_refused_export_raises_source_authentication_error(
+    mock_api: MockApi, public: PublicCatalog, status: int
+) -> None:
+    mock_api.get(PATH, status=status, body=b"nope", content_type="text/plain")
+    with pytest.raises(SourceAuthenticationError) as caught:
+        await public.get_gtfs_feed("mdb-10")
+    assert caught.value.status == status
+    assert caught.value.url == mock_api.url(PATH)
+    assert caught.value.credentials_sent is False
+
+
+@pytest.mark.parametrize("status", [404, 429, 500, 204, 302])
 async def test_a_status_without_an_export_raises_source_connection_error(
     mock_api: MockApi, public: PublicCatalog, status: int
 ) -> None:
-    # As a GBFS document's: any error status (401/403 too), or no document.
+    # As a GBFS document's: any other error status, or no document.
     mock_api.get(PATH, status=status, body=b"nope", content_type="text/plain")
     with pytest.raises(SourceConnectionError) as caught:
         await public.get_gtfs_feed("mdb-10")

@@ -2,8 +2,9 @@
 
 GBFS documents and the public catalog export are fetched alike: a GET
 through :func:`get_withholding` (redirects followed, conditional when the
-cache revalidates), any error status a :class:`SourceConnectionError`, and
-the body handed to a parser of the caller's, which raises
+cache revalidates), a 401 or 403 a :class:`SourceAuthenticationError`, any
+other error status a :class:`SourceConnectionError`, and the body handed
+to a parser of the caller's, which raises
 :class:`FeedParseError` for a body it can't read. The URL is the caller's
 to check (:func:`._urls._require_http_url`) before it gets here.
 """
@@ -24,7 +25,7 @@ from ._freshness import (
     request_fields,
 )
 from ._freshness import hops as _hops
-from ._redirects import get_withholding, network
+from ._redirects import get_withholding, network, refused
 from ._urls import redact
 from .exceptions import SourceConnectionError
 
@@ -44,6 +45,7 @@ async def cached_document[T](
     label: str,
     missing: str,
     parse: Parse[T],
+    caller_url: bool,
 ) -> T:
     """One document from ``cache``, fetched when it isn't fresh.
 
@@ -51,6 +53,10 @@ async def cached_document[T](
     with the request; ``label`` starts each status error's message and
     ``missing`` names what a non-200 answer lacks ("a document").
     ``parse`` gets the body and the redacted URL.
+
+    ``caller_url`` says ``url`` is the caller's own, not producer data:
+    its credentials then count as sent (see
+    :class:`SourceAuthenticationError`).
     """
     fetch = partial(
         _fetch_document,
@@ -60,6 +66,7 @@ async def cached_document[T](
         label=label,
         missing=missing,
         parse=parse,
+        caller_url=caller_url,
     )
     return await cache.get(
         url,
@@ -80,12 +87,18 @@ async def _fetch_document[T](
     label: str,
     missing: str,
     parse: Parse[T],
+    caller_url: bool,
     validators: Validators | None,
 ) -> Response[T]:
     """GET one document on the client's session and parse it.
 
     With ``validators`` the request is conditional and a ``304`` comes back
     with no value; a 304 to an unconditional request raises.
+
+    A 401 or 403 raises :class:`SourceAuthenticationError`;
+    ``credentials_sent`` is whether the caller's headers, or credentials
+    in a ``caller_url``, went with the refused request (see
+    :func:`._redirects.refused`).
     """
     session = client._get_session()  # deliberate friend access
     requested_at = datetime.now(UTC)
@@ -99,9 +112,14 @@ async def _fetch_document[T](
         secret=None,
         conditional=None if validators is None else validators.request_headers(),
         conditional_url=None if validators is None else validators.url,
-    ) as (resp, history, _carried):
+    ) as (resp, history, carried):
         received_at = datetime.now(UTC)
         fields = header_fields(resp.headers)
+        refusal = refused(
+            resp.status, carried, source=label, url=shown, caller_url=caller_url
+        )
+        if refusal is not None:
+            raise refusal
         if resp.status == HTTPStatus.NOT_MODIFIED:
             if validators is None:
                 raise SourceConnectionError(

@@ -20,7 +20,11 @@ from ._numbers import ascii_number
 from ._redirects import same_origin
 from ._urls import _require_http_url  # deliberate friend access: shared guard
 from ._vocab import vocab_or_none
-from .exceptions import FeedParseError, SourceConnectionError
+from .exceptions import (
+    FeedParseError,
+    SourceAuthenticationError,
+    SourceConnectionError,
+)
 from .geo import Circle, in_circle
 from .models import (
     GbfsAlert,
@@ -612,7 +616,7 @@ class GbfsFeedHandle:
                 self._endpoints = _endpoints_from_discovery(
                     await self._fetch_cached(self._discovery_url, "GBFS discovery URL")
                 )
-            except (SourceConnectionError, FeedParseError):
+            except (SourceAuthenticationError, SourceConnectionError, FeedParseError):
                 if not self._endpoints:
                     raise
         return self._endpoints
@@ -650,6 +654,10 @@ class GbfsFeedHandle:
 
         The cache derives the document's freshness from it (see
         :func:`_document_lifetime`).
+
+        Only the discovery URL given to :meth:`create_from_url` is the
+        caller's (its credentials count as sent); endpoint URLs are the
+        producer's data.
         """
         _require_http_url(url, context)  # the one check, before _headers_for
         return await cached_document(
@@ -660,6 +668,7 @@ class GbfsFeedHandle:
             label="GBFS endpoint",
             missing="a document",
             parse=_json_document,
+            caller_url=url == self._discovery_url,
         )
 
     async def get_system_info(self) -> GbfsSystemInfo:
