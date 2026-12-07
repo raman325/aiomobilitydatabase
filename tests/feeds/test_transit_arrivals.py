@@ -453,10 +453,11 @@ async def test_headsign_filter_excludes_added_trips(
 
 def _record_schedule_reads(
     handle: TransitFeedHandle, monkeypatch: pytest.MonkeyPatch
-) -> tuple[list[tuple[object, ...]], list[tuple[object, object]]]:
-    """Record each ceiling read's filters, and each scan's (routes, headsigns)."""
+) -> tuple[list[tuple[object, ...]], list[tuple[object, object, object]]]:
+    """Record each ceiling read's filters, and each scan's (stops, routes,
+    headsigns)."""
     ceilings: list[tuple[object, ...]] = []
-    reads: list[tuple[object, object]] = []
+    reads: list[tuple[object, object, object]] = []
     ceiling = handle._index.departures_ceiling
     upcoming = handle._index.upcoming_departures
 
@@ -465,7 +466,7 @@ def _record_schedule_reads(
         return ceiling(*args)  # type: ignore[arg-type]
 
     def recorded_upcoming(*args: object, **kwargs: object) -> object:
-        reads.append((args[1], kwargs.get("headsigns")))
+        reads.append((args[0], args[1], kwargs.get("headsigns")))
         return upcoming(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(handle._index, "departures_ceiling", recorded_ceiling)
@@ -506,9 +507,10 @@ async def test_an_empty_filter_list_matches_nothing_in_a_batch(
         **window,
     )
     assert boards == [alone, [], [], []]
-    # Only R1's board is read: its ceiling, and its rows by route.
+    # Only R1's board is read: its ceiling, and its rows at its stop by
+    # route -- not the empty boards' stops (S2).
     assert ceilings == [(["S1"], ["R1"], None)]
-    assert reads and all(read == (["R1"], None) for read in reads)
+    assert reads and all(read == (["S1"], ["R1"], None) for read in reads)
 
 
 def test_a_ceiling_read_keeps_an_empty_filter_list() -> None:
@@ -578,7 +580,7 @@ async def test_scheduled_departures_take_an_empty_filter_list_as_nothing(
     assert boards == [[], alone, []]
     # Only the Downtown board is read: its ceiling, and its rows by headsign.
     assert ceilings == [(["S1"], None, ["Downtown"])]
-    assert reads and all(read == (None, ["Downtown"]) for read in reads)
+    assert reads and all(read == (["S1"], None, ["Downtown"]) for read in reads)
 
 
 async def test_batch_shares_one_realtime_fetch(
