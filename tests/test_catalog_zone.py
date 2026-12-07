@@ -452,7 +452,7 @@ _PAGED: dict[str, tuple[str, str, Callable[..., dict[str, Any]]]] = {
 }
 
 # The offset of the one-feed request asking a server whether it honours
-# ``offset`` (client._PROBE_OFFSET), sent at the first page adding no row.
+# ``offset`` (client._PROBE_OFFSET), sent at each page adding no row.
 PROBE = "1000000000"
 
 # The offsets read before a repeat raises: the first page, the repeat (adding

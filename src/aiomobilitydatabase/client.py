@@ -585,9 +585,10 @@ class _Paging:
     server honouring ``offset`` answers no feed, and its paging ends at its
     catalog's end; a server ignoring ``offset`` answers its first page
     every time, in whatever order, and reading on would never end, so the
-    run raises :class:`MobilityDatabaseConnectionError`. Such pages are
-    rare from a server honouring ``offset``, so asking at each costs little,
-    and a server that stops honouring it mid-run is caught at the next.
+    run raises :class:`MobilityDatabaseConnectionError`. Asking costs at
+    most one request per page read (a catalog of feeds without ids asks at
+    every page; a real one, rarely), and a server that stops honouring
+    ``offset`` mid-run is caught at its next such page.
     """
 
     def __init__(
