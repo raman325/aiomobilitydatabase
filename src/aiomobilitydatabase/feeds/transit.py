@@ -3348,6 +3348,10 @@ class TransitFeedHandle:
         the cancel is closed by :meth:`_Handoff.leave`, which may come after
         the removal (see :func:`_worker`).
         """
+        # The handle closed since its caller's last check (the scratch
+        # directory's await, a 304 read): no request goes out, nor does a
+        # closed client's owned session reopen for it.
+        _stop_if(stopped)
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
         # The fields this request carries, before any reply sets a cookie:

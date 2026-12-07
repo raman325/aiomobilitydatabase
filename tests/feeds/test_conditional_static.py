@@ -7,6 +7,7 @@ import dataclasses
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 from datetime import UTC, datetime
 from functools import partial
@@ -1625,3 +1626,36 @@ async def test_a_catalog_source_named_by_its_bytes_keeps_no_validators(
         {StaticBuildPhase.DOWNLOAD, StaticBuildPhase.INDEX},
         {StaticBuildPhase.DOWNLOAD},
     ]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("client_too", [False, True])
+async def test_a_close_while_the_scratch_directory_is_made_sends_no_get(
+    mock_api: MockApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cached: bool,
+    client_too: bool,
+) -> None:
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    client = MobilityFeedsClient(cache_dir=str(tmp_path) if cached else None)
+    try:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        loop = asyncio.get_running_loop()
+        made = tempfile.mkdtemp
+
+        def closed_while_made(*args: Any, **kwargs: Any) -> str:
+            # On the worker thread, while the refresh awaits it.
+            handle.close()
+            if client_too:
+                asyncio.run_coroutine_threadsafe(client.close(), loop).result()
+            return made(*args, **kwargs)
+
+        monkeypatch.setattr(tempfile, "mkdtemp", closed_while_made)
+        assert await handle.refresh_static() is False
+        monkeypatch.setattr(tempfile, "mkdtemp", made)
+        if client_too:
+            assert client._session is None  # no session opened after the close
+    finally:
+        await client.close()
+    assert len(_gets(mock_api)) == 1
