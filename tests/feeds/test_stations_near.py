@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from aiomobilitydatabase._geo import _BBOX_PAD_M, _BBOX_SAFETY, _M_PER_DEG_LAT
 from aiomobilitydatabase.feeds import (
     Circle,
     MobilityFeedsClient,
@@ -267,6 +268,43 @@ def test_a_circle_across_the_antimeridian_reads_both_sides() -> None:
     far = [(float(lat), float(lon)) for lat in range(-60, 61, 10) for lon in (-90, 90)]
     grid = PointGrid([*far, (0.0, 179.9999), (0.0, -179.9999), (0.0, 0.0)])
     assert grid.candidates(Circle(0.0, 180.0, 100.0)) == [len(far), len(far) + 1]
+
+
+def test_a_point_on_a_cell_boundary_at_the_box_edge_is_a_candidate() -> None:
+    # A box whose bottom edge sits a hair under a cell boundary (row 2000
+    # starts at latitude 10.0), with a point just inside the circle there.
+    padded = 100.0 * _BBOX_SAFETY + _BBOX_PAD_M
+    latitude = 10.0 + padded / _M_PER_DEG_LAT - 1e-9
+    zone = Circle(latitude, 20.0, 100.0)
+    inside = (latitude - 100.0 / _M_PER_DEG_LAT + 1e-7, 20.0)
+    assert in_circle(zone, *inside)
+    on_boundary = (10.0, 20.0)  # the cell boundary itself, outside the circle
+    assert not in_circle(zone, *on_boundary)
+    far = [(float(lat), float(lon)) for lat in range(-60, 61, 10) for lon in (-90, 90)]
+    grid = PointGrid([inside, on_boundary, *far])
+    candidates = grid.candidates(zone)
+    assert candidates is not None
+    assert 0 in candidates
+
+
+@pytest.mark.parametrize("longitude", [179.9995, 180.0, 190.0, -170.0005, 539.9995])
+def test_a_centre_past_or_near_180_finds_points_across_the_antimeridian(
+    longitude: float,
+) -> None:
+    """A centre given as 190 is -170: its stops near -170 are candidates,
+    as are stops on the other side of the antimeridian from a centre near
+    180."""
+    zone = Circle(0.0, longitude, 200.0)
+    wrapped = (longitude + 180.0) % 360.0 - 180.0
+    near = [(0.0, wrapped + offset) for offset in (-0.001, 0.0, 0.001)]
+    near = [(lat, (lon + 180.0) % 360.0 - 180.0) for lat, lon in near]
+    far = [(float(lat), float(lon)) for lat in range(-60, 61, 10) for lon in (-90, 90)]
+    points = [*far, *near]
+    candidates = PointGrid(points).candidates(zone)
+    assert candidates is not None
+    held = [i for i, point in enumerate(points) if in_circle(zone, *point)]
+    assert held == [len(far), len(far) + 1, len(far) + 2]
+    assert set(held) <= set(candidates)
 
 
 _latitudes = st.one_of(

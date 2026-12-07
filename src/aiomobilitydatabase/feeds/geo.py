@@ -73,9 +73,11 @@ class PointGrid:
 
         None (scan every point) when the zone holds a pole (its box spans
         every longitude), its values aren't finite, or it covers more cells
-        than hold a point -- reading every point is then no slower. The box
-        is widened by a cell on each side, so rounding at a cell's edge (or
-        a longitude given past 180) loses nothing.
+        than hold a point -- reading every point is then no slower. The
+        padded box already encloses the circle by a metre or more, far past
+        any rounding of a cell's edge, and a longitude given past 180 wraps
+        onto its column; the box is still widened by a cell on each side, a
+        margin no point the circle holds needs.
         """
         padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         if not all(map(math.isfinite, (zone.latitude, zone.longitude, padded_m))):
