@@ -458,7 +458,8 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
     kind: str,
 ) -> None:
     """Each page the same full one: reading on would only repeat it, so
-    the paging stops with an error after the second."""
+    the paging stops with an error at the second page in a row adding
+    nothing."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -470,7 +471,7 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
         match=rf"^API repeated a page of {kind} feeds$",
     ):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
 
 
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
@@ -491,7 +492,7 @@ async def test_a_repeated_page_without_ids_is_an_error_too(
         mock_api.get(path, payload=page)
     with pytest.raises(MobilityDatabaseConnectionError):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
 
 
 def _versioned(feed: dict[str, Any], *versions: str) -> dict[str, Any]:
@@ -525,6 +526,137 @@ async def test_a_split_systems_tail_on_its_own_page_is_read_on(
     assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4"]
 
 
+async def test_a_split_systems_tail_repeating_its_versions_is_read_on(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older deployment applies ``limit`` to systems joined with their
+    versions but loads each system's versions in full: a system split
+    across the boundary comes with all its versions on both pages, so the
+    tail page adds no row. One such page is allowed; the empty page after
+    it ends the list."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    split = _versioned(gbfs("gbfs-2", box), "2.3", "3.0")
+    mock_api.get(GBFS_PATH, payload=[_versioned(gbfs("gbfs-1", box), "2.3"), split])
+    mock_api.get(GBFS_PATH, payload=[split])
+    mock_api.get(GBFS_PATH, payload=[])
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    by_id = {feed.id: feed for feed in feeds}
+    assert sorted(by_id) == ["gbfs-1", "gbfs-2"]
+    assert [v.version for v in by_id["gbfs-2"].versions or ()] == ["2.3", "3.0"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4"]
+
+
+async def test_a_page_adding_nothing_then_new_systems_is_read_on(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page adding no row, then one adding systems: progress resumes, and
+    the count starts again -- a later split tail is allowed too."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    a, b, c, d = (gbfs(f"gbfs-{name}", box) for name in "abcd")
+    for page in ([a, b], [b], [c, d], [d], []):
+        mock_api.get(GBFS_PATH, payload=page)
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    assert sorted(_ids(feeds)) == ["gbfs-a", "gbfs-b", "gbfs-c", "gbfs-d"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == [
+        "0",
+        "2",
+        "4",
+        "6",
+        "8",
+    ]
+
+
+async def test_the_three_page_split_tail_from_the_report_is_read_on(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``[a, b]``, ``[b]``, ``[c]``, ``[]``: every system."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    a, b, c = (gbfs(f"gbfs-{name}", box) for name in "abc")
+    for page in ([a, b], [b], [c], []):
+        mock_api.get(GBFS_PATH, payload=page)
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    assert sorted(_ids(feeds)) == ["gbfs-a", "gbfs-b", "gbfs-c"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4", "6"]
+
+
+def _stamped(feed: dict[str, Any], version: str, stamp: str) -> dict[str, Any]:
+    """``feed``'s first version, renamed, its timestamps all ``stamp``."""
+    template = copy.deepcopy(feed["versions"][0])
+    template.update(version=version, last_updated_at=stamp)
+    template["latest_validation_report"]["validated_at"] = stamp
+    return template
+
+
+async def test_a_version_changed_between_pages_is_one_version(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A version is its name and source (upstream's id: feed, version,
+    source): one updated between two pages is still one, now as the later
+    page has it, in its place."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    early, late = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
+    split = gbfs("gbfs-1", box)
+    before = {**split, "versions": [_stamped(split, "2.3", early)]}
+    after = {
+        **split,
+        "versions": [_stamped(split, "2.3", late), _stamped(split, "3.0", late)],
+    }
+    mock_api.get(GBFS_PATH, payload=[before, gbfs("gbfs-2", box)])
+    mock_api.get(GBFS_PATH, payload=[after])
+    mock_api.get(GBFS_PATH, payload=[])
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    (merged,) = (feed for feed in feeds if feed.id == "gbfs-1")
+    versions = merged.versions or ()
+    assert [v.version for v in versions] == ["2.3", "3.0"]
+    assert {v.last_updated_at.isoformat() for v in versions if v.last_updated_at} == {
+        "2026-01-02T00:00:00+00:00"
+    }
+    report = versions[0].latest_validation_report
+    assert report is not None and report.validated_at is not None
+    assert report.validated_at.day == 2
+
+
+async def test_a_repeat_whose_versions_change_timestamps_is_an_error_too(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server ignoring ``offset`` while the catalog updates its versions:
+    the same systems on every response, each version's ``last_updated_at``
+    (and validation time) changing each time, adds no version -- an error,
+    not a loop."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    for turn in range(5):
+        stamp = f"2026-01-0{turn + 1}T00:00:00Z"
+        page = [gbfs("gbfs-1", box), gbfs("gbfs-2", box)]
+        for feed in page:
+            feed["versions"] = [_stamped(feed, "2.3", stamp)]
+        mock_api.get(GBFS_PATH, payload=page)
+    with pytest.raises(
+        MobilityDatabaseConnectionError, match=r"^API repeated a page of GBFS feeds$"
+    ):
+        await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4"]
+
+
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
 async def test_a_reordered_repeat_is_an_error_too(
     mock_api: MockApi,
@@ -533,7 +665,8 @@ async def test_a_reordered_repeat_is_an_error_too(
     kind: str,
 ) -> None:
     """A server ignoring ``offset`` that shuffles its page each time still
-    adds nothing: the paging stops with an error after the second."""
+    adds nothing: the paging stops with an error at the second page in a
+    row adding nothing."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -545,7 +678,7 @@ async def test_a_reordered_repeat_is_an_error_too(
         match=rf"^API repeated a page of {kind} feeds$",
     ):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
 
 
 async def test_a_repeat_with_versions_reordered_is_an_error_too(
@@ -569,7 +702,7 @@ async def test_a_repeat_with_versions_reordered_is_an_error_too(
         )
     with pytest.raises(MobilityDatabaseConnectionError):
         await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4"]
 
 
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])

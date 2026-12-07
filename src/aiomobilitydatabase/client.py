@@ -52,6 +52,8 @@ from .models import (
     FeedReliabilityReport,
     FeedStatus,
     GbfsFeed,
+    GbfsVersion,
+    GbfsVersionSource,
     GtfsDataset,
     GtfsFeed,
     GtfsFeedAvailability,
@@ -463,15 +465,26 @@ def _key(feed: BasicFeed) -> object:
     return feed
 
 
+def _version_key(version: GbfsVersion) -> tuple[str | None, GbfsVersionSource | None]:
+    """Return what identifies a GBFS system's version: its name and source.
+
+    As upstream's own id for the row does (the system, the version, where
+    it was read from): its timestamps, endpoints and validation report
+    describe it, and may change between two requests.
+    """
+    return version.version, version.source
+
+
 def _rows(feed: BasicFeed) -> set[object]:
     """Return the catalog rows ``feed`` stands for on a page.
 
-    One, or a GBFS system's one per version: an older deployment applies
-    ``limit`` to systems joined with their versions.
+    One, or a GBFS system's one per version (see :func:`_version_key`): an
+    older deployment applies ``limit`` to systems joined with their
+    versions.
     """
     key = _key(feed)
     if isinstance(feed, GbfsFeed) and feed.versions:
-        return {(key, version) for version in feed.versions}
+        return {(key, _version_key(version)) for version in feed.versions}
     return {key}
 
 
@@ -480,7 +493,9 @@ def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> 
 
     The same feed found twice is one. A GBFS system found again gains the
     versions it didn't have: an older deployment splits a system across
-    two pages, the second holding its later versions.
+    two pages, the second holding its later versions. A version it had
+    (see :func:`_version_key`) takes the later page's value, in its place:
+    the catalog may have updated it between the two requests.
     """
     for feed in page:
         key = _key(feed)
@@ -488,26 +503,48 @@ def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> 
         if kept is None:
             found[key] = feed
         elif isinstance(kept, GbfsFeed) and isinstance(feed, GbfsFeed):
-            held = kept.versions or ()
-            more = tuple(v for v in feed.versions or () if v not in held)
-            if more:
-                merged = dataclasses.replace(kept, versions=held + more)
-                found[key] = cast("FeedT", merged)
+            merged = {_version_key(v): v for v in kept.versions or ()}
+            merged.update((_version_key(v), v) for v in feed.versions or ())
+            versions = tuple(merged.values())
+            if versions != (kept.versions or ()):
+                replaced = dataclasses.replace(kept, versions=versions)
+                found[key] = cast("FeedT", replaced)
 
 
-def _check_new(seen: set[object], page: Iterable[BasicFeed], kind: str) -> None:
-    """Note a continuing page's rows (see :func:`_rows`), or raise if it adds none.
+# Pages in a row adding no row that end a paging run as a loop (see _Paging).
+_IDLE_PAGES = 2
+
+
+class _Paging:
+    """One paging run's rows (see :func:`_rows`), to tell progress from a loop.
 
     A server ignoring ``offset`` answers its first page every time, in
-    whatever order: a page adding no row to those this paging run read
-    would only repeat, and reading on would never end, so it is an invalid
-    answer. A page ending a system the page before began adds its later
-    versions.
+    whatever order: reading on would never end, so two pages in a row
+    adding no row to those this run read are an invalid answer. One is
+    allowed: an older deployment applies ``limit`` to GBFS systems joined
+    with their versions but loads each system's versions in full, so a
+    system split across two pages comes whole on both, and the tail page
+    adds nothing -- an empty page or new systems follow it. A page adding
+    a row starts the count again.
     """
-    rows = set().union(*(_rows(feed) for feed in page))
-    if rows <= seen:
-        raise MobilityDatabaseConnectionError(f"API repeated a page of {kind} feeds")
-    seen |= rows
+
+    def __init__(self, kind: str) -> None:
+        self._kind = kind
+        self._seen: set[object] = set()
+        self._idle = 0
+
+    def note(self, page: Iterable[BasicFeed]) -> None:
+        """Note a continuing page's rows, or raise at the second idle page."""
+        rows = set().union(*(_rows(feed) for feed in page))
+        if rows <= self._seen:
+            self._idle += 1
+            if self._idle == _IDLE_PAGES:
+                raise MobilityDatabaseConnectionError(
+                    f"API repeated a page of {self._kind} feeds"
+                )
+            return
+        self._idle = 0
+        self._seen |= rows
 
 
 class MobilityDatabaseClient:
@@ -801,11 +838,12 @@ class MobilityDatabaseClient:
         Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
-        request at a time; a feed found more than once is one feed. A full
-        page adding no feed to those its query has given (a server ignoring
-        ``offset`` repeats its first page, in any order) raises
-        :class:`MobilityDatabaseConnectionError` rather than reading on;
-        an error from a page is raised as :meth:`get_gtfs_feeds` raises it.
+        request at a time; a feed found more than once is one feed. Two
+        full pages in a row adding nothing to the feeds their query has
+        given (a server ignoring ``offset`` repeats its first page, in any
+        order) raise :class:`MobilityDatabaseConnectionError` rather than
+        reading on; an error from a page is raised as
+        :meth:`get_gtfs_feeds` raises it.
         """
         found: dict[object, GtfsFeed] = {}
         for box in zone.bounding_boxes():
@@ -815,7 +853,7 @@ class MobilityDatabaseClient:
                 BoundingFilterMethod.COMPLETELY_ENCLOSED,
             ):
                 offset = 0
-                seen: set[object] = set()
+                paging = _Paging("GTFS")
                 while True:
                     page = await self.get_gtfs_feeds(
                         limit=_GTFS_FEEDS_MAX_LIMIT,
@@ -828,7 +866,7 @@ class MobilityDatabaseClient:
                     # The GTFS list counts feeds: a short page is the last.
                     if len(page) < _GTFS_FEEDS_MAX_LIMIT:
                         break
-                    _check_new(seen, page, "GTFS")
+                    paging.note(page)
                     offset += _GTFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
 
@@ -924,21 +962,24 @@ class MobilityDatabaseClient:
         page, a hedge for older deployments, which applied ``limit`` to
         rows joined with each system's versions, so a short page need not
         be the last and a system split across two pages is one system, with
-        the versions of both. A page adding no system or version to those
-        read (a server ignoring ``offset`` repeats its first page, in any
-        order) raises :class:`MobilityDatabaseConnectionError` rather
-        than reading on; an error from a page is raised as
+        the versions of both (a version is its name and source; one on both
+        pages is as the later page has it). Two pages in a row adding no
+        system or version to those read (a server ignoring ``offset``
+        repeats its first page, in any order, whatever timestamps change)
+        raise :class:`MobilityDatabaseConnectionError` rather than reading
+        on -- one is allowed, as a split system's tail page may repeat all
+        its versions; an error from a page is raised as
         :meth:`get_gbfs_feeds` raises it.
         """
         if not zone.bounding_boxes():
             return []
         found: dict[object, GbfsFeed] = {}
         offset = 0
-        seen: set[object] = set()
+        paging = _Paging("GBFS")
         while page := await self.get_gbfs_feeds(
             limit=_GBFS_FEEDS_MAX_LIMIT, offset=offset
         ):
-            _check_new(seen, page, "GBFS")
+            paging.note(page)
             _gather(found, page)
             offset += _GBFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
