@@ -356,6 +356,18 @@ TAKES_API_KEY_CASES = [
 ]
 
 
+@pytest.mark.parametrize("feed", ["mdb-1", None, 1])
+def test_takes_api_key_refuses_anything_but_a_realtime_feed(feed: object) -> None:
+    with pytest.raises(TypeError, match="GtfsRtFeed or PublicGtfsRtFeed"):
+        takes_api_key(feed)  # type: ignore[arg-type]
+
+
+def test_takes_api_key_refuses_a_static_feed() -> None:
+    static = PublicGtfsFeed.__new__(PublicGtfsFeed)
+    with pytest.raises(TypeError, match="not PublicGtfsFeed"):
+        takes_api_key(static)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(("changes", "takes"), TAKES_API_KEY_CASES)
 def test_takes_api_key_follows_the_handle_s_rule(
     changes: dict[str, Any], takes: bool

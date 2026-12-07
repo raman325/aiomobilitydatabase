@@ -15,14 +15,9 @@ that has a ``producer_url`` and declares entity types.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from .._http import is_text, is_token
-from ..models import FeedStatus
-
-if TYPE_CHECKING:
-    from ..models import GtfsRtFeed
-    from .models import PublicGtfsRtFeed
+from ..models import FeedStatus, GtfsRtFeed
+from .models import PublicGtfsRtFeed
 
 AUTH_TYPE_QUERY_PARAM = 1
 AUTH_TYPE_HEADER = 2
@@ -123,7 +118,12 @@ def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
     key can go under (see :func:`key_name_problem`). A handle refuses to
     send its key under any other name, so for such a feed this is False.
     Whether a key is set doesn't matter: this says where one would go.
+    Anything but a realtime feed record raises ``TypeError``.
     """
+    if not isinstance(feed, (GtfsRtFeed, PublicGtfsRtFeed)):
+        raise TypeError(
+            f"feed must be a GtfsRtFeed or PublicGtfsRtFeed, not {type(feed).__name__}"
+        )
     source = feed.source_info
     if (
         not fetched(feed)
