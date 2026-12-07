@@ -610,12 +610,18 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   it, `purge_cache()` deletes it with everything else. Purging a feed with
   no cache directory is a no-op, so repeated calls are idempotent.
   `transit.close()` releases a handle's SQLite connection — call it when you
-  are done with a handle; the client's `close()` does not do it for you. It
-  is safe with queries in flight, cancelled ones included: a read already
-  running on a worker thread finishes first, and any read asked for after
-  `close()` raises `sqlite3.ProgrammingError`; so does a query whose
-  realtime fetch it shared with a `refresh_realtime()` the close stopped
-  before that fetch was sent.
+  are done with a handle; the client's `close()` does not do it for you.
+  After `close()`, every query (each `get_*` method) raises
+  `sqlite3.ProgrammingError`, and `refresh_static()` and
+  `refresh_realtime()` return quietly (`False`, and `realtime_errors`). A
+  query called on a closed handle raises at once, before any request or
+  read; one already running raises at its next index read or realtime
+  request. No realtime request goes out once the handle is closed, whether
+  a query or a refresh leads the fetch; one already out isn't aborted. The
+  in-memory attributes and pickers (`stops`, `stops_in()` and the like)
+  read no connection and keep answering. The close is safe with queries in
+  flight, cancelled ones included: a read already running on a worker
+  thread finishes first.
 - **Realtime sources**: a handle fetches only *live* realtime feeds: those
   whose `status` is unset or `active` and that no redirect replaces (one
   naming a `target_id`), with a `producer_url` and entity types.

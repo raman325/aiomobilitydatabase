@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import sqlite3
+from collections.abc import Awaitable, Callable
+from datetime import date
 from typing import Any
 
 import pytest
 from aiohttp import web
 
-from aiomobilitydatabase import EntityType
-from aiomobilitydatabase.feeds import MobilityFeedsClient, SourceConnectionError
+from aiomobilitydatabase import Circle, EntityType
+from aiomobilitydatabase.feeds import (
+    ArrivalsQuery,
+    MobilityFeedsClient,
+    SourceConnectionError,
+    TripQuery,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import (
+    ALERTS,
     GTFS_FEED,
     GTFS_RT_FEED,
     TOKEN_RESPONSE,
@@ -23,7 +32,15 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
-from tests.feeds.test_realtime_errors import PB, STATIC_PATH, TU_PATH, VP_PATH, _handle
+from tests.feeds.test_realtime_errors import (
+    PB,
+    SA_PATH,
+    STATIC_PATH,
+    TU_PATH,
+    VP_PATH,
+    WINDOW,
+    _handle,
+)
 from tests.mock_server import MockApi
 
 ZIP_PATH = "/hosted/mdb-100.zip"
@@ -502,3 +519,125 @@ async def test_a_close_mid_layer_recomputes_the_layer_from_its_sources(
         assert set(handle.realtime_source_errors.values()) == {None}
         assert errors[EntityType.TRIP_UPDATES] is None
         assert handle.realtime_errors[EntityType.TRIP_UPDATES] is None
+
+
+ZONE = Circle(34.05, -118.25, 5000.0)
+QUERIES: dict[str, Callable[[TransitFeedHandle], Awaitable[object]]] = {
+    "get_arrivals": lambda handle: handle.get_arrivals(
+        [ArrivalsQuery(["S1"])], with_vehicles=True, with_alerts=True, **WINDOW
+    ),
+    "get_upcoming_trips": lambda handle: handle.get_upcoming_trips(
+        [TripQuery("S1", "S2")], with_vehicles=True, with_alerts=True, **WINDOW
+    ),
+    # Answered without a fetch or a read: still the closed handle's.
+    "get_arrivals of nothing": lambda handle: handle.get_arrivals([], **WINDOW),
+    "get_upcoming_trips of nothing": lambda handle: handle.get_upcoming_trips(
+        [], **WINDOW
+    ),
+    "get_vehicles": lambda handle: handle.get_vehicles(),
+    "get_alerts": lambda handle: handle.get_alerts(),
+    "get_alerts on a board": lambda handle: handle.get_alerts(stop_ids=["S1"]),
+    # Schedule only, and answered without a read: still the closed handle's.
+    "get_scheduled_departures": lambda handle: handle.get_scheduled_departures(
+        [], **WINDOW
+    ),
+    "get_services_on": lambda handle: handle.get_services_on(date(2026, 7, 30)),
+    "get_on_demand_services": lambda handle: handle.get_on_demand_services(
+        ZONE, route_ids=[]
+    ),
+    "get_on_demand_windows": lambda handle: handle.get_on_demand_windows(
+        ZONE, route_ids=[]
+    ),
+    "get_routes_serving": lambda handle: handle.get_routes_serving("S1"),
+    "get_routes_serving_stops": lambda handle: handle.get_routes_serving_stops([]),
+    "get_headsigns_serving": lambda handle: handle.get_headsigns_serving("S1"),
+}
+
+
+def test_every_query_is_covered() -> None:
+    """Each public get_* query is in QUERIES, so a new one can't skip the rule."""
+    public = {
+        name
+        for name in dir(TransitFeedHandle)
+        if name.startswith("get_")
+        and inspect.iscoroutinefunction(getattr(TransitFeedHandle, name))
+    }
+    assert public == {name.split(" ")[0] for name in QUERIES}
+
+
+@pytest.mark.parametrize("query", list(QUERIES.values()), ids=list(QUERIES))
+@pytest.mark.parametrize("realtime", [True, False], ids=["realtime", "static only"])
+async def test_a_query_on_a_closed_handle_raises_before_any_request(
+    mock_api: MockApi,
+    query: Callable[[TransitFeedHandle], Awaitable[object]],
+    realtime: bool,
+) -> None:
+    """After close(), every query raises the closed handle's ProgrammingError,
+    whatever it would fetch or read -- a handle with no realtime source to
+    fetch, nor an index read to make, included -- and no request goes out."""
+    async with MobilityFeedsClient() as client:
+        if realtime:
+            handle = await _handle(
+                mock_api, client, skip=True, vehicles=True, alerts=True
+            )
+        else:
+            mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+            mock_api.get(
+                STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+            )
+            handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        mock_api.get(TU_PATH, body=TRIP_UPDATES_T1_DELAYED, content_type=PB)
+        mock_api.get(VP_PATH, body=VEHICLE_POSITIONS, content_type=PB)
+        mock_api.get(SA_PATH, body=ALERTS, content_type=PB)
+        sent = len(mock_api.requests)
+        handle.close()
+        with pytest.raises(
+            sqlite3.ProgrammingError, match="Cannot operate on a closed database"
+        ):
+            await query(handle)
+        assert len(mock_api.requests) == sent
+
+
+async def test_a_close_while_a_query_s_fetch_waits_stops_it_for_a_refresh_too(
+    mock_api: MockApi,
+) -> None:
+    """A query leading a fetch that waits for the URL (the cache runs one at
+    a time), joined by a refresh: a close meanwhile sends nothing -- the
+    stop is the handle's, whoever leads -- the refresh returns quietly and
+    the query raises as on a closed handle."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)  # stores nothing: the next must ask
+
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True, vehicles=True)
+        mock_api.get(TU_PATH, status=500)
+        mock_api.get(VP_PATH, respond=respond)
+        # A first query holds the vehicle URL.
+        first = asyncio.ensure_future(handle.get_vehicles())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        # A second query leads the next fetch, waiting for the URL ...
+        leader = asyncio.ensure_future(handle.get_vehicles())
+        lock = handle._rt_cache._locks[mock_api.url(VP_PATH)]
+        async with asyncio.timeout(10):
+            while not getattr(lock, "_waiters", None):  # noqa: ASYNC110
+                await asyncio.sleep(0)
+        # ... and the refresh joins it rather than leading one of its own.
+        (waiting,) = handle._rt_cache._in_flight.values()
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert list(handle._rt_cache._in_flight.values()) == [waiting]
+        handle.close()
+        release.set()
+        async with asyncio.timeout(10):
+            await asyncio.gather(first, return_exceptions=True)
+            await refresh  # raises nothing
+            with pytest.raises(sqlite3.ProgrammingError):
+                await leader
+        assert _paths(mock_api, VP_PATH) == 1  # the first query's only

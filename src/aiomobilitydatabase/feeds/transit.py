@@ -497,13 +497,18 @@ def _stop_if(stopped: Callable[[], bool]) -> None:
         raise BuildCancelledError
 
 
+# What sqlite3 raises for a closed connection: a closed handle raises it
+# for every query, whether or not it reads the index.
+_CLOSED_DATABASE = "Cannot operate on a closed database."
+
+
 class _HandleClosedError(Exception):
     """A realtime fetch found its handle closed before sending its request.
 
-    Raised inside the handle's cache, so it ends every caller sharing that
-    fetch; :meth:`TransitFeedHandle._fetch_source` turns it into a silent
-    stop for a refresh, and a closed handle's ``sqlite3.ProgrammingError``
-    for a query that joined the refresh's fetch.
+    Raised inside the handle's cache, whoever leads the fetch, so it ends
+    every caller sharing it; :meth:`TransitFeedHandle._fetch_source` turns
+    it into a silent stop for a refresh, and a closed handle's
+    ``sqlite3.ProgrammingError`` for a query.
     """
 
 
@@ -2687,6 +2692,16 @@ class TransitFeedHandle:
         self._feed_info = snapshot.feed_info
         self._flex = snapshot.flex
 
+    def _require_open(self) -> None:
+        """Raise the closed connection's own error once :meth:`close` was called.
+
+        Every query checks on entry, before any request or read, so one
+        called on a closed handle raises whatever it would fetch or read;
+        each index read checks again (see :meth:`_index_read`).
+        """
+        if self._closed:
+            raise sqlite3.ProgrammingError(_CLOSED_DATABASE)
+
     async def _index_read[T](
         self, fn: Callable[..., T], *args: object, **kwargs: object
     ) -> T:
@@ -2702,8 +2717,7 @@ class TransitFeedHandle:
         ``sqlite3.ProgrammingError`` at once, whether or not the close has
         yet taken its turn.
         """
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._require_open()
         worker = asyncio.ensure_future(
             asyncio.to_thread(
                 _serialized, self._read_lock, partial(fn, *args, **kwargs)
@@ -2759,8 +2773,11 @@ class TransitFeedHandle:
         source for. A layer with several sources holds the error of the last
         one that failed in its most recent fetch, so a partly working layer
         still shows an error. Each value reflects the most recently
-        completed query that touched that layer; a layer changes only on
-        queries that use it. Updated whether or not
+        completed query that touched that layer -- except that a
+        :meth:`refresh_realtime` a :meth:`close` interrupted rebuilds the
+        layer it stopped in from :attr:`realtime_source_errors` as they
+        stand (see :meth:`refresh_realtime`); a layer changes only on calls
+        that use it. Updated whether or not
         ``skip_failed_realtime`` is set; a read-only copy. Compare polls
         with ``is None``, not by equality: every failure is a new exception
         object. Each layer holds a copy of its own, without the traceback,
@@ -3721,12 +3738,12 @@ class TransitFeedHandle:
         without another request (and its timeout), but only for a request
         sent the same way; a new outcome is added to ``memo``.
 
-        Once ``closing`` is set, the request is not sent -- checked as it
+        Once the handle is closed, the request is not sent -- checked as it
         would be, after any wait for another fetch of ``url`` (the cache
-        runs one at a time) -- and every caller sharing that fetch stops: a
-        refresh (``closing`` given) gets None, and a query that joined it
-        (no ``closing``) raises ``sqlite3.ProgrammingError``, as its next
-        read of the closed handle's index would.
+        runs one at a time), whoever leads the fetch -- and every caller
+        sharing that fetch stops: a refresh (``closing`` given) gets None,
+        and a query (no ``closing``) raises ``sqlite3.ProgrammingError``, as
+        a query called on the closed handle does.
         """
         failed_as = _failure_key(source, url, self._api_key)
         if (
@@ -3738,9 +3755,10 @@ class TransitFeedHandle:
         def predict() -> Fields | None:
             # Before each request, once any fetch of ``url`` it waited for
             # has ended: that fetch's answer may have set a cookie.
-            if closing is not None and closing.is_set():
-                # Closed meanwhile: a closed client's owned session doesn't
-                # reopen for a request that won't go out.
+            if self._closing.is_set():
+                # Closed meanwhile, whoever leads this fetch: a closed
+                # client's owned session doesn't reopen for a request that
+                # won't go out.
                 raise _HandleClosedError
             return feed_request_fields(
                 self._client._get_session(),
@@ -3754,9 +3772,10 @@ class TransitFeedHandle:
         async def fetch(
             *, validators: Validators | None
         ) -> Response[gtfs_realtime_pb2.FeedMessage]:
-            if closing is not None and closing.is_set():
-                # Closed while this fetch waited: no request goes out, nor
-                # does a closed client's owned session reopen for it.
+            if self._closing.is_set():
+                # Closed while this fetch waited, whoever leads it: no
+                # request goes out, nor does a closed client's owned
+                # session reopen for it.
                 raise _HandleClosedError
             return await fetch_feed_message(
                 self._client._get_session(),
@@ -3774,12 +3793,10 @@ class TransitFeedHandle:
             message = await self._rt_cache.get(url, fetch, predict=predict)
         except _HandleClosedError:
             if closing is None:
-                # A query that joined a refresh's fetch the close stopped:
-                # the handle is closed, and the query raises as its index
-                # read would (see close()) -- not schedule-only data.
-                raise sqlite3.ProgrammingError(
-                    "Cannot operate on a closed database."
-                ) from None
+                # A query whose fetch the close stopped: it raises as one
+                # called on the closed handle does (see close()) -- not
+                # schedule-only data.
+                raise sqlite3.ProgrammingError(_CLOSED_DATABASE) from None
             return None
         except MobilityFeedsError as err:
             if memo is not None:
@@ -4308,6 +4325,7 @@ class TransitFeedHandle:
         route, direction and stop. Off by default for the same reason: the
         alerts are another fetch, shared with any url that serves them too.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
         # A board that matches nothing is empty without a read; with only
@@ -4700,6 +4718,7 @@ class TransitFeedHandle:
         attaches the alerts that apply to each journey's run at its origin
         or destination, as :meth:`get_arrivals` does at a stop.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
         if not queries or (end is not None and end < start):
@@ -5024,6 +5043,7 @@ class TransitFeedHandle:
         With ``zone``, only vehicles inside the circle are returned, as in
         :meth:`GbfsFeedHandle.get_vehicles`.
         """
+        self._require_open()
         messages = await self._fetch_entity_messages(EntityType.VEHICLE_POSITIONS)
         async with self._guard.reader():
             routes_by_id = self._snapshot.routes_by_id
@@ -5285,6 +5305,7 @@ class TransitFeedHandle:
         schedule order is final, so an open-ended board settles as soon as
         it is full inside the slice read so far.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end)
         # A board that matches nothing is empty without a read; with only
@@ -5371,6 +5392,7 @@ class TransitFeedHandle:
         departure is the day the service STARTED, not the clock day it
         lands on.
         """
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(self._index.active_service_ids, service_date)
 
@@ -5416,6 +5438,7 @@ class TransitFeedHandle:
         ``skip_failed_realtime`` is left out (see :attr:`realtime_errors`),
         as in a query: the board is then what the rest shows.
         """
+        self._require_open()
         for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
             if isinstance(ids, str):
                 raise TypeError(f"{name} must be a sequence of ids, not a str")
@@ -5813,6 +5836,7 @@ class TransitFeedHandle:
         is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
         route, trip and stop_sequence.
         """
+        self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
         if route_ids is not None and not route_ids:
@@ -5913,6 +5937,7 @@ class TransitFeedHandle:
 
         Sorted by window start, trip and stop_sequence, cut to ``limit``.
         """
+        self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
         if limit is not None and limit < 0:
@@ -6000,6 +6025,7 @@ class TransitFeedHandle:
 
     async def get_routes_serving(self, stop_id: str) -> list[Route]:
         """Routes with scheduled service at the stop (route-filter picker)."""
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(self._index.routes_serving, stop_id)
 
@@ -6010,6 +6036,7 @@ class TransitFeedHandle:
         nearby-stations list) where :meth:`get_routes_serving` takes one
         stop. An id no stop has adds nothing.
         """
+        self._require_open()
         if isinstance(stop_ids, str):
             raise TypeError("stop_ids must be a sequence of ids, not a str")
         wanted = tuple(dict.fromkeys(stop_ids))
@@ -6024,6 +6051,7 @@ class TransitFeedHandle:
         self, stop_id: str, route_id: str | None = None
     ) -> list[str]:
         """Distinct headsigns at the stop (direction-filter picker options)."""
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(
                 self._index.headsigns_serving, stop_id, route_id
@@ -6032,22 +6060,30 @@ class TransitFeedHandle:
     def close(self) -> None:
         """Release the SQLite connection.
 
+        One rule after the close: every query (each ``get_*`` method)
+        raises ``sqlite3.ProgrammingError``, while :meth:`refresh_static`
+        and :meth:`refresh_realtime` return quietly -- False, and
+        :attr:`realtime_errors`. A query called on the closed handle raises
+        on entry, before any request or read; one already running raises
+        at its next index read or realtime request, whoever's fetch that
+        request shares. The in-memory attributes and pickers (:attr:`stops`,
+        :meth:`stops_in` and the like) read no connection and keep
+        answering.
+
         Safe with queries in flight, a cancelled one's included: cancelling
         an await of an offloaded read can't stop its worker thread, so the
         connection closes in its turn on the read lock -- at once if no read
         holds it, else on a thread of its own once the running read ends --
-        and never under a read. Any read asked for afterwards, by a query
-        already running or a new one, raises ``sqlite3.ProgrammingError``.
+        and never under a read.
 
         A :meth:`refresh_static` running meanwhile stops and publishes
-        nothing (it returns False): a body read in progress is aborted,
-        from any thread, and its transfer or build stops at its next read
-        or checkpoint. A :meth:`refresh_realtime` sends no further request
-        and records nothing more; one already out (shared with concurrent
-        queries through the handle's cache) isn't aborted. A query that
-        joined a refresh's fetch the close stopped before it was sent
-        raises ``sqlite3.ProgrammingError`` too, rather than read as
-        schedule only.
+        nothing: a body read in progress is aborted, from any thread, and
+        its transfer or build stops at its next read or checkpoint. A
+        :meth:`refresh_realtime` sends no further request and records
+        nothing more. No realtime request goes out once the handle is
+        closed, whether a query or a refresh leads its fetch; one already
+        out (shared with concurrent calls through the handle's cache) isn't
+        aborted.
         """
         self._closing.set()
         self._closed = True

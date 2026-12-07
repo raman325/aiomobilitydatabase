@@ -39,7 +39,8 @@ give credentials it accepts).
 failure the library can't treat as a cache miss -- a directory it can't
 create or write, a full disk -- raises `OSError` or `sqlite3.Error`
 unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`; a
-read after `close()` raises `sqlite3.ProgrammingError`. A damaged cached
+query (each `get_*` method) after `close()` raises
+`sqlite3.ProgrammingError`. A damaged cached
 index is a miss and is rebuilt; damage a query meets later is
 `FeedParseError`. The public export's disk copy and a static index's kept
 HTTP validators are best effort: failing to write them raises nothing.
