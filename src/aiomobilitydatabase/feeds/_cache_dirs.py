@@ -258,8 +258,8 @@ def purge_cache(root: Path, feed_id: str | None) -> None:
         target = root / feed_id
         purge(target, lambda: _remove_tree(target))
         return
-    if not root.exists():
-        return  # nothing cached yet: the directory is made on first use
+    # No exists() check first: a root not made yet still has writers, whose
+    # tickets this must invalidate before one makes it and writes there.
     purge(root, lambda: _remove_children(root))
 
 
@@ -297,6 +297,10 @@ def _remove_children(root: Path) -> None:
     # The directories the library made: never a symlink, which rmtree
     # refuses (an OSError that left every later feed behind) and whose
     # target isn't the cache's to delete.
-    for path in root.iterdir():
+    try:
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        return  # not made yet: nothing to delete
+    for path in entries:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, onexc=_gone)

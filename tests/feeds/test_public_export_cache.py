@@ -1397,9 +1397,13 @@ async def test_a_lookup_cancelled_while_the_copy_is_written_still_records_it(
             assert catalog._cache.stored(url) is None
 
 
+@pytest.mark.parametrize("made", [True, False], ids=["made", "not-made-yet"])
 async def test_a_purge_during_the_download_stops_the_copy(
-    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made: bool
 ) -> None:
+    # Not made yet: the export's first write would make the cache directory,
+    # so a purge finding nothing there still has a download to stop.
+    cache_dir = tmp_path if made else tmp_path / "cache"
     url = mock_api.url(CSV_PATH)
     _serve_export(mock_api)
     read = public_catalog._read
@@ -1412,20 +1416,21 @@ async def test_a_purge_during_the_download_stops_the_copy(
 
     monkeypatch.setattr(public_catalog, "_read", held_read)
     async with MobilityFeedsClient(
-        public_catalog_url=url, cache_dir=tmp_path
+        public_catalog_url=url, cache_dir=cache_dir
     ) as client:
         catalog = client.public_catalog
         lookup = asyncio.create_task(catalog.get_gtfs_feed("mdb-10"))
         await reading.wait()
         # The purge runs to its end while the export is fetched: the
         # lookup's ticket, taken before the request, holds no write open.
-        await asyncio.to_thread(_cache_dirs.purge_cache, tmp_path, None)
+        await asyncio.to_thread(_cache_dirs.purge_cache, cache_dir, None)
         resume.set()
         assert (await lookup).id == "mdb-10"
         stored = catalog._cache.stored(url)
         assert stored is not None
         assert stored.value.path is None
-    assert _copies(tmp_path) == []
+    assert _copies(cache_dir) == []
+    assert made or not cache_dir.exists()
 
 
 async def test_a_catalog_kept_past_close_seeds_again(

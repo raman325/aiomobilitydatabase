@@ -428,6 +428,20 @@ def test_a_purge_still_raises_other_filesystem_errors(tmp_path: Path) -> None:
         purge_cache(tmp_path, "mdb-1")
 
 
+def test_purging_everything_before_the_root_exists_stops_its_writes(
+    tmp_path: Path,
+) -> None:
+    # A download in flight holds a ticket before its first write makes the
+    # cache directory; a purge of everything meanwhile must still stop it.
+    root = tmp_path / "cache"
+    held = ticket(root, root / EXPORT_DIR)
+    purge_cache(root, None)
+    assert held.stale()
+    with pytest.raises(DirectoryPurgedError):
+        run(held, lambda: None)
+    assert not root.exists()
+
+
 def test_a_purge_of_a_directory_never_written_leaves_no_entry(tmp_path: Path) -> None:
     purge(tmp_path / "never", lambda: None)
     assert _key(tmp_path / "never") not in _states
