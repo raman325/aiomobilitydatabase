@@ -428,16 +428,17 @@ def _cookie_pairs(values: Iterable[str]) -> tuple[str, ...]:
     """Return Cookie field values as ``name=value`` pairs sorted by name.
 
     Stably -- a repeated name keeps its values in order, since a server may
-    read either.
+    read either. A part without ``=`` stays one (RFC 6265bis reads it as a
+    value with an empty name, not as ``name=``).
     """
     cookies: list[tuple[str, str]] = []
     for value in values:
         for part in value.split(";"):
             if pair := part.strip(_OWS):
-                name, _, cookie = pair.partition("=")
-                cookies.append((name.strip(_OWS), cookie.strip(_OWS)))
+                name, equals, cookie = pair.partition("=")
+                cookies.append((name.strip(_OWS), equals and f"={cookie.strip(_OWS)}"))
     return tuple(
-        f"{name}={cookie}" for name, cookie in sorted(cookies, key=lambda c: c[0])
+        f"{name}{cookie}" for name, cookie in sorted(cookies, key=lambda c: c[0])
     )
 
 
@@ -468,12 +469,18 @@ def _parsed_cookie_header(value: str) -> dict[str, str] | None:
     """Return the cookies aiohttp reads from ``value``, the last of a name kept.
 
     None (unknown) when any pair isn't plain ``name=value`` (see
-    ``_COOKIE_NAME``): the versions aiohttp supports read those differently.
+    ``_COOKIE_NAME``), or an empty one comes before a pair (``a=1;;b=2``,
+    ``;a=1``: ``SimpleCookie.load`` stops there, later aiohttp reads on):
+    the versions aiohttp supports read those differently.
     """
     cookies: dict[str, str] = {}
+    gap = False
     for part in value.split(";"):
         if not (pair := part.strip(_OWS)):
+            gap = True
             continue
+        if gap:
+            return None
         name, equals, cookie = pair.partition("=")
         if (
             not equals

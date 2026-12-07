@@ -2472,7 +2472,12 @@ _PLAIN = ("a=1", "z=1")
         # ...and a later spelling replaces an earlier one.
         ([("Cookie", "b=2"), ("cookie", "a=1")], {"z": "1"}, _PLAIN),
         ([("Cookie", "")], {"a": "1", "z": "1"}, _PLAIN),
-        ([("Cookie", "a=1;; z=0")], {"z": "1"}, _PLAIN),
+        ([("Cookie", "a=1;")], {"z": "1"}, _PLAIN),
+        # A gap before a pair: aiohttp 3.10 stops reading there, later
+        # versions read on.
+        ([("Cookie", "a=1;; z=0")], {"z": "1"}, None),
+        ([("Cookie", "x=1;;y=2")], {"z": "1"}, None),
+        ([("Cookie", "; a=1")], {"z": "1"}, None),
         # aiohttp's versions read these differently: unknown.
         ([("Cookie", "path=/x; a=1")], {"z": "1"}, None),
         ([("Cookie", "$Version=1; a=1")], {"z": "1"}, None),
@@ -2690,6 +2695,14 @@ def test_repeated_cookie_names_keep_their_order() -> None:
     """``a=2; a=1`` and ``a=1; a=2`` differ: a server may read the first."""
     pairs = freshness_module._cookie_pairs
     assert pairs(["a=2; a=1"]) != pairs(["a=1; a=2"])
+
+
+def test_a_bare_cookie_differs_from_an_empty_value() -> None:
+    """``a`` and ``a=`` are different cookies (RFC 6265bis: an empty name
+    with value ``a``, against name ``a`` with an empty value)."""
+    pairs = freshness_module._cookie_pairs
+    assert pairs(["a"]) != pairs(["a="])
+    assert pairs(["b=1; a"]) == ("a", "b=1")
 
 
 async def test_a_request_max_age_edge_is_inclusive() -> None:
