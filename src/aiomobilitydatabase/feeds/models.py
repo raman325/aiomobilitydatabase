@@ -378,7 +378,10 @@ class ArrivalsQuery:
 
     ``stop_ids`` is the set of GTFS stops the board covers (a station's
     platforms, a direction pair). ``route_ids`` and ``headsigns`` narrow
-    the rows; ``None`` or an empty list means no narrowing. ``headsigns``
+    the rows; ``None``, their default, is no filter. An empty sequence,
+    in any of the three, matches nothing: the board is empty, answered
+    without a read, and leaves the other boards of its batch as they
+    would be without it. ``headsigns``
     matches the headsign shown at the stop -- the stop_time's
     ``stop_headsign`` where set, else the trip's headsign; the same values
     :meth:`TransitFeedHandle.get_headsigns_serving` offers -- so a realtime-only

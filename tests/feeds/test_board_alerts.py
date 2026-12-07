@@ -106,14 +106,9 @@ async def _ids(
         # is an empty board: whatever the routes.
         pytest.param([], ["R2"], [], id="no-stops"),
         pytest.param([], None, [], id="empty-stop-list"),
-        # An empty route list narrows nothing, as in ArrivalsQuery.
-        pytest.param(
-            ["S1"],
-            [],
-            ["stop-S1", "route-R2", "agency-A1", "type-3"],
-            id="empty-route-list-at-a-stop",
-        ),
-        pytest.param(None, [], ALL_IDS, id="empty-route-list"),
+        # An empty route list asks for nothing too, as in ArrivalsQuery.
+        pytest.param(["S1"], [], [], id="empty-route-list-at-a-stop"),
+        pytest.param(None, [], [], id="empty-route-list"),
         pytest.param([], [], [], id="empty-lists"),
     ],
 )
@@ -135,6 +130,27 @@ async def test_a_trip_alert_never_reaches_a_board(
     for stop_ids, route_ids in ((["S1"], None), (None, ["R1"]), (["S1"], ["R1"])):
         ids = await _ids(mock_api, handle, stop_ids=stop_ids, route_ids=route_ids)
         assert "trip-T1" not in ids
+
+
+@pytest.mark.parametrize(
+    ("stop_ids", "route_ids"),
+    [
+        pytest.param([], None, id="no-stops"),
+        pytest.param([], ["R1"], id="no-stops-with-routes"),
+        pytest.param(None, [], id="no-routes"),
+        pytest.param(["S1"], [], id="no-routes-at-a-stop"),
+        pytest.param([], [], id="neither"),
+    ],
+)
+async def test_an_empty_list_asks_for_nothing_without_a_request(
+    mock_api: MockApi,
+    handle: TransitFeedHandle,
+    stop_ids: list[str] | None,
+    route_ids: list[str] | None,
+) -> None:
+    requests = len(mock_api.requests)
+    assert await handle.get_alerts(stop_ids=stop_ids, route_ids=route_ids) == []
+    assert len(mock_api.requests) == requests
 
 
 @pytest.mark.parametrize("name", ["stop_ids", "route_ids"])

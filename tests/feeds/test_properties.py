@@ -3476,10 +3476,18 @@ def _rt_fetch_count(api: MockApi) -> int:
 def _expected_rt_fetches(queries: list[ArrivalsQuery]) -> int:
     """Realtime fetches one get_arrivals call over ``queries`` must issue.
 
-    One per CALL, never per query -- except that a batch naming no stops at
-    all short-circuits to empty boards before any fetch.
+    One per CALL, never per query -- except that a batch whose every query
+    matches nothing (an empty stop, route or headsign list: None is no
+    filter) short-circuits to empty boards before any fetch.
     """
-    return 1 if any(query.stop_ids for query in queries) else 0
+    return (
+        1
+        if any(
+            query.stop_ids and query.route_ids != () and query.headsigns != ()
+            for query in queries
+        )
+        else 0
+    )
 
 
 @dataclass(frozen=True)
@@ -3790,8 +3798,8 @@ def test_arrivals_headsign_filter_matches_oracle(
     letting a None headsign through) cannot agree with it.
 
     RT-added rows announce no headsign, so a non-empty filter never returns
-    one; an EMPTY list narrows nothing, for ``headsigns`` and ``route_ids``
-    alike, which nothing else asserts.
+    one; an EMPTY list matches nothing, for ``headsigns`` and ``route_ids``
+    alike, RT-added rows included.
     """
     msg, added_ids, headsigns, limit = scenario
     allowed = set(headsigns)
@@ -3807,7 +3815,7 @@ def test_arrivals_headsign_filter_matches_oracle(
         _HEADSIGN_NOW,
         _HEADSIGN_LOOKAHEAD,
     )
-    [[board, filtered, unnarrowed]] = boards
+    [[board, filtered, nothing]] = boards
     # Non-vacuity: both fixture headsigns must actually be on the board.
     assert {_expected_headsign(row.trip_id, added_ids) for row in board} >= {
         "Downtown",
@@ -3818,14 +3826,11 @@ def test_arrivals_headsign_filter_matches_oracle(
     event(f"limit binds: {limit < len(board)}")
 
     keep = [
-        row
-        for row in board
-        if not allowed or _expected_headsign(row.trip_id, added_ids) in allowed
+        row for row in board if _expected_headsign(row.trip_id, added_ids) in allowed
     ]
     assert filtered == keep[:limit]
-    if allowed:
-        assert all(row.trip_id not in added_ids for row in filtered)
-    assert unnarrowed == board  # empty filter lists narrow nothing
+    assert all(row.trip_id not in added_ids for row in filtered)
+    assert nothing == []  # empty filter lists match nothing
 
 
 _SORT_ADDED_POOL = ["GEN-A", "GEN-B"]

@@ -30,7 +30,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   route/headsign filters cost one round trip instead of one each. Each query's
   filters apply *before* its `limit`, and `limit` caps that board as a whole
   rather than per GTFS stop — so a narrow filter can never come back empty
-  because busier routes used up the limit. A `grace` window (default one hour)
+  because busier routes used up the limit. **One rule for every id/name
+  filter** (`stop_ids`, `route_ids`, `headsigns`, and the filters of the
+  other methods that refer here): `None` is no filter, and an empty
+  sequence matches nothing. Such a board is `[]`, answered with no read
+  and no request, and it neither widens nor narrows the other boards in
+  its batch. A `grace` window (default one hour)
   keeps a delayed trip listed past its scheduled time until its prediction
   passes, while a schedule-only departure still drops at its scheduled time.
 - **One time window everywhere, open-ended by default**: every dated query
@@ -386,7 +391,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   pickup/drop-off types, and
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
-  record). Schedule only, no network. Meant for circles of up to a few
+  record). `route_ids` follows the filter rule above (an empty one: `[]`).
+  Schedule only, no network. Meant for circles of up to a few
   hundred kilometres that do not reach a pole, as `locations_in` measures
   zones on a plane (`stops_in`, which measures on the sphere, takes any
   circle, a pole's included).
@@ -397,7 +403,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   measured from noon minus 12 hours like every GTFS time), where the window
   overlaps `[start, end]` -- one under way at `start` counts. Same time
   rules as `get_scheduled_departures()`: open-ended by default, an
-  open-ended query needs a `limit`; sorted by window start. A call whose
+  open-ended query needs a `limit`; sorted by window start; `route_ids` as
+  in `get_on_demand_services()`. A call whose
   window is unknown, ends before it starts, or ends past year 9999 once
   placed on a date (garbage) has no dated window.
   `pickup_booking`/`drop_off_booking` place the call's booking rules on the
@@ -458,8 +465,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `route_ids`, an alert naming only a given stop applies, and a given route
   with no call at the stops keeps its route-wide alerts (naming its route,
   type or agency, no direction) but none naming a stop. An empty
-  `route_ids` narrows nothing and an empty `stop_ids` asks for nothing
-  (`[]`), both as in `ArrivalsQuery`, so `get_alerts(stop_ids=q.stop_ids,
+  `stop_ids` or `route_ids` asks for nothing (`[]`, with no request), by
+  the filter rule above, so `get_alerts(stop_ids=q.stop_ids,
   route_ids=q.route_ids)` follows the board an `ArrivalsQuery` `q`
   describes: every alert a row of that board carries for its route,
   direction and stop is among them. Without `stop_ids` no stop is shown

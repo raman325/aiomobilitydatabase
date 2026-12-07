@@ -74,6 +74,29 @@ def test_departure_ceiling_follows_the_serving_services_only(tmp_path: Path) -> 
     assert index.journeys_ceiling("S2", "S1") is None
 
 
+def test_an_empty_route_or_headsign_list_matches_no_departure(
+    tmp_path: Path,
+) -> None:
+    """None is no filter; an empty list matches nothing, in every read."""
+    index = _index(
+        tmp_path,
+        calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n",
+        stop_times=_TWO_STOPS,
+    )
+    at = datetime(2026, 7, 30, 7, tzinfo=UTC)
+    day = timedelta(days=1)
+    run = [("T1", date(2026, 7, 30))]
+    assert [dep.trip_id for dep in index.upcoming_departures(["S1"], None, at, day)]
+    assert index.upcoming_departures(["S1"], [], at, day) == []
+    assert index.upcoming_departures(["S1"], None, at, day, headsigns=[]) == []
+    assert index.departures_ceiling(["S1"]) is not None
+    assert index.departures_ceiling(["S1"], route_ids=[]) is None
+    assert index.departures_ceiling(["S1"], headsigns=[]) is None
+    assert [dep.trip_id for dep in index.instance_departures(run, ["S1"])] == ["T1"]
+    assert index.instance_departures(run, ["S1"], route_ids=[]) == []
+    assert index.instance_departures(run, ["S1"], headsigns=[]) == []
+
+
 def test_ceilings_ignore_services_that_can_never_run(tmp_path: Path) -> None:
     index = _index(
         tmp_path,

@@ -2168,9 +2168,18 @@ def _filters(
     """One query's stops and filters, as the index's ceiling query takes them."""
     return (
         sorted(set(query.stop_ids)),
-        sorted(set(query.route_ids)) if query.route_ids else None,
-        sorted(set(query.headsigns)) if query.headsigns else None,
+        None if query.route_ids is None else sorted(set(query.route_ids)),
+        None if query.headsigns is None else sorted(set(query.headsigns)),
     )
+
+
+def _matches_nothing(query: ArrivalsQuery) -> bool:
+    """Whether a query's board is empty whatever the feed holds.
+
+    An empty ``stop_ids``, ``route_ids`` or ``headsigns`` matches no row
+    (None is no filter), so such a board needs no read at all.
+    """
+    return not query.stop_ids or query.route_ids == () or query.headsigns == ()
 
 
 def _past_ceiling(ceiling: datetime | None, horizon: datetime) -> bool:
@@ -2188,20 +2197,25 @@ def _pushdown(
 ) -> tuple[list[str], list[str] | None, list[str] | None]:
     """Collect a batch's stops and the route/headsign filters SQL can apply.
 
-    A filter is pushed into the schedule read only when EVERY query has
-    one (their union then covers every row any query could keep); one
+    A query that matches nothing (see :func:`_matches_nothing`) reads
+    nothing, so it neither widens nor narrows the read. Of the rest, a
+    filter is pushed into the schedule read only when EVERY query has one
+    (their union then covers every row any query could keep); one
     unfiltered query needs all rows. Each query still applies its own
     filters afterwards.
     """
+    queries = [query for query in queries if not _matches_nothing(query)]
     stops = sorted({stop_id for query in queries for stop_id in query.stop_ids})
+    route_lists = [query.route_ids for query in queries]
+    headsign_lists = [query.headsigns for query in queries]
     routes = (
-        sorted({route for query in queries for route in query.route_ids or ()})
-        if queries and all(query.route_ids for query in queries)
+        sorted({route for ids in route_lists if ids is not None for route in ids})
+        if queries and None not in route_lists
         else None
     )
     headsigns = (
-        sorted({sign for query in queries for sign in query.headsigns or ()})
-        if queries and all(query.headsigns for query in queries)
+        sorted({sign for ids in headsign_lists if ids is not None for sign in ids})
+        if queries and None not in headsign_lists
         else None
     )
     return stops, routes, headsigns
@@ -2297,8 +2311,8 @@ def _select_arrivals(
 ) -> list[StopArrival]:
     """Apply one query's stop, route, and headsign filters, then its limit."""
     stop_ids = set(query.stop_ids)
-    route_ids = set(query.route_ids) if query.route_ids else None
-    headsigns = set(query.headsigns) if query.headsigns else None
+    route_ids = None if query.route_ids is None else set(query.route_ids)
+    headsigns = None if query.headsigns is None else set(query.headsigns)
     selected = [
         arrival
         for arrival in arrivals
@@ -4267,8 +4281,15 @@ class TransitFeedHandle:
         """
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
+        # A board that matches nothing is empty without a read; with only
+        # such boards, nothing is fetched or read at all.
         all_stop_ids = sorted(
-            {stop_id for query in queries for stop_id in query.stop_ids}
+            {
+                stop_id
+                for query in queries
+                if not _matches_nothing(query)
+                for stop_id in query.stop_ids
+            }
         )
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
@@ -4330,7 +4351,11 @@ class TransitFeedHandle:
             # Per query, the last instant a matching scheduled departure can
             # occur (None: never) bounds how far the scan reads.
             ceilings = [
-                await self._index_read(self._index.departures_ceiling, *_filters(q))
+                None
+                if _matches_nothing(q)
+                else await self._index_read(
+                    self._index.departures_ceiling, *_filters(q)
+                )
                 for q in queries
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
@@ -5233,8 +5258,15 @@ class TransitFeedHandle:
         """
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end)
+        # A board that matches nothing is empty without a read; with only
+        # such boards, nothing is fetched or read at all.
         all_stop_ids = sorted(
-            {stop_id for query in queries for stop_id in query.stop_ids}
+            {
+                stop_id
+                for query in queries
+                if not _matches_nothing(query)
+                for stop_id in query.stop_ids
+            }
         )
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
@@ -5242,7 +5274,11 @@ class TransitFeedHandle:
             stops_by_id = self._snapshot.stops_by_id
             routes_by_id = self._snapshot.routes_by_id
             ceilings = [
-                await self._index_read(self._index.departures_ceiling, *_filters(q))
+                None
+                if _matches_nothing(q)
+                else await self._index_read(
+                    self._index.departures_ceiling, *_filters(q)
+                )
                 for q in queries
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
@@ -5342,11 +5378,10 @@ class TransitFeedHandle:
         but none naming a stop. Without ``stop_ids`` no stop is shown: the
         routes' calls anywhere, so an alert naming a stop doesn't apply;
         give the board's stops to see those. A trip selector never applies
-        to a board; row alerts carry those. An empty ``route_ids`` narrows
-        nothing, as in :class:`~.models.ArrivalsQuery`: it is no
-        ``route_ids``. An empty ``stop_ids`` asks for nothing, as
-        ``ArrivalsQuery(stop_ids=())`` is an empty board: ``[]``, whatever
-        ``route_ids`` is.
+        to a board; row alerts carry those. An empty ``stop_ids`` or
+        ``route_ids`` asks for nothing, as an empty filter does in
+        :class:`~.models.ArrivalsQuery`: ``[]``, whatever the other is,
+        with no request.
 
         A TripUpdates source that fails is recorded and raises, or with
         ``skip_failed_realtime`` is left out (see :attr:`realtime_errors`),
@@ -5359,9 +5394,9 @@ class TransitFeedHandle:
             # No source of alerts: no board's scope is worth reading.
             return []
         stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
-        if stops == ():
+        routes = None if route_ids is None else tuple(dict.fromkeys(route_ids))
+        if stops == () or routes == ():
             return []  # an empty board shows nothing
-        routes = tuple(dict.fromkeys(route_ids)) if route_ids else None
         board = stops is not None or routes is not None
         # One memo for the call, as a board's: a feed bundling TripUpdates
         # and alerts is fetched once.
@@ -5733,12 +5768,14 @@ class TransitFeedHandle:
         or a stop in it served within a pickup/drop-off window. One entry
         per call, whatever days its trip runs (``service_id`` says which;
         :meth:`get_services_on` resolves a date), narrowed to ``route_ids``
-        when given (None or empty: every route; a bare string is a
-        ``TypeError``, as in :class:`ArrivalsQuery`). Sorted by route, trip
-        and stop_sequence.
+        when given (None: every route; empty: none, ``[]``; a bare string
+        is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
+        route, trip and stop_sequence.
         """
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        if route_ids is not None and not route_ids:
+            return []  # no route asked for: no call, and no read
         async with self._guard.reader():
             return await self._on_demand_services(zone, route_ids)
 
@@ -5762,7 +5799,7 @@ class TransitFeedHandle:
         )
         routes = self._snapshot.routes_by_id
         stops = self._snapshot.stops_by_id
-        wanted = set(route_ids) if route_ids else None
+        wanted = None if route_ids is None else set(route_ids)
         # Each place the row names, whichever one matched.
         by_location = {location.id: location for location in flex.locations}
         by_group = {group.id: group for group in flex.location_groups}
@@ -5825,8 +5862,8 @@ class TransitFeedHandle:
         now, open-ended by default, ``ValueError`` for ``end=None`` without
         a ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
         ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01
-        00:00 UTC; ``end < start`` or
-        ``limit=0`` gives no windows). A call whose window is unknown (see
+        00:00 UTC; ``end < start``, ``limit=0`` or an empty ``route_ids``
+        gives no windows). A call whose window is unknown (see
         :class:`OnDemandService`), ends before it starts, or ends past year
         9999 once placed on a date (garbage) has no dated window, and is
         listed by :meth:`get_on_demand_services` alone; like
@@ -5841,7 +5878,11 @@ class TransitFeedHandle:
             raise ValueError(f"limit must be non-negative, got {limit}")
         _require_bound(end, [limit])
         start, end = _utc_window(start, end)
-        if limit == 0 or (end is not None and end < start):
+        if (
+            limit == 0
+            or (end is not None and end < start)
+            or (route_ids is not None and not route_ids)
+        ):
             return []
         async with self._guard.reader():
             services = [

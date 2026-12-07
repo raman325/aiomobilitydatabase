@@ -3886,10 +3886,10 @@ class StaticIndex:
             f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
         )
         params: list[object] = [_ids(stop_ids)]
-        if route_ids:
+        if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
-        if headsigns:
+        if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
         sql += " GROUP BY t.service_id"
@@ -4337,7 +4337,8 @@ class StaticIndex:
         materialized repetition, under synthetic ``{trip_id}#{start_secs}``
         trip ids (see ``_load_frequencies``); the bare template trip id
         never appears. ``route_ids``/``headsigns`` (the headsign at the stop)
-        narrow the rows in SQL; None or empty means no narrowing.
+        narrow the rows in SQL; None means no narrowing, an empty list
+        matches nothing.
         """
         results: list[ScheduledDeparture] = []
         for (
@@ -4405,10 +4406,10 @@ class StaticIndex:
             f"{window_sql}"
         )
         params: list[object] = [_ids(stop_ids), _ids(active), *window_params]
-        if route_ids:
+        if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
-        if headsigns:
+        if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
         for (
