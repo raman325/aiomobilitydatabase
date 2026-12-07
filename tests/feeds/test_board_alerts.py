@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import timedelta
 
 import pytest
+from google.transit import gtfs_realtime_pb2
 
-from aiomobilitydatabase.feeds import MobilityFeedsClient
+from aiomobilitydatabase import EntityType
+from aiomobilitydatabase.feeds import (
+    ArrivalsQuery,
+    MobilityFeedsClient,
+    SourceConnectionError,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import build_gtfs_zip_bytes
+from tests.feeds.test_gtfs_rt_conformance import _EIGHT, _descriptor_message
 from tests.feeds.test_gtfs_rt_with_alerts import _alerts, _run_with
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
@@ -94,10 +102,10 @@ async def _ids(
         # No place shown: "R1-at-S2" (route and stop) can't match.
         pytest.param(None, ["R1"], ["agency-A1", "type-3"], id="route-only-board"),
         pytest.param(None, None, ALL_IDS, id="everything"),
-        # An empty stop list is a board with no stop: it shows no place
-        # (it never hides its routes' alerts) and no route calls there.
-        pytest.param([], ["R2"], ["route-R2", "agency-A1", "type-3"], id="no-stops"),
-        pytest.param([], None, ["agency-A1"], id="empty-stop-list"),
+        # An empty stop list asks for nothing, as ArrivalsQuery(stop_ids=())
+        # is an empty board: whatever the routes.
+        pytest.param([], ["R2"], [], id="no-stops"),
+        pytest.param([], None, [], id="empty-stop-list"),
         # An empty route list narrows nothing, as in ArrivalsQuery.
         pytest.param(
             ["S1"],
@@ -106,7 +114,7 @@ async def _ids(
             id="empty-route-list-at-a-stop",
         ),
         pytest.param(None, [], ALL_IDS, id="empty-route-list"),
-        pytest.param([], [], ["agency-A1"], id="empty-lists"),
+        pytest.param([], [], [], id="empty-lists"),
     ],
 )
 async def test_a_board_gets_the_alerts_for_what_it_shows(
@@ -311,3 +319,185 @@ def test_an_alert_applies_only_to_a_call_the_board_shows(
         return [alert.id for alert in alerts]
 
     assert _run_with(_CALLS_FEED, body, alerts=[_CALL_ALERTS]) == expected
+
+
+def test_an_empty_stop_list_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body(handle: TransitFeedHandle) -> list[list[str]]:
+        def unread(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("the board's calls were read")
+
+        monkeypatch.setattr(handle._index, "route_calls", unread)
+        return [
+            [a.id for a in await handle.get_alerts(stop_ids=stops, route_ids=routes)]
+            for stops, routes in (([], None), ((), ["R1"]), ([], []))
+        ]
+
+    assert _run_with(_feed(), body, alerts=[ALERTS]) == [[], [], []]
+
+
+# Realtime calls join the board as they join its rows. R2 is in the
+# schedule but serves nothing; ST is a station; POP is defined only in
+# realtime, under ST.
+_RT_FEED = _feed(
+    stops=(
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
+        "ST,Station,0,0,1,\nS0,A,0,0,0,ST\nS1,B,0,0,0,\n"
+    ),
+    routes="route_id,route_short_name,route_type\nR,R,3\nR2,R2,0\n",
+    trips="route_id,service_id,trip_id,trip_headsign,direction_id\nR,S,T,Down,0\n",
+)
+_RT_ALERTS = _alerts(
+    ("R2-at-S1", [{"route_id": "R2", "stop_id": "S1"}]),
+    ("R2-at-S0", [{"route_id": "R2", "stop_id": "S0"}]),
+    ("R-at-POP", [{"route_id": "R", "stop_id": "POP"}]),
+    ("station", [{"stop_id": "ST"}]),
+    ("tram", [{"route_type": 0}]),
+    ("R2-direction-1", [{"route_id": "R2", "direction_id": 1}]),
+)
+
+
+def _new_trip_on_r2() -> gtfs_realtime_pb2.FeedMessage:
+    """An extra trip on R2, which the schedule never runs, calling at S1."""
+    return _descriptor_message(
+        {
+            "trip_id": "N",
+            "start_date": "20260730",
+            "route_id": "R2",
+            "direction_id": 1,
+            "relationship": gtfs_realtime_pb2.TripDescriptor.NEW,
+            "calls": [("S1", _EIGHT + timedelta(minutes=20), None, False)],
+        }
+    )
+
+
+def _detour_through_pop() -> gtfs_realtime_pb2.FeedMessage:
+    """T's call at S1 replaced by POP, a stop only realtime defines."""
+    updates = _descriptor_message({"trip_id": "T", "start_date": "20260730"})
+    stop = updates.entity.add()
+    stop.id = "pop"
+    stop.stop.stop_id = "POP"
+    stop.stop.parent_station = "ST"
+    detour = updates.entity.add()
+    detour.id = "detour"
+    modification = detour.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    replacement = modification.replacement_stops.add()
+    replacement.stop_id = "POP"
+    replacement.travel_time_to_stop = 600
+    detour.trip_modifications.selected_trips.add().trip_ids.append("T")
+    detour.trip_modifications.service_dates.append("20260730")
+    return updates
+
+
+def _board_and_rows(
+    stop_ids: list[str], route_ids: list[str] | None = None
+) -> Callable[[TransitFeedHandle], Awaitable[tuple[set[str], set[str]]]]:
+    """The board's alert ids, and every alert id its rows carry."""
+
+    async def body(handle: TransitFeedHandle) -> tuple[set[str], set[str]]:
+        board = await handle.get_alerts(stop_ids=stop_ids, route_ids=route_ids)
+        start = _EIGHT - timedelta(minutes=30)
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(stop_ids, route_ids=route_ids, limit=None)],
+            start=start,
+            end=start + timedelta(hours=2),
+            with_alerts=True,
+        )
+        assert rows
+        return {a.id for a in board}, {a.id for row in rows for a in row.alerts}
+
+    return body
+
+
+@pytest.mark.parametrize("route_ids", [None, ["R2"]])
+def test_an_extra_trip_s_route_at_its_stop_reaches_the_board(
+    route_ids: list[str] | None,
+) -> None:
+    board, rows = _run_with(
+        _RT_FEED,
+        _board_and_rows(["S1"], route_ids),
+        alerts=[_RT_ALERTS],
+        trip_updates=[_new_trip_on_r2()],
+    )
+    assert {"R2-at-S1", "tram", "R2-direction-1"} <= rows
+    assert rows <= board
+    assert "R2-at-S0" not in board  # N never calls at S0
+
+
+def test_an_extra_trip_on_a_route_the_board_leaves_out_stays_off_it() -> None:
+    async def body(handle: TransitFeedHandle) -> set[str]:
+        alerts = await handle.get_alerts(stop_ids=["S1"], route_ids=["R"])
+        return {a.id for a in alerts}
+
+    board = _run_with(
+        _RT_FEED, body, alerts=[_RT_ALERTS], trip_updates=[_new_trip_on_r2()]
+    )
+    assert not board & {"R2-at-S1", "tram", "R2-direction-1"}
+
+
+def test_a_detour_s_realtime_stop_brings_its_route_and_station_to_the_board() -> None:
+    board, rows = _run_with(
+        _RT_FEED,
+        _board_and_rows(["POP"]),
+        alerts=[_RT_ALERTS],
+        trip_updates=[_detour_through_pop()],
+    )
+    assert rows == {"R-at-POP", "station"}
+    assert rows <= board
+
+
+def test_a_route_only_board_takes_an_extra_trip_s_route() -> None:
+    async def body(handle: TransitFeedHandle) -> list[str]:
+        return [a.id for a in await handle.get_alerts(route_ids=["R2"])]
+
+    # No place shown: R2's route-wide alerts, and now its extra trip's
+    # direction.
+    assert _run_with(
+        _RT_FEED, body, alerts=[_RT_ALERTS], trip_updates=[_new_trip_on_r2()]
+    ) == ["tram", "R2-direction-1"]
+    assert _run_with(_RT_FEED, body, alerts=[_RT_ALERTS]) == ["tram"]
+
+
+def test_without_trip_updates_the_board_is_the_schedule_s() -> None:
+    async def body(handle: TransitFeedHandle) -> list[str]:
+        return [a.id for a in await handle.get_alerts(stop_ids=["S1", "POP"])]
+
+    assert _run_with(_RT_FEED, body, alerts=[_RT_ALERTS]) == []
+
+
+@pytest.mark.parametrize("skip", [True, False])
+async def test_a_failing_trip_updates_source_is_handled_as_a_query_handles_it(
+    mock_api: MockApi, skip: bool
+) -> None:
+    tu_path = "/direct/rt/trip_updates"
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(tu_path)],
+            service_alerts_urls=[mock_api.url(SA_PATH)],
+            skip_failed_realtime=skip,
+        )
+        try:
+            mock_api.get(tu_path, status=500)
+            mock_api.get(SA_PATH, body=ALERTS.SerializeToString(), content_type=PB)
+            if not skip:
+                with pytest.raises(SourceConnectionError):
+                    await handle.get_alerts(stop_ids=["S1"])
+            else:
+                alerts = await handle.get_alerts(stop_ids=["S1"])
+                # The schedule's board alone.
+                assert [alert.id for alert in alerts] == [
+                    "stop-S1",
+                    "route-R2",
+                    "agency-A1",
+                    "type-3",
+                ]
+            error = handle.realtime_errors[EntityType.TRIP_UPDATES]
+            assert isinstance(error, SourceConnectionError)
+        finally:
+            handle.close()

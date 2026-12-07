@@ -441,27 +441,33 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   period; `is_active(at)` says which apply now.
 - **Board alerts**: `get_alerts(stop_ids=..., route_ids=...)` returns only
   the alerts for a board showing those stops and routes. The board shows
-  each scheduled call at its stops (of the given routes, when there are
-  any): a route -- its `route_type`, its agency (the route's `agency_id`,
-  else the feed's sole agency) and the call's `direction_id` -- at the stop
-  and at the stop's parent station. An alert applies when one of its
-  selectors matches one such call in full, since a selector's fields are
-  joined by AND: a route, direction and stop named together must meet in
-  one call the board shows (route A, direction 1, at stop S doesn't apply
-  where only A's direction 0 calls at S). Without `route_ids`, an alert
-  naming only a stop, only the agency, or both applies at each given stop,
-  one no route serves too. With `route_ids`, an alert naming only a given
-  stop applies, and a given route with no call at the stops keeps its
-  route-wide alerts (naming its route, type or agency, no direction) but
-  none naming a stop. An empty `route_ids` narrows nothing, as in
-  `ArrivalsQuery`, so `get_alerts(stop_ids=q.stop_ids,
+  each call at its stops (of the given routes, when there are any): every
+  scheduled call, and, when the handle has TripUpdates, every call of a
+  trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
+  DUPLICATED copies, and runs a TripModifications detour rebuilds -- read
+  as `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  agency (the route's `agency_id`, else the feed's sole agency) and the
+  call's `direction_id` -- at the stop and at the stop's parent station (a
+  stop only realtime defines takes its parent from realtime, as rows do).
+  An alert applies when one of its selectors matches one such call in
+  full, since a selector's fields are joined by AND: a route, direction and
+  stop named together must meet in one call the board shows (route A,
+  direction 1, at stop S doesn't apply where only A's direction 0 calls at
+  S). Without `route_ids`, an alert naming only a stop, only the agency, or
+  both applies at each given stop, one no route serves too. With
+  `route_ids`, an alert naming only a given stop applies, and a given route
+  with no call at the stops keeps its route-wide alerts (naming its route,
+  type or agency, no direction) but none naming a stop. An empty
+  `route_ids` narrows nothing and an empty `stop_ids` asks for nothing
+  (`[]`), both as in `ArrivalsQuery`, so `get_alerts(stop_ids=q.stop_ids,
   route_ids=q.route_ids)` follows the board an `ArrivalsQuery` `q`
-  describes. Without `stop_ids` no stop is shown (the routes' calls
-  anywhere), so an alert naming a stop doesn't apply: give the board's
-  stops to see it. An empty `stop_ids` is a board with no stop: its
-  routes' alerts still apply, or with no `route_ids` only the agency's. A
-  trip selector never applies to a board (the rows' own `alerts` carry
-  those). Without either argument every alert is returned, as before.
+  describes: every alert a row of that board carries for its route,
+  direction and stop is among them. Without `stop_ids` no stop is shown
+  (the routes' calls anywhere), so an alert naming a stop doesn't apply:
+  give the board's stops to see it. A trip selector never applies to a
+  board (the rows' own `alerts` carry those). A failing TripUpdates source
+  is recorded and raises, or with `skip_failed_realtime` is left out, as
+  in a query. Without either argument every alert is returned, as before.
 - **GBFS exposes what the documents carry**: the full station surface
   (`is_installed` alongside `is_renting`/`is_returning` — a station removed
   from the street is not "operational"; disabled counts, address, region,

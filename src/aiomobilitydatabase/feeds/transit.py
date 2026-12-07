@@ -3746,6 +3746,45 @@ class TransitFeedHandle:
             memo.messages[url] = message
         return message
 
+    async def _realtime_overlay(
+        self,
+        tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage],
+        vp_messages: Sequence[gtfs_realtime_pb2.FeedMessage],
+        start: datetime,
+        *,
+        wanted_stops: Collection[str] | None,
+        window: tuple[datetime, datetime | None] | None,
+    ) -> tuple[dict[str, Stop], TripUpdates, _Vehicles]:
+        """Read realtime as every query does: its stops, matched runs and vehicles.
+
+        The stops TripUpdates define (inheriting what they leave unset, see
+        :func:`_inherited_rt_stops`) and their TripModifications' detours,
+        then :meth:`_matched_realtime` over the handle's snapshot. One
+        path for boards, journeys and a board's alerts, so they agree.
+        Caller holds the reader guard.
+        """
+        rt_stops: dict[str, Stop] = {}
+        modifications: list[TripModifications] = []
+        for message in tu_messages:
+            rt_stops.update(stops_from_message(message))
+            modifications.extend(trip_modifications_from_message(message))
+        snapshot = self._snapshot
+        rt_stops = _inherited_rt_stops(
+            rt_stops, snapshot.stops_by_id, self._index.timezone_name
+        )
+        updates, vehicles = await self._matched_realtime(
+            tu_messages,
+            vp_messages,
+            start,
+            snapshot.stops_by_id,
+            snapshot.routes_by_id,
+            modifications=modifications,
+            rt_stops=rt_stops,
+            wanted_stops=wanted_stops,
+            window=window,
+        )
+        return rt_stops, updates, vehicles
+
     async def _matched_realtime(
         self,
         tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage],
@@ -4255,25 +4294,13 @@ class TransitFeedHandle:
             if with_alerts
             else []
         )
-        rt_stops: dict[str, Stop] = {}
-        modifications: list[TripModifications] = []
-        for message in tu_messages:
-            rt_stops.update(stops_from_message(message))
-            modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
             stops_by_id = self._snapshot.stops_by_id
-            rt_stops = _inherited_rt_stops(
-                rt_stops, stops_by_id, self._index.timezone_name
-            )
             routes_by_id = self._snapshot.routes_by_id
-            updates, vehicles = await self._matched_realtime(
+            rt_stops, updates, vehicles = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
-                stops_by_id,
-                routes_by_id,
-                modifications=modifications,
-                rt_stops=rt_stops,
                 wanted_stops=all_stop_ids,
                 window=(start - grace, end),
             )
@@ -4639,25 +4666,13 @@ class TransitFeedHandle:
         )
         # Detours apply to journeys as to boards: "the consumer should behave
         # as if the static GTFS would have been modified".
-        rt_stops: dict[str, Stop] = {}
-        modifications: list[TripModifications] = []
-        for message in tu_messages:
-            rt_stops.update(stops_from_message(message))
-            modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
             routes_by_id = self._snapshot.routes_by_id
             stops_by_id = self._snapshot.stops_by_id
-            rt_stops = _inherited_rt_stops(
-                rt_stops, stops_by_id, self._index.timezone_name
-            )
-            updates, vehicles = await self._matched_realtime(
+            rt_stops, updates, vehicles = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
-                stops_by_id,
-                routes_by_id,
-                modifications=modifications,
-                rt_stops=rt_stops,
                 wanted_stops={
                     stop_id
                     for query in queries
@@ -5307,25 +5322,35 @@ class TransitFeedHandle:
         says what it applies to, trip ids being the producer's plain ones.
 
         With ``stop_ids`` or ``route_ids``, only the alerts for a board
-        showing them. The board shows each scheduled call at its stops (of
-        the given routes, when there are any): a route -- its type, its
-        agency (its ``agency_id``, else the feed's sole agency) and the
-        call's direction -- at the stop, and at the stop's parent station.
-        An alert applies when one of its selectors matches one such call
-        in full: a route, direction and stop it names together must meet
-        in one call the board shows. Without ``route_ids``, an alert naming
-        only a stop, only the agency, or both, applies at each given stop,
-        one no route serves too. With ``route_ids``, an alert naming only a
-        given stop applies, and a given route with no call at the stops
-        keeps its route-wide alerts (naming its route, type or agency, no
-        direction) but none naming a stop. Without ``stop_ids`` no stop is
-        shown: the routes' calls anywhere, so an alert naming a stop
-        doesn't apply; give the board's stops to see those. A trip
-        selector never applies to a board; row alerts carry those.
-        An empty ``route_ids`` narrows nothing, as in
-        :class:`~.models.ArrivalsQuery`: it is no ``route_ids``. An empty
-        ``stop_ids`` is a board with no stop: its routes' alerts still
-        apply (or, with no ``route_ids``, the agency's alone).
+        showing them, as an :class:`~.models.ArrivalsQuery` board would.
+        The board shows each call at its stops (of the given routes, when
+        there are any): every scheduled one, and, from the handle's
+        TripUpdates, every call of a trip realtime adds or rebuilds (NEW,
+        ADDED and REPLACEMENT trips, DUPLICATED copies, runs a
+        TripModifications detour rebuilds), read as :meth:`get_arrivals`
+        reads them. Each is a route -- its type, its agency (its
+        ``agency_id``, else the feed's sole agency) and the call's
+        direction -- at the stop, and at the stop's parent station (a stop
+        only realtime defines included). An alert applies when one of its
+        selectors matches one such call in full: a route, direction and
+        stop it names together must meet in one call the board shows.
+        Without ``route_ids``, an alert naming only a stop, only the
+        agency, or both, applies at each given stop, one no route serves
+        too. With ``route_ids``, an alert naming only a given stop
+        applies, and a given route with no call at the stops keeps its
+        route-wide alerts (naming its route, type or agency, no direction)
+        but none naming a stop. Without ``stop_ids`` no stop is shown: the
+        routes' calls anywhere, so an alert naming a stop doesn't apply;
+        give the board's stops to see those. A trip selector never applies
+        to a board; row alerts carry those. An empty ``route_ids`` narrows
+        nothing, as in :class:`~.models.ArrivalsQuery`: it is no
+        ``route_ids``. An empty ``stop_ids`` asks for nothing, as
+        ``ArrivalsQuery(stop_ids=())`` is an empty board: ``[]``, whatever
+        ``route_ids`` is.
+
+        A TripUpdates source that fails is recorded and raises, or with
+        ``skip_failed_realtime`` is left out (see :attr:`realtime_errors`),
+        as in a query: the board is then what the rest shows.
         """
         for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
             if isinstance(ids, str):
@@ -5334,58 +5359,100 @@ class TransitFeedHandle:
             # No source of alerts: no board's scope is worth reading.
             return []
         stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
+        if stops == ():
+            return []  # an empty board shows nothing
         routes = tuple(dict.fromkeys(route_ids)) if route_ids else None
-        scope = None
-        if stops is not None or routes is not None:
-            scope = await self._board_scope(stops, routes)
-        messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS)
+        board = stops is not None or routes is not None
+        # One memo for the call, as a board's: a feed bundling TripUpdates
+        # and alerts is fetched once.
+        rt_memo = _RtMemo()
+        tu_messages = (
+            await self._fetch_entity_messages(EntityType.TRIP_UPDATES, rt_memo)
+            if board
+            else []
+        )
+        messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS, rt_memo)
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
-        if scope is None:
+        if not board:
             return alerts
+        scope = await self._board_scope(stops, routes, tu_messages)
         return [alert for alert in alerts if scope.covers(alert)]
 
     async def _board_scope(
-        self, stop_ids: tuple[str, ...] | None, route_ids: tuple[str, ...] | None
+        self,
+        stop_ids: tuple[str, ...] | None,
+        route_ids: tuple[str, ...] | None,
+        tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage] = (),
     ) -> _BoardScope:
         """Describe what a board shows, call by call, for :meth:`get_alerts`.
 
-        ``route_ids`` is None or names a route. Each call at the stops (of
-        the given routes) is an entry at its stop and one at the stop's
-        parent station, with the call's route facts and direction. Without
-        ``route_ids``, each place (each stop and its parent) has an entry
-        with the sole agency and no route, for stop and agency alerts.
-        With ``route_ids``, each place has an entry with nothing but the
-        place, for an alert naming only it, and a given route with no call
-        is an entry with no direction and no place. An empty ``stop_ids``
-        shows no place, as None does (the routes' calls then run anywhere,
-        at place None), but calls at no stop, so it derives no route.
+        ``stop_ids`` is None or names a stop; ``route_ids`` is None or
+        names a route. Each call at the stops (of the given routes) is an
+        entry at its stop and one at the stop's parent station, with the
+        call's route facts and direction: the schedule's calls, and those
+        of the trips ``tu_messages`` add or rebuild, read as a board reads
+        them (see :meth:`_realtime_overlay`; their stops' parents through
+        the stops realtime defines too, as row alerts are matched).
+        Without ``route_ids``, each place (each stop and its parent) has
+        an entry with the sole agency and no route, for stop and agency
+        alerts. With ``route_ids``, each place has an entry with nothing
+        but the place, for an alert naming only it, and a given route with
+        no call is an entry with no direction and no place. Without
+        ``stop_ids`` the routes' calls run anywhere, at place None.
         """
-        stops = stop_ids or None
+        calls: set[tuple[str | None, str | None, int | None]] = set()
         async with self._guard.reader():
             snapshot = self._snapshot
-            calls: set[tuple[str | None, str, int | None]] = set()
-            if stops is not None or route_ids is not None:
-                calls = await self._index_read(
-                    self._index.route_calls, stop_ids=stops, route_ids=route_ids
+            calls.update(
+                await self._index_read(
+                    self._index.route_calls, stop_ids=stop_ids, route_ids=route_ids
                 )
+            )
+            rt_stops: Mapping[str, Stop] = {}
+            if tu_messages:
+                # As an open-ended board reads realtime from now, but every
+                # run a detour rebuilds: the schedule's calls are read for
+                # every day too.
+                rt_stops, updates, _vehicles = await self._realtime_overlay(
+                    tu_messages,
+                    (),
+                    datetime.now(UTC),
+                    wanted_stops=stop_ids,
+                    window=None,
+                )
+                wanted = None if stop_ids is None else set(stop_ids)
+                for trip in updates.realtime_trips:
+                    if route_ids is not None and trip.route_id not in route_ids:
+                        continue
+                    calls.update(
+                        (
+                            None if wanted is None else call.stop_id,
+                            trip.route_id,
+                            trip.direction_id,
+                        )
+                        for call in trip.calls
+                        if wanted is None or call.stop_id in wanted
+                    )
+        # A stop only realtime defines has its parent station from there.
+        stops_by_id = {**snapshot.stops_by_id, **rt_stops}
         agencies = snapshot.agencies
         sole = agencies[0].id if len(agencies) == 1 else None
         entries: set[_BoardEntry] = set()
         for stop_id, route_id, direction_id in calls:
             agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
-            at = [None] if stop_id is None else _places(snapshot.stops_by_id, [stop_id])
+            at = [None] if stop_id is None else _places(stops_by_id, [stop_id])
             entries.update(
                 (agency_id, route_id, route_type, direction_id, place) for place in at
             )
         places: list[str | None] = [None]
-        if stops is not None:
-            places = list(_places(snapshot.stops_by_id, stops))
+        if stop_ids is not None:
+            places = list(_places(stops_by_id, stop_ids))
         if route_ids is None:
             entries.update((sole, None, None, None, place) for place in places)
             return _BoardScope(frozenset(entries))
-        if stops is not None:
+        if stop_ids is not None:
             entries.update((None, None, None, None, place) for place in places)
         called = {route_id for _, route_id, _ in calls}
         for route_id in route_ids:
