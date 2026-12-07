@@ -108,7 +108,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   outlives the document; an unusable `ttl`, or one without a usable
   `last_updated` to count from, means the document isn't reused. A
   direct-URL handle's `gbfs.json` is no exception: once its `ttl` lapses it
-  is read again, so endpoints the system moves are followed. Concurrent calls share one in-flight request per URL and
+  is read again, so endpoints the system moves are followed; a re-read
+  that fails (a 401/403 included) keeps the last endpoint table. Concurrent calls share one in-flight request per URL and
   request headers until it is sent (a cancelled caller cancels neither it
   nor the other waiters); a call arriving later waits for it and checks
   the store, so it never gets a response it may not reuse. Requests for
@@ -173,7 +174,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
-  alone: two stops that only share a name stay apart.
+  alone: two stops that only share a name stay apart. A station is named
+  after its parent station, looked up in the whole dataset, wherever that
+  station's own coordinates are (inside the zone, outside it, or missing),
+  so its name doesn't change as the zone moves; a `parent_station` naming
+  no stop, or a stop that isn't a station, leaves the platform's name.
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
   run of a frequency trip (an `exact_times` 1 repetition by its own start;
@@ -224,6 +229,32 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   vehicle's `current_status` is `None` without a `current_stop_sequence`
   (the spec ignores it then), and its `timestamp` falls back to the
   message's when it sends none.
+- **Rows name their service day**: `StopArrival.service_date` and
+  `UpcomingTrip.service_date` are the GTFS service day of the run a row
+  belongs to (an after-midnight departure of Thursday's service, shown
+  Friday at 01:31, says Thursday), so a run is `(trip_id, service_date)`
+  without re-deriving it from times. A realtime-only trip carries the day
+  of the run it is: a replacement's, the replaced run's; a DUPLICATED
+  copy's, its `start_date`; a NEW (or ADDED) trip's, its `start_date`, and
+  None when realtime names no day.
+- **Trips between stations**: `TripQuery(origin_stop_ids=...,
+  destination_stop_ids=...)` takes a set of stops at either end (a
+  station's platforms) instead of `origin_stop_id`/`destination_stop_id`:
+  exactly one form per end (`ValueError` otherwise; a plain `str` as a set
+  is a `TypeError`). Every origin-destination pair is asked (a stop listed
+  twice counts once), each cut to `limit`, and the rows are merged:
+  nearest effective departure first, then earliest arrival (unknown
+  last), then the stops' ids, cut to `limit`. The merge keeps each
+  *boarding*, not each run: a run (`trip_id`, `service_date`) boarding at
+  one origin call and reaching several destination stops is one row, its
+  earliest arrival; two boardings of one run (a loop trip calling at the
+  origins twice, or a run calling at two of the origin stops) are two
+  rows, as single-id queries show them. So the result holds `limit` rows
+  whenever that many boardings exist. A row without a `trip_id` (an
+  anonymous NEW trip) is never merged, and an undated one
+  (`service_date=None`) merges only with its trip's other undated rows,
+  never with a dated one. An empty set asks for nothing; a query whose
+  sets give one pair answers exactly as the single-id query does.
 - **Realtime accessibility wins**: a row's `wheelchair_accessible` is what
   its `TripUpdate`'s `VehicleDescriptor` states, and the static value where
   it states none. It reads the same with or without `with_vehicles`; an
@@ -304,13 +335,21 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `form_factor`/`propulsion_type` and an alert's `type` are enums, as the
   GTFS-RT vocabularies are: a value newer than this library is `None`, and
   its field is named in the record's `unreadable_fields`, so `None` alone
-  means the document left the field out. An
+  means the document left the field out. So is a vehicle's
+  `available_until` when it is stated but names no instant. An
   alert has `applies_to(station_id=..., region_id=...)` (no stations or
   regions listed: the whole system) and `is_active(at)`, shaped like a
-  GTFS-RT alert's.
+  GTFS-RT alert's (a naive `at` raises `ValueError`).
 - **Static metadata accessors**: `transit.agencies`, `transit.feed_info`
   (publisher, version, validity dates — useful for staleness checks), and
   `get_headsigns_serving()` alongside the stop/route helpers.
+- **Lookups by id**: `transit.stops_by_id` and `transit.routes_by_id` map
+  every stop and route by id (the same records as `stops`/`routes`, in
+  their order), read-only and built once per dataset: they swap with it on
+  `refresh_static()`, so a map read before a refresh keeps describing the
+  old dataset. `await get_routes_serving_stops(stop_ids)` answers several
+  stops (a station's platforms) in one query: the routes with a scheduled
+  call at any of them, each once, by id.
 - **GTFS-Flex records**: `transit.flex_locations` (zones from
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop
@@ -376,7 +415,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `applies_to(stop_id="S", route_id="R")` is true for an alert on route R
   at stop S, and `applies_to(stop_id="S")` is not. The `agency_ids`,
   `route_ids`, ... lists only index the values named. `is_active(at)`
-  counts a period from its start up to, not including, its end. Text
+  counts a period from its start up to, not including, its end; a naive
+  `at` raises `ValueError`. Text
   fields pick English (`en-US` counts), else a translation without a
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
@@ -391,6 +431,29 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   the run a plain trip's trip_id names at the alert feed's time. A
   station's alerts reach its platforms. Every alert is kept whatever its
   period; `is_active(at)` says which apply now.
+- **Board alerts**: `get_alerts(stop_ids=..., route_ids=...)` returns only
+  the alerts for a board showing those stops and routes. The board shows
+  each scheduled call at its stops (of the given routes, when there are
+  any): a route -- its `route_type`, its agency (the route's `agency_id`,
+  else the feed's sole agency) and the call's `direction_id` -- at the stop
+  and at the stop's parent station. An alert applies when one of its
+  selectors matches one such call in full, since a selector's fields are
+  joined by AND: a route, direction and stop named together must meet in
+  one call the board shows (route A, direction 1, at stop S doesn't apply
+  where only A's direction 0 calls at S). Without `route_ids`, an alert
+  naming only a stop, only the agency, or both applies at each given stop,
+  one no route serves too. With `route_ids`, an alert naming only a given
+  stop applies, and a given route with no call at the stops keeps its
+  route-wide alerts (naming its route, type or agency, no direction) but
+  none naming a stop. An empty `route_ids` narrows nothing, as in
+  `ArrivalsQuery`, so `get_alerts(stop_ids=q.stop_ids,
+  route_ids=q.route_ids)` follows the board an `ArrivalsQuery` `q`
+  describes. Without `stop_ids` no stop is shown (the routes' calls
+  anywhere), so an alert naming a stop doesn't apply: give the board's
+  stops to see it. An empty `stop_ids` is a board with no stop: its
+  routes' alerts still apply, or with no `route_ids` only the agency's. A
+  trip selector never applies to a board (the rows' own `alerts` carry
+  those). Without either argument every alert is returned, as before.
 - **GBFS exposes what the documents carry**: the full station surface
   (`is_installed` alongside `is_renting`/`is_returning` — a station removed
   from the street is not "operational"; disabled counts, address, region,
@@ -404,6 +467,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is
   `None`). Plus `rental_uris` deep links and TTL-based document caching.
+- **Rentable vehicles**: `GbfsVehicle.available_until` (GBFS 2.3+) is the
+  time by which any rental of the vehicle must be over, in UTC; None means
+  available indefinitely. `GbfsVehicle.is_available(at)` says whether GBFS
+  lists the vehicle as rentable at the instant `at`: False when it is
+  reserved or disabled, or its `available_until` is at or before `at`;
+  None when either flag is unknown or `available_until` is stated but
+  unreadable (it may have passed); True otherwise. A naive `at` raises
+  `ValueError`. It reads the vehicle's own fields only: GBFS 3.0 keeps
+  `is_disabled` False for a vehicle unrentable only because the system is
+  closed, and a docked vehicle (`station_id` set) is also subject to its
+  station's `is_renting`; neither is weighed.
 - **`cache_dir` strongly recommended**: the static index is cached on disk
   keyed by feed, validated against the dataset ID, so restarts are instant and
   rebuilds only happen when the agency publishes a new dataset
@@ -421,6 +495,56 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   query (such a value elsewhere, or a file changed after it was opened) is
   `FeedParseError`; `purge_cache()` rebuilds it. Without a `cache_dir` the
   index is built in memory on every startup.
+- **Static downloads revalidate**: with a `cache_dir`, the validators
+  (`ETag`, `Last-Modified`) of the response that delivered a dataset are
+  kept beside its index, in `static.validators.json` in the feed's cache
+  directory, and count only for the dataset that index holds. A
+  direct-URL or public-catalog handle opening over a cached index (when a
+  `HEAD` names no cached dataset) sends a conditional GET with them, and
+  so does every `refresh_static()` of such a handle, with the served
+  index's validators (held in memory too, so a refresh revalidates
+  without a `cache_dir`). A `304` that identifies the kept copy (RFC 9111
+  section 4.3.4) opens the cached index, or keeps the served one, with
+  nothing downloaded or built, and updates the kept validators from its
+  own headers. Catalog handles (`get_transit_feed`) keep none: the
+  catalog's dataset id decides. A full download still happens when the
+  dataset's response offered no validator, was `no-store` or `Vary: *`,
+  or came through a redirect (validators belong to the URL that answered);
+  when the request fields its `Vary` names differ from the request that
+  got it (another `Accept`, `Host` or session header, a cookie, or
+  aiohttp's own `User-Agent` after an aiohttp or Python upgrade), or can't
+  be predicted (a session with client middlewares, trace configs or its
+  own request class, or `trust_env=True` without an `Authorization` set);
+  when the `304` identifies nothing (another validator, or none: it is
+  asked again without validators); and when the file is missing,
+  unreadable or names another dataset. This is revalidation, not
+  identification: a dataset is still named by a strong `ETag` or its
+  sha256.
+- **Opens, refreshes and purges are cancel-safe**: cancelling a handle
+  factory or `refresh_static()` stops the index build at its next
+  checkpoint (between files, and every few thousand rows), removes its
+  scratch file and closes anything a worker thread hands back; no
+  `on_progress` call arrives after the call has ended. `close()` during a
+  refresh stops it: it returns False and publishes nothing, as does a
+  refresh of a closed handle; a body read waiting on the source is aborted
+  at once, and no library error arriving after the close is raised. A
+  request still waiting for its response ends with the answer or the
+  request timeout first. A `purge_cache()` from any client in the process
+  waits for writes under the directories it deletes, and a build it
+  overtakes raises `StaticDataInterruptedError`. A purge doesn't abort a
+  body read already waiting on a stalled source (only `close()` does):
+  that read ends with data, and the refresh then raises
+  `StaticDataInterruptedError`, or at the client's read timeout with
+  `SourceConnectionError`. A purge doesn't wait for open handles either:
+  on POSIX they keep reading the deleted index until closed or refreshed;
+  on Windows deleting an open index fails and `purge_cache()` raises
+  `PermissionError`, so close a feed's handles before purging it there.
+  One narrow window remains: when an open or refresh is cancelled just as
+  a worker hands back its index, that index is closed on a thread of its
+  own, outside the purge coordination, so a purge at that moment may run
+  before the close. On POSIX that is harmless (the purge deletes, the
+  close closes); on Windows that purge can raise `PermissionError`, as for
+  any open handle. No filesystem call runs on the event loop.
 - **Pull, not push**: `TransitFeedHandle`/`GbfsFeedHandle` return snapshots on
   demand — there's no built-in polling loop or scheduler. Bring your own (e.g.
   Home Assistant's `DataUpdateCoordinator`).
@@ -450,14 +574,44 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   called with no argument) — call it on cleanup/removal of a configured feed.
   A `feed_id` that is not a bare child name of the cache directory raises
   `ValueError` instead of deleting anything, so an absolute path, a `..`
-  component, a symlinked entry, or a degenerate `""`/`"."` cannot take out
-  every feed's cache. Purging a feed with no cache directory is a no-op, so
-  repeated calls are idempotent.
+  component, a path separator, a symlinked entry, or a degenerate
+  `""`/`"."` cannot take out every feed's cache. `.public-catalog` is
+  reserved for the public export's copy, under any spelling a filesystem
+  takes for that name (another case, trailing dots or spaces, a Unicode
+  compatibility form, an NTFS short name): `purge_cache(feed_id)` refuses
+  it, `purge_cache()` deletes it with everything else. Purging a feed with
+  no cache directory is a no-op, so repeated calls are idempotent.
   `transit.close()` releases a handle's SQLite connection — call it when you
   are done with a handle; the client's `close()` does not do it for you. It
   is safe with queries in flight, cancelled ones included: a read already
   running on a worker thread finishes first, and any read asked for after
   `close()` raises `sqlite3.ProgrammingError`.
+- **Realtime sources**: a handle fetches only *live* realtime feeds: those
+  whose `status` is unset or `active` and that no redirect replaces (one
+  naming a `target_id`), with a `producer_url` and entity types.
+  Deprecated, inactive, development and future feeds, and redirected
+  ones, are left out of `rt_feeds`, `realtime_errors` and every query. A
+  status the library doesn't know reads as unset in the export, so such a
+  feed counts as live. Liveness is decided when the handle is built:
+  `refresh_static()` doesn't re-read the siblings, so make a new handle to
+  follow the catalog. `transit.realtime_layers` is the set of layers the
+  handle can fetch at all (a layer outside it is always schedule only);
+  `transit.api_key_layers` the ones an `api_key` would be sent to, whether
+  or not you gave one (empty for a direct-URL handle, which sends
+  `headers`). `takes_api_key(feed)` answers the same for one catalog or
+  export realtime feed, without a handle (and without the `feeds` extra):
+  False, too, when the feed names a key parameter or header a handle
+  refuses to send a key under. `await transit.refresh_realtime()` fetches
+  every layer now, through the handle's cache (a fresh source costs no
+  request, a feed serving several layers is fetched once), following
+  `skip_failed_realtime` as queries do (with it, a rejection of
+  credentials you sent still raises), and returns `realtime_errors`. A `close()` stops
+  it: no request goes out once the handle is closed, a request already
+  out isn't aborted but its result is neither recorded nor raised, and
+  `realtime_errors` is returned as it stood at the close.
+  `transit.realtime_source_errors` maps each fetched source's id (for
+  direct URLs, the URL) to its last error or `None`, so a failing layer
+  can be traced to its source.
 - **Producer authentication**: pass `api_key=` to `get_transit_feed()` (or
   `public_catalog.get_transit_feed()`); it is applied per the catalog's
   `authentication_type` (query parameter or header) —
@@ -472,6 +626,24 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **Zones are circles** (matching Home Assistant zone entities); GBFS vehicle
   filtering happens client-side because GBFS feeds are full-system dumps by
   design, with no server-side geo-query.
+- **Nearby stations**: `stations_near(zone, *, limit=None)` returns the
+  stations within a zone as `NearbyStation(station, stop_id, distance_m)`:
+  the `StationGroup` `stations_in` returns for that zone, its boarding stop
+  nearest the centre (ties by stop id) and that stop's great-circle
+  distance in metres, nearest first (ties by station id), cut to `limit`.
+  It, `stops_in` and `stations_in` read a grid of 0.05-degree cells built
+  with the snapshot, off the event loop, so they measure only the stops
+  around the zone (every stop when the zone holds a pole or spans more
+  cells than hold a stop). `great_circle_m`
+  and `in_circle` are exported for your own distances, and
+  `Circle.bounding_boxes()` gives the boxes (one, or two split at the
+  antimeridian; none for a circle that holds no point) for the catalog's
+  `dataset_latitudes`/`dataset_longitudes` filters. To find every feed
+  whose box meets a zone, query each box with both
+  `bounding_filter_method` values, `partially_enclosed` and
+  `completely_enclosed`, and merge the results: upstream,
+  `partially_enclosed` leaves out a feed whose box lies inside the query
+  box, and `completely_enclosed` one crossing its edge.
 - **Timestamps are tz-aware UTC** throughout the feeds layer.
 
 ## What this does not expose

@@ -70,3 +70,27 @@ The suite combines example-based, property-based, and conformance testing:
   against Google's canonical GTFS sample feed — the feed the rest of the GTFS
   ecosystem validates against — with hand-computed expected schedules,
   frequency repetitions, and calendar exceptions pinned from the raw CSVs.
+
+## Library internals in consumers' tests
+
+Consumers sometimes patch the library's internals in their own tests.
+None of these are API, and each can change in any release; as of 0.10.0:
+
+- `feeds.static_index.StaticIndex.build(zip_path, db_target, dataset_id,
+  timezone_name, progress=None, *, cancelled=None)` runs on a worker
+  thread, in one step with the snapshot read. A replacement must accept
+  and pass on keyword arguments (`**kwargs`), and should call
+  `cancelled()` if it blocks.
+- A cached static index's HTTP validators are kept beside it in
+  `static.validators.json`, not in the index. An index copied into a
+  cache directory without that file has nothing to revalidate with: its
+  next GET is unconditional, never answered by a `304`.
+- The public export's cache holds a private wrapper, not
+  `feeds._catalog_csv.CatalogRows`. Script the export instead: serve a
+  CSV from your test server and pass its URL as `public_catalog_url=`
+  (`tests/feeds/public_catalog_data.py` shows the columns).
+- `feeds._freshness.FreshnessCache(clock=...)` takes its monotonic clock as its first
+  argument; the default is `time.monotonic`.
+- `PublicCatalog._schedule(delay, callback)` is how the export's expiry
+  timer is scheduled (`loop.call_later`); the library's own tests replace
+  it to run timers by hand.

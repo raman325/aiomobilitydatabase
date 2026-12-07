@@ -160,9 +160,25 @@ Notes on direct mode:
   catalog dataset IDs (a `HEAD` reporting the same one skips the
   download); a weak `ETag`, a `Last-Modified` (never exact) or none at all
   falls back to hashing the downloaded bytes, so `refresh_static()` still
-  only rebuilds on real changes. Only a `200` or `203` is a dataset. The cache key is
+  only rebuilds on real changes. Whatever validators the dataset's
+  response carried are kept (with a `cache_dir`, in
+  `static.validators.json` beside the index), and the next open over the
+  cache, or the next `refresh_static()`, asks with them: a `304` that
+  identifies the kept copy opens it with nothing downloaded. That is
+  revalidation of the copy you hold, not identification -- only a strong
+  `ETag` or the bytes' hash names a dataset (see
+  [How it works](behavior.md) for when a full download still happens).
+  Only a `200` or `203` is a dataset; a `401` or `403` to the download is a
+  `SourceAuthenticationError` (the `HEAD` ignores its status: a refused
+  `HEAD` only means no `ETag`, and the GET then raises). The cache key is
   derived from the static URL (`url-<hash>`, exposed as
   `transit.static_feed_id` and accepted by `purge_cache()`), and
   `transit.static_dataset` is `None` (there is no catalog metadata).
 - Accessing `client.catalog` (or any catalog-backed method) on a tokenless
   client raises `MobilityDatabaseError`.
+- `feed_url_problem(url)` runs the check every feed URL passes before a
+  request (an http(s) URL that parses, with a host, and credentials Basic
+  auth can carry) and returns why it would be refused, or None: for
+  validating a URL in a config flow before making a handle. The reason
+  never contains the URL. It, `takes_api_key`, `great_circle_m` and
+  `in_circle` work without the `feeds` extra.

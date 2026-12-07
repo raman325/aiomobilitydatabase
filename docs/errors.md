@@ -15,9 +15,26 @@ each define their own subtree beneath it, so you can catch broadly
 | `MobilityDatabaseApiError` | catalog | Any other 4xx/5xx (carries `.status` and `.body`) |
 | `MobilityFeedsError` | feeds | Base class for all feeds errors (subclasses `MobilityDatabaseError`) |
 | `SourceConnectionError` | feeds | Producer/GBFS endpoint or public catalog export unreachable or errored (`.status` when HTTP, `.url`) |
-| `SourceAuthenticationError` | feeds | Producer answered 401/403 (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or URL credentials) |
+| `SourceAuthenticationError` | feeds | A producer, GBFS endpoint or the public catalog export's host answered 401/403 -- to a realtime fetch, a static download (open or `refresh_static()`), a GBFS document or the export (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or credentials in a URL you passed). Not a `SourceConnectionError` |
 | `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
-| `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset (or, rarely and passingly, concurrent builds of another dataset kept replacing its index: retry later) |
+| `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
+| `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process, or its handle closed), or concurrent builds of another dataset kept replacing its index. Retry |
+| `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
+
+**Lasting or passing.** From the catalog and the public catalog,
+`MobilityDatabaseNotFoundError` and `StaticDataUnavailableError` last until
+the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
+`StaticDataUnavailableError`), `SourceConnectionError` and
+`MobilityDatabaseRateLimitError` pass.
+
+**Cache I/O is raised as it is.** With a `cache_dir`, a filesystem or SQLite
+failure the library can't treat as a cache miss -- a directory it can't
+create or write, a full disk -- raises `OSError` or `sqlite3.Error`
+unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`; a
+read after `close()` raises `sqlite3.ProgrammingError`. A damaged cached
+index is a miss and is rebuilt; damage a query meets later is
+`FeedParseError`. The public export's disk copy and a static index's kept
+HTTP validators are best effort: failing to write them raises nothing.
 
 The GBFS and GTFS-RT parse paths are **total** with respect to this table:
 any producer document, however malformed, either returns a typed result or
@@ -27,7 +44,11 @@ client: a `200` or `203` whose body isn't the documented JSON -- including a
 value of the wrong JSON type, which is refused rather than converted -- is a
 `MobilityDatabaseConnectionError`. The deliberate exceptions are caller
 mistakes rather than feed problems, and raise builtins: `purge_cache()`
-raises `ValueError` for a `feed_id` it will not accept (see [How it works](behavior.md)), and a
+raises `ValueError` for a `feed_id` it will not accept (see [How it works](behavior.md));
+`ServiceAlert.is_active(at)`, `GbfsAlert.is_active(at)` and
+`GbfsVehicle.is_available(at)` raise `ValueError` for a naive `at` (no
+timezone: it names no instant), as the transit queries do for a naive
+`start` or `end`; and a
 catalog method raises `ValueError` for an id of `""`, `"."` or `".."`, which
 no URL can carry as one path segment (`TypeError` for an id that isn't a
 `str`), or for a query value or `license_url` holding a lone surrogate (no
@@ -74,7 +95,9 @@ and the first two the HTTP status on `.status`.
 `SourceAuthenticationError.credentials_sent` is whether the request the
 producer rejected carried your credentials -- the `api_key`, any `headers=`
 (the library can't tell which are credentials), or credentials in a URL you
-passed -- rather than a redirect having left them behind (see below); it is
+passed (not one taken from the catalog's, the export's or a producer's
+data, such as a `hosted_url` or a GBFS endpoint URL) -- rather than a
+redirect having left them behind (see below); it is
 what `skip_failed_realtime` decides by (see [How it works](behavior.md)). Every redirect is followed by the library, each target checked
 like the first URL (a `Location` with a scheme of its own is taken as
 written, RFC 3986 section 5.2.2, so `http:///x` names no host rather than
@@ -84,6 +107,8 @@ feed data, not anything sent or received over HTTP.)
 
 Note the two independent auth flows: a `MobilityDatabaseAuthenticationError`
 means your **catalog refresh token** is invalid; a `SourceAuthenticationError`
-means the **producer** rejected the feed-specific `api_key` you passed to
-`get_transit_feed()`. They fail independently and are never confused for one
+means a **producer** refused a request -- a realtime fetch, a static
+download, a GBFS document or the public export -- whether or not it carried
+the `api_key`, `headers` or URL credentials you gave (`credentials_sent`
+says which). They fail independently and are never confused for one
 another.
