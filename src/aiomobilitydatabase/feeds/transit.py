@@ -2722,11 +2722,12 @@ class TransitFeedHandle:
 
     @property
     def rt_feeds(self) -> tuple[GtfsRtFeed, ...]:
-        """GTFS-RT sources this handle fetches.
+        """The live GTFS-RT siblings of this handle's feed.
 
-        Catalog API records, records converted from the public export (whose
-        ``seasonal`` is always False: the export does not carry it), or
-        feeds synthesized from caller URLs.
+        Those with a ``producer_url`` and entity types are fetched (see
+        :attr:`realtime_layers`). Catalog API records, records converted
+        from the public export (whose ``seasonal`` is always False: the
+        export does not carry it), or feeds synthesized from caller URLs.
 
         Only live siblings: every factory leaves out one the catalog marks
         deprecated, inactive, in development or future, or redirects to a
@@ -3626,13 +3627,23 @@ class TransitFeedHandle:
         Once ``closing`` is set (:meth:`refresh_realtime` passes the
         handle's), the call stops: no further request goes out, and
         nothing is recorded or raised, a fetch that ends after the close
-        included.
+        included; a source of the layer that failed before the close is
+        recorded for the layer too, as :attr:`realtime_source_errors`
+        already holds it.
         """
         messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
+
+        def stopped() -> list[gtfs_realtime_pb2.FeedMessage]:
+            # A failure recorded for a source before the close stands for
+            # its layer too, so the two records agree.
+            if error is not None and entity_type in self._realtime_errors:
+                self._realtime_errors[entity_type] = error
+            return messages
+
         for feed in self._rt_feeds_for(entity_type):
             if closing is not None and closing.is_set():
-                return messages
+                return stopped()
             source = feed.source_info
             # _rt_feeds_for yields only fetched siblings: each has a URL.
             assert source is not None and source.producer_url
@@ -3649,7 +3660,7 @@ class TransitFeedHandle:
                 # Closed while the request was out: whatever it brought
                 # (a failure because the client closed after the handle,
                 # say) is no longer the caller's concern.
-                return messages
+                return stopped()
             if not isinstance(outcome, MobilityFeedsError):
                 self._record_source(feed, None)
                 messages.append(outcome)
@@ -5319,6 +5330,9 @@ class TransitFeedHandle:
         for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
             if isinstance(ids, str):
                 raise TypeError(f"{name} must be a sequence of ids, not a str")
+        if EntityType.SERVICE_ALERTS not in self._realtime_errors:
+            # No source of alerts: no board's scope is worth reading.
+            return []
         stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
         routes = tuple(dict.fromkeys(route_ids)) if route_ids else None
         scope = None
@@ -5679,8 +5693,8 @@ class TransitFeedHandle:
             [group.id for group in groups],
             sorted(near),
         )
-        routes = {route.id: route for route in self._routes}
-        stops = {stop.id: stop for stop in self._stops}
+        routes = self._snapshot.routes_by_id
+        stops = self._snapshot.stops_by_id
         wanted = set(route_ids) if route_ids else None
         # Each place the row names, whichever one matched.
         by_location = {location.id: location for location in flex.locations}

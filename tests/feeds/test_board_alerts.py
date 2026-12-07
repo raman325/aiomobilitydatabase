@@ -139,6 +139,28 @@ async def test_a_single_string_is_refused_before_any_request(
     assert len(mock_api.requests) == requests
 
 
+async def test_without_an_alerts_layer_no_board_is_read(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        try:
+
+            def unread(*_args: object, **_kwargs: object) -> object:
+                raise AssertionError("the board's calls were read")
+
+            monkeypatch.setattr(handle._index, "route_calls", unread)
+            assert await handle.get_alerts(stop_ids=["S1"], route_ids=["R1"]) == []
+            with pytest.raises(TypeError, match="stop_ids"):
+                await handle.get_alerts(stop_ids="S1")  # type: ignore[arg-type]
+        finally:
+            handle.close()
+
+
 # Two agencies (no sole agency): R is A's bus, with direction 0 at S0 and
 # both directions at S1; Q is B's tram, with direction 0 and a trip without
 # direction_id at S1 only.

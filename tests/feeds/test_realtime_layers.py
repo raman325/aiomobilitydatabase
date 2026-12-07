@@ -375,3 +375,44 @@ async def test_a_close_while_refresh_realtime_waits_for_a_query_s_fetch_sends_no
             assert client._session is None  # no session opened after the close
     finally:
         await client.close()
+
+
+async def test_a_close_mid_layer_keeps_the_layer_s_earlier_failure_recorded(
+    mock_api: MockApi,
+) -> None:
+    """A source that failed before the close is in realtime_source_errors;
+    its layer's realtime_errors entry agrees."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)
+
+    second = "/rt/second.pb"
+    async with MobilityFeedsClient() as client:
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+        mock_api.get(
+            STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+        )
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(TU_PATH), mock_api.url(second)],
+            skip_failed_realtime=True,
+        )
+        mock_api.get(TU_PATH, status=500)
+        mock_api.get(second, respond=respond)
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        handle.close()
+        release.set()
+        async with asyncio.timeout(10):
+            errors = await refresh
+        failed = handle.realtime_source_errors[mock_api.url(TU_PATH)]
+        assert isinstance(failed, SourceConnectionError)
+        assert handle.realtime_source_errors[mock_api.url(second)] is None
+        layer = errors[EntityType.TRIP_UPDATES]
+        assert isinstance(layer, SourceConnectionError)
+        assert layer.args == failed.args
