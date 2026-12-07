@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
@@ -141,19 +142,43 @@ def _boxes(draw: st.DrawFn) -> BoundingBox:
     return _box(south, north, west, east)
 
 
-def _sampled_minimum(zone: Circle, box: BoundingBox) -> float:
-    """The least distance to the box's sampled boundary (and 0 inside)."""
+def _edge_minimum(distance: Callable[[float], float], low: float, high: float) -> float:
+    """The least distance along one edge: a dense sample, then refined.
+
+    Along an edge (a meridian's arc or a parallel's) the distance has at
+    most one interior minimum, so the least of the sample and its two
+    neighbours bracket it, and a golden-section search there finds it.
+    """
+    steps = 400
+    samples = [low + (high - low) * i / steps for i in range(steps + 1)]
+    best = min(range(steps + 1), key=lambda i: distance(samples[i]))
+    a, b = samples[max(best - 1, 0)], samples[min(best + 1, steps)]
+    ratio = (math.sqrt(5) - 1) / 2
+    for _ in range(80):
+        c, d = b - ratio * (b - a), a + ratio * (b - a)
+        if distance(c) < distance(d):
+            b = d
+        else:
+            a = c
+    return min(distance(samples[best]), distance((a + b) / 2))
+
+
+def _reference_distance(zone: Circle, box: BoundingBox) -> float:
+    """The least distance to the box: 0 inside, else to its nearest edge."""
     south, north = box.minimum_latitude or 0.0, box.maximum_latitude or 0.0
     west, east = box.minimum_longitude or 0.0, box.maximum_longitude or 0.0
     if south <= zone.latitude <= north and west <= zone.longitude <= east:
         return 0.0
-    steps = 400
-    points = []
-    for i in range(steps + 1):
-        lat = south + (north - south) * i / steps
-        lon = west + (east - west) * i / steps
-        points += [(lat, west), (lat, east), (south, lon), (north, lon)]
-    return min(great_circle_m(zone.latitude, zone.longitude, *p) for p in points)
+
+    def at(lat: float, lon: float) -> float:
+        return great_circle_m(zone.latitude, zone.longitude, lat, lon)
+
+    return min(
+        _edge_minimum(lambda lat: at(lat, west), south, north),
+        _edge_minimum(lambda lat: at(lat, east), south, north),
+        _edge_minimum(lambda lon: at(south, lon), west, east),
+        _edge_minimum(lambda lon: at(north, lon), west, east),
+    )
 
 
 @given(latitude=_LATITUDES, longitude=_LONGITUDES, box=_boxes())
@@ -164,17 +189,7 @@ def test_the_distance_is_the_least_to_any_point_of_the_box(
     zone = Circle(latitude, longitude, 0.0)
     got = distance_to_box_m(zone, box)
     assert got is not None
-    sampled = _sampled_minimum(zone, box)
-    # Never more than any point's distance; never less than the sample's
-    # least by more than the sample's spacing (a 1/400 step of an edge).
-    assert got <= sampled + 1e-3
-    span_m = great_circle_m(
-        box.minimum_latitude or 0.0,
-        box.minimum_longitude or 0.0,
-        box.maximum_latitude or 0.0,
-        box.maximum_longitude or 0.0,
-    )
-    assert got >= sampled - span_m / 400 - math.pi * 6_371_000 / 400 - 1e-3
+    assert abs(got - _reference_distance(zone, box)) < 1e-3
 
 
 # -- Membership and order ----------------------------------------------------------

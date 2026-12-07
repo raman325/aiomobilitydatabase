@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -10,6 +11,10 @@ from aiohttp import web
 
 from aiomobilitydatabase import client as client_module
 from aiomobilitydatabase.client import MobilityDatabaseClient
+from aiomobilitydatabase.exceptions import (
+    MobilityDatabaseAuthenticationError,
+    MobilityDatabaseConnectionError,
+)
 from aiomobilitydatabase.feeds import Circle
 from aiomobilitydatabase.feeds._bounds import Box, matches
 from aiomobilitydatabase.models import BoundingBox, BoundingFilterMethod
@@ -394,10 +399,11 @@ async def test_gbfs_reads_every_system_and_tests_each_box(
 async def test_a_short_gbfs_page_is_not_the_last(
     mock_api: MockApi, client: MobilityDatabaseClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The GBFS list may apply ``limit`` to rows joined with each system's
-    versions, so a page can hold fewer systems than asked with more to
-    come: only an empty page ends the list. A system split across two
-    pages is one system."""
+    """Upstream counts feeds per page as of mobility-feed-api v1.16.16; an
+    older deployment applied ``limit`` to rows joined with each system's
+    versions, so a page could hold fewer systems than asked with more to
+    come. As a hedge, only an empty page ends the list, and a system split
+    across two pages is one system."""
     monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 3)
     zone = Circle(0.0, 0.0, 10_000.0)
     _token(mock_api)
@@ -433,3 +439,68 @@ async def test_gbfs_across_the_antimeridian_and_around_a_pole(
     assert _ids(await client.get_gbfs_feeds_in(Circle(89.9, 0.0, 50_000.0))) == [
         "gbfs-3"
     ]
+
+
+# -- Paging that goes wrong ----------------------------------------------------------
+
+
+_PAGED: dict[str, tuple[str, str, Callable[..., dict[str, Any]]]] = {
+    "GTFS": ("get_gtfs_feeds_in", GTFS_PATH, gtfs),
+    "GBFS": ("get_gbfs_feeds_in", GBFS_PATH, gbfs),
+}
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Each page the same full one: a page that adds no feed would only
+    repeat, so the paging stops with an error after the second."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    page = [make("feed-1", _box(-1, 1, -1, 1)), make("feed-2", _box(-1, 1, -1, 1))]
+    for _ in range(5):
+        mock_api.get(path, payload=page)
+    with pytest.raises(
+        MobilityDatabaseConnectionError,
+        match=rf"^API repeated a page of {kind} feeds$",
+    ):
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_an_error_partway_is_raised_as_the_list_raises_it(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """A 401 on page 2, after the token is refreshed: what get_gtfs_feeds
+    or get_gbfs_feeds raises for it, and no feed from page 1."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    page = [make("feed-1", _box(-1, 1, -1, 1)), make("feed-2", _box(-1, 1, -1, 1))]
+    mock_api.get(path, payload=page)
+    mock_api.get(path, status=401, body="no")
+    _token(mock_api)
+    mock_api.get(path, status=401, body="no")
+    with pytest.raises(MobilityDatabaseAuthenticationError) as raised:
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert type(raised.value) is MobilityDatabaseAuthenticationError
+    assert raised.value.status == 401
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "2"]
+
+
+async def test_gbfs_systems_without_boxes_are_in_no_zone(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    _token(mock_api)
+    serve_gbfs(mock_api, [[gbfs("gbfs-a", None), gbfs("gbfs-b", None)]])
+    assert await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0)) == []
+    assert _sent(mock_api, GBFS_PATH) == [_gbfs_query(0), _gbfs_query(500)]

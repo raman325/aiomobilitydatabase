@@ -196,3 +196,32 @@ async def test_both_clients_agree_on_gbfs(
     from_export = _ids(await public.get_gbfs_feeds_in(zone))
     assert from_api == from_export
     assert from_export or not zone.bounding_boxes()
+
+
+@pytest.mark.parametrize(
+    ("method", "template", "other"),
+    [
+        ("get_gtfs_feeds_in", GTFS_ROW, GBFS_ROW),
+        ("get_gbfs_feeds_in", GBFS_ROW, GTFS_ROW),
+    ],
+)
+async def test_a_box_of_zero_width_or_height_is_what_it_covers(
+    mock_api: MockApi,
+    public: PublicCatalog,
+    method: str,
+    template: dict[str, str],
+    other: dict[str, str],
+) -> None:
+    """A known difference from the API (see the public catalog's
+    differences): here a degenerate box is the segment or point it covers,
+    where the API's answer for one depends on its GEOS version, so only
+    the export's answer is asserted."""
+    serve(
+        mock_api,
+        other,
+        _row(template, "line", (-0.05, 0.05, 0.0, 0.0)),  # through the centre
+        _row(template, "point", (0.01, 0.01, 0.01, 0.01)),  # 1.6 km
+        _row(template, "far-line", (1.0, 2.0, 3.0, 3.0)),
+    )
+    zone = Circle(0.0, 0.0, 10_000.0)
+    assert _ids(await getattr(public, method)(zone)) == ["line", "point"]

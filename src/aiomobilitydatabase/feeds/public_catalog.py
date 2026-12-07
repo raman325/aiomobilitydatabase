@@ -107,10 +107,11 @@ class PublicCatalog:
       bounding box (the API has no such filter) with no ``system_id`` or
       ``version`` filter.
     - Results are ordered by provider, then id, by code point (the API's
-      GTFS list sorts by its database's collation; its GTFS Realtime and
-      GBFS lists set no order), so a ``limit``/``offset`` page can hold
-      other feeds. An RT feed's ``entity_types`` and ``feed_references``
-      are in the export's order (see :class:`~.models.PublicGtfsRtFeed`).
+      GTFS and GBFS lists sort by provider, then id, in its database's
+      collation; its GTFS Realtime list sets no order), so a
+      ``limit``/``offset`` page can hold other feeds. An RT feed's
+      ``entity_types`` and ``feed_references`` are in the export's order
+      (see :class:`~.models.PublicGtfsRtFeed`).
     - The bounding filters test the feed's bounding box; the API's GTFS
       filter matches a feed when any of its datasets' boxes (past ones too)
       passes. A box of zero width or height (a single-stop feed, or a query
@@ -118,9 +119,10 @@ class PublicCatalog:
       on its GEOS version (see :mod:`._bounds`).
     - The export holds published feeds only: the API's GBFS list doesn't
       filter on publication, and its get-by-id endpoints may return an
-      unpublished feed to some accounts. The API's GBFS list applies
+      unpublished feed to some accounts. The API's GBFS list counts feeds
+      per page as of mobility-feed-api v1.16.16; before, it applied
       ``limit`` to its rows joined with each system's versions and
-      endpoints, so its pages can hold fewer feeds; here a page holds
+      endpoints, so a page could hold fewer feeds. Here a page holds
       ``limit`` feeds.
     - ``provider`` and ``producer_url`` match as the API's ``ILIKE`` (see
       :func:`_ilike`), comparing case by Python's ``str.lower`` where
@@ -671,7 +673,9 @@ class PublicCatalog:
 
         As :meth:`MobilityDatabaseClient.get_gtfs_feeds_in`, from the
         export's rows (the same test on the same boxes, so the same answer
-        for the same data): exact, nearest first, then by id; a feed with no
+        for the same data, except where the class's differences apply:
+        unpublished GBFS systems; boxes of zero width or height): exact,
+        nearest first, then by id; a feed with no
         bounding box is in no zone, and a zone that holds no point gives
         ``[]`` without reading the export.
         """

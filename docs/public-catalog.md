@@ -38,7 +38,9 @@ ETag, else a sha256), cached under the catalog feed id, and
 whose bounding box meets a `Circle`, nearest first, then by id: the catalog
 client's methods of the same names (see [Catalog client](catalog.md)),
 testing the export's boxes the same way, so both give the same answer for
-the same data. A feed without a bounding box is in no zone. As
+the same data, except where the differences below apply (unpublished GBFS
+systems; boxes of zero width or height). A feed without a bounding box is
+in no zone. As
 `get_gbfs_feeds`, `get_gbfs_feeds_in` raises `FeedParseError` when the
 export carries no GBFS feeds at all.
 
@@ -81,9 +83,10 @@ Filters are the API's, with these differences:
 - **No location filters**; `get_gbfs_feeds` filters on each system's
   bounding box (the API has no such filter) and has no `system_id` or
   `version` filter.
-- **Ordering**: by provider, then id, by code point; the API's GTFS list uses
-  its database's collation and its GTFS Realtime and GBFS lists set no order,
-  so a `limit`/`offset` page can hold different feeds. Within a feed, the
+- **Ordering**: by provider, then id, by code point; the API's GTFS and GBFS
+  lists sort by provider, then id, in its database's collation, and its GTFS
+  Realtime list sets no order, so a `limit`/`offset` page can hold different
+  feeds. Within a feed, the
   export sorts `entity_types` and puts active `feed_references` first, where
   the API keeps its database's order.
 - **Bounding filters** test each feed's bounding box, where the API's GTFS
@@ -92,8 +95,9 @@ Filters are the API's, with these differences:
   too: the API's answer depends on its GEOS version.
 - **Published feeds only**: the API's GBFS list doesn't filter on
   publication, and its get-by-id endpoints may return an unpublished feed to
-  some accounts. Its GBFS list also applies `limit` to rows joined with each
-  system's versions, so its pages can hold fewer feeds than `limit`.
+  some accounts. Its GBFS list counts feeds per page since mobility-feed-api
+  v1.16.16; before, it applied `limit` to rows joined with each system's
+  versions, so a page could hold fewer feeds than `limit`.
 - **Text filters**: `provider` and `producer_url` match as the API's `ILIKE`,
   comparing case with Python's `str.lower` where Postgres uses its locale's
   `lower()`. As in the API, only the GTFS Realtime list strips them (empty:
