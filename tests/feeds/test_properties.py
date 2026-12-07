@@ -1967,6 +1967,12 @@ def _random_gtfs_zip(draw: st.DrawFn) -> bytes:
 # "examples" can be below max_examples.
 _DEPARTURES_VACUITY = {"examples": 0, "nonempty": 0}
 _TRIPS_VACUITY = {"examples": 0, "nonempty": 0}
+# The draws of both properties, and of their guards' measured runs: one
+# definition, so a guard always measures the strategies its property uses.
+_GENERATED_FEED_DRAWS: dict[str, st.SearchStrategy[object]] = {
+    "zip_bytes": _random_gtfs_zip(),
+    "data": st.data(),
+}
 
 
 def _measured_tally(
@@ -1974,15 +1980,16 @@ def _measured_tally(
 ) -> dict[str, int]:
     """Return ``tally`` as a derandomized run of ``property_test`` fills it.
 
-    The property's body (its ``inner_test``) under the same strategies,
-    with fixed draws and no example database.
+    The property's body (its ``inner_test``) under the same strategies
+    (:data:`_GENERATED_FEED_DRAWS`, which the property is given), with
+    fixed draws and no example database.
     """
     tally.update(examples=0, nonempty=0)
     inner = property_test.hypothesis.inner_test  # type: ignore[attr-defined]
 
-    def body(zip_bytes: bytes, data: st.DataObject) -> None:
+    def body(**drawn: object) -> None:
         # A plain function: the inner test carries the property's settings.
-        inner(zip_bytes=zip_bytes, data=data)
+        inner(**drawn)
 
     measured = settings(
         max_examples=25,
@@ -1990,7 +1997,7 @@ def _measured_tally(
         derandomize=True,
         database=None,
         suppress_health_check=[HealthCheck.too_slow],
-    )(given(zip_bytes=_random_gtfs_zip(), data=st.data())(body))
+    )(given(**_GENERATED_FEED_DRAWS)(body))
     measured()
     return tally
 
@@ -2005,7 +2012,7 @@ _GEN_PROBE_NOWS = (
 )
 
 
-@given(zip_bytes=_random_gtfs_zip(), data=st.data())
+@given(**_GENERATED_FEED_DRAWS)
 @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_upcoming_departures_deterministic(
     zip_bytes: bytes, data: st.DataObject
@@ -2095,7 +2102,7 @@ def test_upcoming_departures_nonvacuity_rate() -> None:
     assert tally["nonempty"] >= max(3, examples // 5)
 
 
-@given(zip_bytes=_random_gtfs_zip(), data=st.data())
+@given(**_GENERATED_FEED_DRAWS)
 @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_upcoming_trips_invariants(zip_bytes: bytes, data: st.DataObject) -> None:
     """Over messy generated feeds: identical origin→destination queries are
