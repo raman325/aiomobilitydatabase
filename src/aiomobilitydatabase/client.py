@@ -515,16 +515,19 @@ def _version_key(version: GbfsVersion) -> tuple[str | None, GbfsVersionSource | 
 
 
 def _rows(feed: BasicFeed) -> set[object]:
-    """Return the catalog rows ``feed`` stands for on a page.
+    """Return the catalog rows ``feed`` stands for on a page, to tell progress.
 
     One, or a GBFS system's one per version (see :func:`_version_key`): an
     older deployment applies ``limit`` to systems joined with their
-    versions.
+    versions. A feed without an id stands for none: nothing tells it from a
+    feed read before once a field of it changes (a timestamp, a list's
+    order), so it can't show a page is new.
     """
-    key = _key(feed)
+    if feed.id is None:
+        return set()
     if isinstance(feed, GbfsFeed) and feed.versions:
-        return {(key, _version_key(version)) for version in feed.versions}
-    return {key}
+        return {(feed.id, _version_key(version)) for version in feed.versions}
+    return {feed.id}
 
 
 def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> None:
@@ -581,7 +584,8 @@ class _Paging:
     but loads each system's versions in full, so a system split across two
     pages comes whole on both, and the tail page adds nothing -- an empty
     page or new systems follow it. A page adding a row starts the count
-    again.
+    again. Only a feed with an id adds a row: a page of feeds without ids
+    counts as a repeat, as nothing in it shows it is new.
     """
 
     def __init__(self, kind: str) -> None:
@@ -597,6 +601,8 @@ class _Paging:
             if self._idle == _IDLE_PAGES[self._kind]:
                 raise MobilityDatabaseConnectionError(
                     f"API repeated a page of {self._kind} feeds"
+                    if rows
+                    else f"API gave a page of {self._kind} feeds without ids to page by"
                 )
             return
         self._idle = 0
@@ -895,9 +901,11 @@ class MobilityDatabaseClient:
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
         request at a time; a feed found more than once is one feed. A full
-        page adding nothing to the feeds its query has given (a server
+        page adding no feed id to those its query has given (a server
         ignoring ``offset`` repeats its first page, in any order) raises
-        :class:`MobilityDatabaseConnectionError` rather than reading on;
+        :class:`MobilityDatabaseConnectionError` rather than reading on --
+        feeds without an id are kept, but nothing tells them from feeds
+        read before, so a page of only those raises too;
         an error from a page is raised as
         :meth:`get_gtfs_feeds` raises it.
         """
@@ -1026,11 +1034,13 @@ class MobilityDatabaseClient:
         be the last and a system split across two pages is one system, with
         the versions of both (a version is its name and source; one on both
         pages is as the later page has it). Two pages in a row adding no
-        system or version to those read (a server ignoring ``offset``
-        repeats its first page, in any order, whatever timestamps change)
-        raise :class:`MobilityDatabaseConnectionError` rather than reading
-        on -- one is allowed, as a split system's tail page may repeat all
-        its versions; an error from a page is raised as
+        system id or version of one to those read (a server ignoring
+        ``offset`` repeats its first page, in any order, whatever
+        timestamps change) raise :class:`MobilityDatabaseConnectionError`
+        rather than reading on -- one is allowed, as a split system's tail
+        page may repeat all its versions; systems without an id are kept,
+        but nothing tells them from systems read before, so they add
+        nothing; an error from a page is raised as
         :meth:`get_gbfs_feeds` raises it.
         """
         if not zone.bounding_boxes():

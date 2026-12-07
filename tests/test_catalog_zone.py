@@ -497,7 +497,73 @@ async def test_a_repeated_page_without_ids_is_an_error_too(
         mock_api.get(path, payload=page)
     with pytest.raises(MobilityDatabaseConnectionError):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == _REPEAT_OFFSETS[kind]
+    assert [q["offset"] for q in _sent(mock_api, path)] == _IDLESS_OFFSETS[kind]
+
+
+# The offsets read before a page of feeds without ids raises: nothing in it
+# can show progress, so it counts as a repeat from the first page on.
+_IDLESS_OFFSETS = {"GTFS": ["0"], "GBFS": ["0", "2"]}
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_a_repeat_without_ids_whose_values_change_is_an_error_too(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Feeds without an id can't be told apart from new ones once a field
+    changes (a ``created_at``, a dataset's ``downloaded_at``), or their
+    lists come in another order: a server ignoring ``offset`` that repeats
+    them so is an error, not a loop."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    for turn in range(5):
+        page = [make("feed-1", _box(-1, 1, -1, 1)), make("feed-2", _box(-1, 1, -1, 1))]
+        for feed in page:
+            feed.pop("id")
+            feed["created_at"] = f"2026-01-0{turn + 1}T00:00:00Z"
+            feed["locations"] = [
+                *feed["locations"],
+                {"country_code": "CA", "country": "Canada"},
+            ][:: 1 if turn % 2 == 0 else -1]
+            if kind == "GTFS":
+                stamp = f"2026-02-0{turn + 1}T00:00:00Z"
+                feed["latest_dataset"]["downloaded_at"] = stamp
+        mock_api.get(path, payload=page)
+    with pytest.raises(
+        MobilityDatabaseConnectionError,
+        match=rf"^API gave a page of {kind} feeds without ids to page by$",
+    ):
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert [q["offset"] for q in _sent(mock_api, path)] == _IDLESS_OFFSETS[kind]
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_a_page_adding_a_feed_with_an_id_is_progress_beside_id_less_ones(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Only a feed with an id shows a page is new; feeds without one ride
+    along and are kept."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    loose = make("loose", box)
+    loose.pop("id")
+    loose["provider"] = "No id"
+    mock_api.get(path, payload=[make("feed-1", box), loose])
+    mock_api.get(path, payload=[make("feed-2", box), loose])
+    mock_api.get(path, payload=[] if kind == "GBFS" else [make("feed-3", box)])
+    if kind == "GTFS":
+        for _ in range(3):  # the completely-enclosed pass reads nothing
+            mock_api.get(path, payload=[])
+    feeds = await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert {feed.id for feed in feeds} >= {"feed-1", "feed-2", None}
 
 
 def _versioned(feed: dict[str, Any], *versions: str) -> dict[str, Any]:
