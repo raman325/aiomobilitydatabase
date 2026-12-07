@@ -71,12 +71,15 @@ from .models import (
     SortOrder,
 )
 
-# The API's paging bounds (mobility-feed-api, feeds_api.py: ``limit`` is
-# ``Query(N, ge=0, le=N)``, ``offset`` ``ge=0``): each endpoint's default
-# limit is also its largest.
+# The API's paging bounds (mobility-feed-api's OpenAPI spec,
+# docs/DatabaseCatalogAPI.yaml: each list's ``limit`` has ``minimum: 0``,
+# ``maximum: N`` and ``default: N``, ``offset`` ``minimum: 0``; the server
+# generated from it, feeds_api.py, takes ``limit`` as ``Query(N, ge=0,
+# le=N)``): each endpoint's default limit is also its largest.
 _GTFS_FEEDS_MAX_LIMIT = 2500
 _GTFS_RT_FEEDS_MAX_LIMIT = 1000
 _GBFS_FEEDS_MAX_LIMIT = 500
+_SEARCH_MAX_LIMIT = 3500
 
 
 def _require_catalog_session(session: aiohttp.ClientSession) -> None:
@@ -438,19 +441,39 @@ def encode_params(params: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
     }
 
 
-def _asks_nothing(params: dict[str, Any], *filters: Sequence[Any] | None) -> bool:
+def _asks_nothing(
+    params: dict[str, Any], *filters: Sequence[Any] | None, max_limit: int
+) -> bool:
     """Whether one of a call's list filters is empty, so it matches nothing.
 
     The library's filter rule (see ``docs/behavior.md``): a filter's None is
     no filter, and an empty sequence matches nothing -- where the API reads
     an empty list as no filter. A method answers such a call empty, with no
-    request. ``params`` are encoded first all the same, so a bad value
-    beside the empty filter is still the caller's error.
+    request. A bad value beside the empty filter is still the caller's
+    error: ``params``' ``limit`` and ``offset`` are checked against the
+    endpoint's bounds (``max_limit`` its largest ``limit``) as
+    :func:`_check_paging` checks them, raising the ``ValueError`` the public
+    catalog raises where the API would answer 422, and ``params`` are
+    encoded all the same.
     """
     if all(given is None or given for given in filters):
         return False
+    _check_paging(params["limit"], params["offset"], max_limit)
     encode_params(params)
     return True
+
+
+def _check_paging(limit: int | None, offset: int | None, max_limit: int) -> None:
+    """Raise ValueError for a ``limit`` or ``offset`` out of the API's bounds.
+
+    As the API's OpenAPI spec bounds a list: ``limit`` from 0 to
+    ``max_limit`` (None: its default), ``offset`` at least 0 (None: 0).
+    For a call answered without asking the API, which would answer 422.
+    """
+    if limit is not None and not 0 <= limit <= max_limit:
+        raise ValueError(f"limit must be from 0 to {max_limit}")
+    if offset is not None and offset < 0:
+        raise ValueError("offset must not be negative")
 
 
 def _ranges(box: BoundingBox) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -917,7 +940,10 @@ class MobilityDatabaseClient:
         """Get GTFS Realtime feeds.
 
         An empty ``entity_types`` matches no feed: ``[]``, with no request
-        (the filter rule; the API would read it as no filter).
+        (the filter rule; the API would read it as no filter). The other
+        arguments are still checked: beside it, a ``limit`` outside 0 to
+        1000 or a negative ``offset`` (the API's bounds, where it answers
+        422) raises ``ValueError``, as the public catalog's does.
         """
         params: dict[str, Any] = {
             "limit": limit,
@@ -930,7 +956,7 @@ class MobilityDatabaseClient:
             "municipality": municipality,
             "is_official": is_official,
         }
-        if _asks_nothing(params, entity_types):
+        if _asks_nothing(params, entity_types, max_limit=_GTFS_RT_FEEDS_MAX_LIMIT):
             return []
         data = await self._request("GET", "/v1/gtfs_rt_feeds", params=params)
         return _many(GtfsRtFeed, data)
@@ -1176,7 +1202,9 @@ class MobilityDatabaseClient:
         An empty ``statuses``, ``data_types``, ``features``,
         ``license_ids`` or ``license_tags`` matches no feed: a total of 0
         and no results, with no request (the filter rule; the API would
-        read it as no filter).
+        read it as no filter). The other arguments are still checked:
+        beside it, a ``limit`` outside 0 to 3500 or a negative ``offset``
+        (the API's bounds, where it answers 422) raises ``ValueError``.
         """
         params: dict[str, Any] = {
             "search_query": search_query,
@@ -1194,7 +1222,13 @@ class MobilityDatabaseClient:
             "license_tags": license_tags,
         }
         if _asks_nothing(
-            params, statuses, data_types, features, license_ids, license_tags
+            params,
+            statuses,
+            data_types,
+            features,
+            license_ids,
+            license_tags,
+            max_limit=_SEARCH_MAX_LIMIT,
         ):
             return SearchResults(total=0, results=())
         data = await self._request("GET", "/v1/search", params=params)

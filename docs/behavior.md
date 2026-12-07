@@ -47,8 +47,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `search_feeds()`' `statuses`, `data_types`, `features`, `license_ids`
   and `license_tags` follow it, though the API reads an empty list as no
   filter: an empty one is `[]` or an empty `SearchResults` (total 0) with
-  no request. `public_catalog.get_gtfs_rt_feeds()` gives the same answer
-  for the same arguments, without reading the export.
+  no request. The other arguments are still checked first: beside an empty
+  filter, a `limit` or `offset` out of the API's bounds raises
+  `ValueError` (sent with no empty filter, the API answers it 422).
+  `public_catalog.get_gtfs_rt_feeds()` gives the same answer for the same
+  arguments with an empty `entity_types` -- `[]`, or the same
+  `ValueError` -- without reading the export.
   `get_gtfs_feed_validation_reports()`' `severities` narrows each report's
   notices, not the reports, so an empty one still asks for the reports and
   keeps no notice of any (see [Catalog client](catalog.md)).

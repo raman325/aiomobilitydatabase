@@ -16,10 +16,15 @@ List filters follow the library's one filter rule, stated in
 `data_types`, `features`, `license_ids` or `license_tags` (`search_feeds`)
 returns a `SearchResults` with a total of 0 and no results, both without a
 request -- where the API reads an empty list as no filter. The other
-arguments are still checked, so a bad value beside an empty filter raises
-as it would otherwise. `severities` narrows each report's notices rather
-than the reports, so an empty one still requests the reports (with no
-severity filter) and returns them with no notices and the API's counts.
+arguments are still checked, so a bad value beside an empty filter raises:
+a wrong type `TypeError`, an unencodable value (a list item holding a comma,
+a lone surrogate) `ValueError`, and a `limit` or `offset` out of the API's
+bounds -- `limit` from 0 to 1000 (`get_gtfs_rt_feeds`) or 3500
+(`search_feeds`), `offset` from 0 -- `ValueError`, as
+`public_catalog.get_gtfs_rt_feeds()` raises it (with no empty filter, the
+request is sent and the API answers 422: `MobilityDatabaseApiError`).
+`severities` narrows each report's notices rather than the reports, so an
+empty one still requests the reports (with no severity filter) and returns them with no notices and the API's counts.
 `dataset_latitudes` and `dataset_longitudes` are coordinate ranges, not
 lists to match, and `get_gtfs_feeds_in`/`get_gbfs_feeds_in` take no list
 filter.

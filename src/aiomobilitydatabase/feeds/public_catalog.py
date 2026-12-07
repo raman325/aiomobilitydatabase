@@ -25,6 +25,7 @@ from ..client import (
     _GBFS_FEEDS_MAX_LIMIT,
     _GTFS_FEEDS_MAX_LIMIT,
     _GTFS_RT_FEEDS_MAX_LIMIT,
+    _check_paging,
     _require_id,
     _typed,
 )
@@ -1181,12 +1182,10 @@ class _Query:
         client does, not the API: None is no filter, an empty one matches
         no feed (see :attr:`matches_nothing`), where the API drops it.
         """
+        # As the catalog client checks them beside an empty list filter.
+        _check_paging(limit, offset, max_limit)
         if limit is None:
             limit = max_limit
-        if not 0 <= limit <= max_limit:
-            raise ValueError(f"limit must be from 0 to {max_limit}")
-        if offset is not None and offset < 0:
-            raise ValueError("offset must not be negative")
         start = offset or 0
         # As the client, which encodes every given range: one alone is
         # checked too, though the API ignores it.

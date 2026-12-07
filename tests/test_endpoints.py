@@ -338,3 +338,65 @@ async def test_a_bad_value_beside_an_empty_filter_is_still_refused(
     with pytest.raises(ValueError):
         await client.get_gtfs_rt_feeds(entity_types=[], provider="\ud800")
     assert mock_api.requests == []
+
+
+@pytest.mark.parametrize(
+    ("paging", "message"),
+    [
+        ({"limit": -1}, "limit must be from 0 to 1000"),
+        ({"limit": 1001}, "limit must be from 0 to 1000"),
+        ({"offset": -1}, "offset must not be negative"),
+    ],
+)
+async def test_an_empty_entity_types_still_checks_the_paging(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    paging: dict[str, int],
+    message: str,
+) -> None:
+    """Out of the API's bounds: ValueError, as the public catalog's, no request.
+
+    The request itself is not made to have the API refuse it: the empty
+    filter would have to be dropped, and a lenient server would answer it
+    unfiltered.
+    """
+    with pytest.raises(ValueError, match=message):
+        await client.get_gtfs_rt_feeds(entity_types=[], **paging)
+    assert mock_api.requests == []
+
+
+async def test_an_empty_entity_types_takes_the_paging_bounds(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    for paging in ({"limit": 0}, {"limit": 1000}, {"offset": 0}):
+        assert await client.get_gtfs_rt_feeds(entity_types=[], **paging) == []
+    assert mock_api.requests == []
+
+
+@pytest.mark.parametrize(
+    ("paging", "message"),
+    [
+        ({"limit": -5}, "limit must be from 0 to 3500"),
+        ({"limit": 3501}, "limit must be from 0 to 3500"),
+        ({"offset": -1}, "offset must not be negative"),
+        ({"limit": -5, "offset": -1}, "limit must be from 0 to 3500"),
+    ],
+)
+async def test_an_empty_search_filter_still_checks_the_paging(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    paging: dict[str, int],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        await client.search_feeds(statuses=[], **paging)
+    assert mock_api.requests == []
+
+
+async def test_an_empty_search_filter_takes_the_paging_bounds(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    for paging in ({"limit": 0}, {"limit": 3500}, {"offset": 0}):
+        results = await client.search_feeds(license_tags=[], **paging)
+        assert results == SearchResults(total=0, results=())
+    assert mock_api.requests == []
