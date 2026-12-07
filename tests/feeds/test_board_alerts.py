@@ -544,6 +544,65 @@ async def test_a_failing_trip_updates_source_is_handled_as_a_query_handles_it(
             handle.close()
 
 
+@pytest.mark.parametrize("skip", [True, False])
+async def test_with_no_alert_held_trip_updates_are_not_fetched(
+    mock_api: MockApi, skip: bool
+) -> None:
+    """Alerts come first: with none held the board is ``[]`` whatever
+    TripUpdates hold, so a failing TripUpdates source costs no request and
+    raises nothing -- its layer stays as it was, a layer changing only on
+    calls that use it."""
+    tu_path = "/direct/rt/trip_updates"
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(tu_path)],
+            service_alerts_urls=[mock_api.url(SA_PATH)],
+            skip_failed_realtime=skip,
+        )
+        try:
+            mock_api.get(tu_path, status=500)
+            mock_api.get(SA_PATH, body=_alerts().SerializeToString(), content_type=PB)
+            assert await handle.get_alerts(stop_ids=["S1"]) == []
+            assert not any(request.path == tu_path for request in mock_api.requests)
+            assert handle.realtime_errors[EntityType.TRIP_UPDATES] is None
+            assert handle.realtime_errors[EntityType.SERVICE_ALERTS] is None
+        finally:
+            handle.close()
+
+
+async def test_a_bundled_feed_is_fetched_once_alerts_first(mock_api: MockApi) -> None:
+    """One URL serving both layers: one request for the board, alerts and
+    TripUpdates read from it."""
+    bundled = "/direct/rt/all"
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(bundled)],
+            service_alerts_urls=[mock_api.url(bundled)],
+        )
+        try:
+            mock_api.get(bundled, body=ALERTS.SerializeToString(), content_type=PB)
+            alerts = await handle.get_alerts(stop_ids=["S1"])
+            assert [alert.id for alert in alerts] == [
+                "stop-S1",
+                "route-R2",
+                "agency-A1",
+                "type-3",
+            ]
+            assert sum(request.path == bundled for request in mock_api.requests) == 1
+        finally:
+            handle.close()
+
+
 # --- The board-alerts guarantee, randomized ----------------------------------
 #
 # get_alerts(stop_ids=q.stop_ids, route_ids=q.route_ids) holds every alert a

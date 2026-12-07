@@ -5435,9 +5435,12 @@ class TransitFeedHandle:
         :class:`~.models.ArrivalsQuery`: ``[]``, whatever the other is,
         with no request.
 
-        A TripUpdates source that fails is recorded and raises, or with
-        ``skip_failed_realtime`` is left out (see :attr:`realtime_errors`),
-        as in a query: the board is then what the rest shows.
+        Alerts are fetched first, and a board's TripUpdates only when an
+        alert is held: with none, the answer is ``[]`` and TripUpdates
+        cost no request. A TripUpdates source that fails is recorded and
+        raises, or with ``skip_failed_realtime`` is left out (see
+        :attr:`realtime_errors`), as in a query: the board is then what the
+        rest shows.
         """
         self._require_open()
         for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
@@ -5454,19 +5457,17 @@ class TransitFeedHandle:
         # One memo for the call, as a board's: a feed bundling TripUpdates
         # and alerts is fetched once.
         rt_memo = _RtMemo()
-        tu_messages = (
-            await self._fetch_entity_messages(EntityType.TRIP_UPDATES, rt_memo)
-            if board
-            else []
-        )
         messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS, rt_memo)
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
         if not board or not alerts:
-            # No alert to filter: the board's scope (a realtime overlay and
-            # an index read) is not worth building.
+            # No alert to filter: the board's scope (TripUpdates, a realtime
+            # overlay and an index read) is not worth building.
             return alerts
+        tu_messages = await self._fetch_entity_messages(
+            EntityType.TRIP_UPDATES, rt_memo
+        )
         scope = await self._board_scope(stops, routes, tu_messages)
         return [alert for alert in alerts if scope.covers(alert)]
 

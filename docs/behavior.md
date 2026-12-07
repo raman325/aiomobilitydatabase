@@ -481,9 +481,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_ids` no stop is shown
   (the routes' calls anywhere), so an alert naming a stop doesn't apply:
   give the board's stops to see it. A trip selector never applies to a
-  board (the rows' own `alerts` carry those). A failing TripUpdates source
-  is recorded and raises, or with `skip_failed_realtime` is left out, as
-  in a query. Without either argument every alert is returned, as before.
+  board (the rows' own `alerts` carry those). Alerts are fetched first,
+  and the board's TripUpdates only when an alert is held (with none, the
+  answer is `[]` and TripUpdates cost no request). A failing TripUpdates
+  source is recorded and raises, or with `skip_failed_realtime` is left
+  out, as in a query. Without either argument every alert is returned, as before.
 - **GBFS exposes what the documents carry**: the full station surface
   (`is_installed` alongside `is_renting`/`is_returning` — a station removed
   from the street is not "operational"; disabled counts, address, region,
