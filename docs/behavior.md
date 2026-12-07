@@ -471,7 +471,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   the filter rule above, so `get_alerts(stop_ids=q.stop_ids,
   route_ids=q.route_ids)` follows the board an `ArrivalsQuery` `q`
   describes: every alert a row of that board carries for its route,
-  direction and stop is among them. Without `stop_ids` no stop is shown
+  direction and stop is among them. That board is one starting now: for a
+  realtime feed without a header timestamp, a date-less trip reference (a
+  REPLACEMENT without `start_date`, say) is resolved as of now, where a
+  `get_arrivals` board starting in the past resolves it as of its start,
+  so such a board may carry an alert `get_alerts` leaves out. Without
+  `stop_ids` no stop is shown
   (the routes' calls anywhere), so an alert naming a stop doesn't apply:
   give the board's stops to see it. A trip selector never applies to a
   board (the rows' own `alerts` carry those). A failing TripUpdates source

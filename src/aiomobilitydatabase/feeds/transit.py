@@ -2244,7 +2244,7 @@ def _board_settles(
     """Whether one board read over ``[start, horizon]`` is final.
 
     ``times`` are the board's effective departures, sorted and cut to
-    ``limit`` (``None`` = unlimited). Every row realtime can move was read
+    ``limit``, keeping ties (``None`` = unlimited). Every row realtime can move was read
     in full before the scan began (see :meth:`TransitFeedHandle.get_arrivals`),
     so a wider horizon only adds rows realtime leaves at their scheduled
     time, after ``horizon``. Such a row changes the board only if the
@@ -5467,6 +5467,13 @@ class TransitFeedHandle:
         but the place, for an alert naming only it, and a given route with
         no call is an entry with no direction and no place. Without
         ``stop_ids`` the routes' calls run anywhere, at place None.
+
+        The board read is one starting now: a feed with no header timestamp
+        has its date-less trip references (a REPLACEMENT without a
+        ``start_date``, say) resolved as of now (see :func:`_realtime_now`),
+        where a :meth:`get_arrivals` board starting earlier resolves them as
+        of its start, so such a board may show a run, and the alerts its
+        rows carry, that this scope doesn't.
         """
         calls: set[tuple[str | None, str | None, int | None]] = set()
         async with self._guard.reader():
