@@ -1520,35 +1520,60 @@ class DatasetValidators:
     ``etag`` and ``last_modified`` as pinned at receipt (see
     :func:`._freshness.validators_to_keep`); ``url_sha256`` is the sha256
     hex digest of the URL that was asked -- the URL itself can carry a
-    key, and the index file is no place for one.
+    key, and the index file is no place for one. ``vary`` names the
+    request fields the response's Vary nominated (lower-cased, sorted),
+    and ``request_sha256`` digests them as that request carried them (see
+    :func:`._freshness.request_sha256`): they may be sent only with a
+    request whose fields digest the same.
     """
 
     etag: str | None
     last_modified: str | None
     url_sha256: str
+    vary: tuple[str, ...]
+    request_sha256: str
 
 
 # The meta keys DatasetValidators are kept under (each only when present).
-_VALIDATOR_KEYS = ("http_etag", "http_last_modified", "http_url_sha256")
+_VALIDATOR_KEYS = (
+    "http_etag",
+    "http_last_modified",
+    "http_url_sha256",
+    "http_vary",
+    "http_request_sha256",
+)
 
 
 def _validator_rows(validators: DatasetValidators | None) -> list[tuple[str, str]]:
     """Return the meta rows that keep ``validators`` (none for None)."""
     if validators is None:
         return []
-    values = (validators.etag, validators.last_modified, validators.url_sha256)
+    values = (
+        validators.etag,
+        validators.last_modified,
+        validators.url_sha256,
+        ",".join(validators.vary),
+        validators.request_sha256,
+    )
     pairs = zip(_VALIDATOR_KEYS, values, strict=True)
     return [(key, value) for key, value in pairs if value]
 
 
 def _validators_from(meta: Mapping[str, object]) -> DatasetValidators | None:
     """Return the validators an index's meta keeps; None when it keeps none."""
-    raw_etag, raw_modified, url_sha256 = (meta.get(key) for key in _VALIDATOR_KEYS)
+    raw_etag, raw_modified, url_sha256, raw_vary, request_sha256 = (
+        meta.get(key) for key in _VALIDATOR_KEYS
+    )
     etag = raw_etag if isinstance(raw_etag, str) else None
     last_modified = raw_modified if isinstance(raw_modified, str) else None
-    if not isinstance(url_sha256, str) or (etag is None and last_modified is None):
+    if (
+        not isinstance(url_sha256, str)
+        or not isinstance(request_sha256, str)
+        or (etag is None and last_modified is None)
+    ):
         return None
-    return DatasetValidators(etag, last_modified, url_sha256)
+    vary = tuple(raw_vary.split(",")) if isinstance(raw_vary, str) else ()
+    return DatasetValidators(etag, last_modified, url_sha256, vary, request_sha256)
 
 
 class StaticIndex:
@@ -1785,21 +1810,37 @@ class StaticIndex:
             return None
         return dataset_id, validators
 
-    def store_validators(self, validators: DatasetValidators | None) -> None:
+    def store_validators(
+        self,
+        validators: DatasetValidators | None,
+        *,
+        busy_timeout_ms: int | None = None,
+    ) -> None:
         """Keep ``validators`` in the meta, replacing any kept (None: none).
 
         Committed at once; raises :class:`sqlite3.Error` when the file
-        can't be written (locked past the timeout, read-only, full). Call
-        it on the thread that holds the index, before it is shared.
+        can't be written (locked past the timeout, read-only, full).
+        ``busy_timeout_ms`` replaces the connection's wait for another
+        connection's lock for this write only: a write allowed to fail
+        need not wait out every reader of a shared index. Call it on the
+        thread that holds the index, before it is shared.
         """
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM meta WHERE key IN (?, ?, ?)", _VALIDATOR_KEYS
-            )
-            self._conn.executemany(
-                "INSERT INTO meta (key, value) VALUES (?, ?)",
-                _validator_rows(validators),
-            )
+        previous: int | None = None
+        if busy_timeout_ms is not None:
+            (previous,) = self._conn.execute("PRAGMA busy_timeout").fetchone()
+            self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        try:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)", _VALIDATOR_KEYS
+                )
+                self._conn.executemany(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    _validator_rows(validators),
+                )
+        finally:
+            if previous is not None:
+                self._conn.execute(f"PRAGMA busy_timeout = {previous}")
         self.validators = validators
 
     @staticmethod

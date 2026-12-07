@@ -11,6 +11,8 @@ freshness information counts as stale.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import re
 import time
@@ -19,12 +21,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
+import aiohttp
+import aiohttp.http
 from yarl import URL
-
-if TYPE_CHECKING:
-    import aiohttp
 
 # RFC 9111 section 1.2.2: a cache treats any delta-seconds value it cannot
 # represent, or larger than this, as this value.
@@ -639,26 +640,76 @@ def _selects(stored: Fields, new: Fields) -> bool:
     return tag_matches and modified_matches
 
 
-def validators_to_keep(
-    fields: Fields, received_at: datetime, *, caller_fields: Iterable[str] = ()
-) -> Validators | None:
+def validators_to_keep(fields: Fields, received_at: datetime) -> Validators | None:
     """Return the validators to keep from a response, to revalidate it later.
 
     Pinned at receipt as the cache pins a stored response's (see
     :func:`_received`). None when it offers none, or may not be reused:
     ``no-store`` forbids keeping any part of it (RFC 9111 section
-    5.2.2.5), and a Vary naming a request field other than the ones every
-    request sends alike means a later request's 304 could describe another
-    representation (section 4.1). ``caller_fields`` names the request
-    fields the caller set (its own headers): those may differ next time,
-    so a Vary naming one keeps nothing either.
+    5.2.2.5), and a Vary of ``*`` matches no later request (section 4.1).
+    Any other Vary is the keeper's to honor: keep the validators with the
+    :func:`request_sha256` of the fields it names, and send them only with
+    a request whose fields give the same.
     """
     if "no-store" in _directives(fields.get("cache-control", ()))[0]:
         return None
-    alike = _AUTOMATIC - {name.lower() for name in caller_fields}
-    if _vary_names(fields) - alike:
+    if _varies_by_everything(fields):
         return None
     return Validators.from_fields(_received(fields, received_at))
+
+
+def vary_of(fields: Fields) -> tuple[str, ...]:
+    """Return the request fields a response's Vary names: lower-cased, sorted."""
+    return tuple(sorted(_vary_names(fields)))
+
+
+def predicted_fields(
+    session: aiohttp.ClientSession, url: str, headers: Mapping[str, str]
+) -> dict[str, tuple[str, ...]] | None:
+    """Return every header field a GET of ``url`` will carry, as far as known.
+
+    :func:`request_fields`, plus aiohttp's automatic Accept,
+    Accept-Encoding and User-Agent as this process's aiohttp sends them
+    (each unless set, or skipped by the session): a prediction kept on
+    disk outlives the process, and another aiohttp or Python may send
+    others. Host is left out: the URL names it. None (unknown) when
+    :func:`request_fields` can't tell, or the session builds its requests
+    with a class of its own.
+    """
+    fields = request_fields(session, url, headers)
+    request_class = getattr(session, "_request_class", aiohttp.ClientRequest)
+    if fields is None or request_class is not aiohttp.ClientRequest:
+        return None
+    automatic = {
+        **{
+            name.lower(): value for name, value in request_class.DEFAULT_HEADERS.items()
+        },
+        "user-agent": aiohttp.http.SERVER_SOFTWARE,
+    }
+    skipped = {name.lower() for name in getattr(session, "skip_auto_headers", ())}
+    for name, value in automatic.items():
+        if name not in fields and name not in skipped:
+            fields[name] = (value,)
+    return fields
+
+
+def request_sha256(names: Iterable[str], predicted: Fields | None) -> str | None:
+    """Return a digest of the request fields ``names`` (a Vary's) in ``predicted``.
+
+    What a response's Vary nominates, as the request that drew it carried
+    them (:func:`predicted_fields`): a later request may reuse what was
+    kept from that response -- revalidate it -- only when its own fields
+    give the same digest (RFC 9111 section 4.1). A named field absent from
+    the request is part of the digest as absent. Host is left out, since
+    the URL naming it is kept alongside. None when the fields are unknown
+    and a Vary names any: nothing can be keyed.
+    """
+    named = sorted({name.lower() for name in names} - {"host"})
+    if named and predicted is None:
+        return None
+    present = predicted or {}
+    payload = [[name, list(present.get(name, ()))] for name in named]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 def revalidates(kept: Validators, fields: Fields, received_at: datetime) -> bool:

@@ -21,6 +21,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
@@ -44,8 +45,11 @@ from ._freshness import (
     Validators,
     _etag,
     header_fields,
+    predicted_fields,
+    request_sha256,
     revalidates,
     validators_to_keep,
+    vary_of,
 )
 from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
 from ._redirects import get_withholding, network
@@ -558,8 +562,21 @@ class _Closing:
                 self._aborts.pop(key, None)
 
 
+class _Unchanged(Enum):
+    """``keep``'s default: leave the validators an index keeps as they are."""
+
+    TOKEN = 0
+
+
+# How long a best-effort validator write waits for another connection's
+# lock on a shared index: briefly, as failing costs only a later download.
+_BEST_EFFORT_BUSY_MS = 100
+
+
 def _open_loaded(
-    db_path: Path, dataset_id: str, keep: DatasetValidators | None = None
+    db_path: Path,
+    dataset_id: str,
+    keep: DatasetValidators | _Unchanged | None = _Unchanged.TOKEN,
 ) -> _Loaded | None:
     """Open the cached index and its snapshot (worker thread); None: a miss.
 
@@ -570,20 +587,21 @@ def _open_loaded(
     than failing every open. Damage only a later query reads is that
     query's FeedParseError.
 
-    ``keep``: validators of a download that matched this index, kept in
-    its meta. Best effort: an index whose meta can't be written is still
-    the dataset, and the next open revalidates with what it kept before
-    (validators of an earlier response that delivered these same bytes),
-    or asks unconditionally.
+    ``keep``: what a download that matched this index offered to keep
+    (None: nothing), replacing what its meta keeps. Best effort, waiting
+    only briefly for a reader of the shared file: an index whose meta
+    can't be written is still the dataset, and the next open revalidates
+    with what it kept before (validators of an earlier response that
+    delivered these same bytes), or asks unconditionally.
     """
     index = StaticIndex.open_cached(db_path, dataset_id)
     if index is None:
         return None
     try:
         snapshot = _Snapshot.of(index)
-        if keep is not None and keep != index.validators:
+        if not isinstance(keep, _Unchanged) and keep != index.validators:
             with suppress(sqlite3.Error):
-                index.store_validators(keep)
+                index.store_validators(keep, busy_timeout_ms=_BEST_EFFORT_BUSY_MS)
     except DamagedIndexError:
         index.close()
         return None
@@ -644,19 +662,50 @@ def _to_keep(
     headers: Mapping[str, str],
     received_at: datetime,
     url: str,
-    sent: Mapping[str, str] | None,
+    predicted: Mapping[str, Sequence[str]] | None,
 ) -> DatasetValidators | None:
     """Return the validators a dataset response at ``url`` offers to keep.
 
-    ``sent`` are the caller's request headers: a Vary naming one of them
-    keeps nothing (see :func:`validators_to_keep`).
+    ``predicted`` are the fields the request carried (see
+    :func:`predicted_fields`): those its Vary names key the validators.
+    None when there is nothing to keep, or a Vary names fields that can't
+    be known.
     """
-    kept = validators_to_keep(
-        header_fields(headers), received_at, caller_fields=sent or ()
-    )
+    fields = header_fields(headers)
+    kept = validators_to_keep(fields, received_at)
     if kept is None:
         return None
-    return DatasetValidators(kept.etag, kept.last_modified, _url_sha256(url))
+    vary = vary_of(fields)
+    key = request_sha256(vary, predicted)
+    if key is None:
+        return None
+    return DatasetValidators(kept.etag, kept.last_modified, _url_sha256(url), vary, key)
+
+
+def _predicted(
+    client: MobilityFeedsClient, source: _StaticSource
+) -> dict[str, tuple[str, ...]] | None:
+    """Return the fields a dataset GET for ``source`` carries, as far as known."""
+    return predicted_fields(
+        client._get_session(),  # deliberate friend access
+        source.url,
+        dict(source.headers) if source.headers else {},
+    )
+
+
+def _sendable(
+    kept: DatasetValidators,
+    url_sha256: str,
+    predicted: Mapping[str, Sequence[str]] | None,
+) -> bool:
+    """Whether ``kept`` may make this request conditional (RFC 9111 4.1, 4.3.1).
+
+    Only for the URL they were kept for, by a request whose fields named
+    by their Vary are the same (``predicted``, see :func:`predicted_fields`).
+    """
+    return kept.url_sha256 == url_sha256 and kept.request_sha256 == request_sha256(
+        kept.vary, predicted
+    )
 
 
 def _as_http(validators: DatasetValidators) -> Validators:
@@ -695,8 +744,9 @@ class _StaticSource:
     ETag, else the sha256 of its bytes.
 
     ``revalidate``, set by a refresh, makes the GET conditional on the
-    served index's validators; an open revalidates with the cached index's
-    own instead (see :meth:`TransitFeedHandle._revalidation`).
+    served index's validators; an open, or a refresh whose served index
+    has none that may be sent, revalidates with the cached index's own
+    instead (see :meth:`TransitFeedHandle._revalidation`).
     """
 
     url: str
@@ -706,7 +756,8 @@ class _StaticSource:
     headers: Mapping[str, str] | None
     direct: bool = False
     # A refresh's: the served index's validators. A 304 identifying them
-    # means the handle is current (_NotModifiedError).
+    # means the handle is current (_NotModifiedError); without any, the
+    # cached index's are used, as for an open.
     revalidate: DatasetValidators | None = None
 
 
@@ -2993,7 +3044,7 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        kept_id, validators = await cls._revalidation(source, db_path, held)
+        kept_id, validators = await cls._revalidation(client, source, db_path, held)
         # The handle closed while its catalog record, HEAD or cache was
         # read: nothing is downloaded (converted like a stopped build).
         _stop_if(stopped)
@@ -3028,7 +3079,9 @@ class TransitFeedHandle:
                 if cached is not None:
                     return cached
                 # The kept copy went (purged, damaged, replaced) since its
-                # validators were read: ask again, unconditionally.
+                # validators were read: ask again, unconditionally -- unless
+                # the handle closed meanwhile.
+                _stop_if(stopped)
                 download = await cls._download_zip(
                     client,
                     source,
@@ -3047,6 +3100,8 @@ class TransitFeedHandle:
                 and db_path is not None
                 and held is not None
             ):
+                # What this response offered replaces what the index kept,
+                # None included: those validators no longer stand.
                 cached = await cls._open_cached(
                     db_path, dataset_id, held, keep=download.validators
                 )
@@ -3061,7 +3116,8 @@ class TransitFeedHandle:
                 held=held,
                 stopped=stopped,
                 scratch=scratch,
-                validators=download.validators,
+                # Only a direct source ever revalidates (see _revalidation).
+                validators=download.validators if source.direct else None,
             )
         finally:
             # An open, hash or build its awaiter left still reads the zip:
@@ -3071,27 +3127,34 @@ class TransitFeedHandle:
 
     @staticmethod
     async def _revalidation(
-        source: _StaticSource, db_path: Path | None, held: Ticket | None
+        client: MobilityFeedsClient,
+        source: _StaticSource,
+        db_path: Path | None,
+        held: Ticket | None,
     ) -> tuple[str | None, DatasetValidators | None]:
         """Return the validators a dataset GET is conditional on, and their dataset.
 
         A refresh's are the served index's (``source.revalidate``; no id:
-        a 304 means the handle is current). Otherwise, for a direct source
-        with a cache, the cached index's, read under the feed directory's
-        ticket. Either only when kept for ``source.url`` itself; (None,
-        None): ask unconditionally.
+        a 304 means the handle is current). When it has none that may be
+        sent, and for an open, a direct source with a cache uses the cached
+        index's, read under the feed directory's ticket (a 304 then opens
+        that index, whichever dataset it holds). Either only when
+        :func:`_sendable`: kept for ``source.url`` itself, by a request
+        whose fields their Vary names were the same. (None, None): ask
+        unconditionally.
         """
         url_sha256 = _url_sha256(source.url)
-        if source.revalidate is not None:
-            if source.revalidate.url_sha256 != url_sha256:
-                return None, None
+        predicted = _predicted(client, source)
+        if source.revalidate is not None and _sendable(
+            source.revalidate, url_sha256, predicted
+        ):
             return None, source.revalidate
         if not source.direct or db_path is None or held is None:
             return None, None
         stored = await asyncio.to_thread(
             run, held, partial(StaticIndex.stored_dataset, db_path)
         )
-        if stored is None or stored[1].url_sha256 != url_sha256:
+        if stored is None or not _sendable(stored[1], url_sha256, predicted):
             return None, None
         return stored
 
@@ -3101,14 +3164,14 @@ class TransitFeedHandle:
         dataset_id: str,
         held: Ticket,
         *,
-        keep: DatasetValidators | None = None,
+        keep: DatasetValidators | _Unchanged | None = _Unchanged.TOKEN,
     ) -> _Loaded | None:
         """Open the cached index with its snapshot; None for a cache miss.
 
         One worker step (see :func:`_open_loaded`) under the feed
         directory's ticket: an index it opens is closed if its awaiter was
         cancelled or a purge came meanwhile. ``keep``: validators to keep
-        in its meta.
+        in its meta, None included (default: leave them).
         """
         return await _worker(
             partial(_open_loaded, db_path, dataset_id, keep), _close_loaded, held=held
@@ -3147,6 +3210,7 @@ class TransitFeedHandle:
                 closing=closing,
             )
         except _UnselectedError:
+            _stop_if(stopped)  # the handle closed while the 304 was read
             return await cls._get_dataset(
                 client,
                 source,
@@ -3178,9 +3242,11 @@ class TransitFeedHandle:
         ``validators`` is ``not_modified``; any other 304 raises
         :class:`_UnselectedError`. Validators are kept only from a response
         that came straight from ``source.url``: they belong to the URL that
-        answered (RFC 9111 section 4.3.1). Once ``stopped()`` says so, the
-        transfer stops before its next read and raises
-        :class:`BuildCancelledError`, as a build's checkpoint does.
+        answered (RFC 9111 section 4.3.1); and with the digest of the
+        request fields its Vary names (section 4.1, see :func:`_to_keep`).
+        Once ``stopped()`` says so, the transfer stops before its next read
+        and raises :class:`BuildCancelledError`, as a build's checkpoint
+        does.
         ``closing`` setting closes the response, so a read already waiting
         raises :class:`SourceConnectionError` at once. ``scratch`` holds
         ``zip_path``: a file whose open finishes after a cancel is closed on
@@ -3190,6 +3256,9 @@ class TransitFeedHandle:
         """
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
+        # The fields this request carries, before any reply sets a cookie:
+        # the ones a Vary names key the validators kept from it.
+        predicted = _predicted(client, source)
         async with get_withholding(
             session,
             source.url,
@@ -3231,7 +3300,7 @@ class TransitFeedHandle:
             kept = (
                 None
                 if history
-                else _to_keep(resp.headers, received_at, source.url, source.headers)
+                else _to_keep(resp.headers, received_at, source.url, predicted)
             )
             total_bytes = resp.content_length
             done_bytes = 0
@@ -5229,7 +5298,9 @@ class TransitFeedHandle:
         identification).
 
         The GET is conditional on the served index's validators: a 304
-        identifying them returns False with nothing downloaded.
+        identifying them returns False with nothing downloaded. When the
+        served index keeps none that may be sent, a cached index's are
+        used (a 304 opens it, and its dataset is compared as above).
         """
         probed = await self._probe_direct_dataset_id(self._client, direct)
         if probed is not None and probed == self._index.dataset_id:
