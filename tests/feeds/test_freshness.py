@@ -2770,6 +2770,17 @@ def test_a_bare_cookie_differs_from_an_empty_value() -> None:
     assert pairs(["b=1; a"]) == ("a", "b=1")
 
 
+def test_bare_cookies_keep_their_order() -> None:
+    """``p; q`` and ``q; p`` differ: both parts are cookies with an empty
+    name (RFC 6265bis), so a server reading the first sees another value --
+    as for explicit empty names, and among them."""
+    pairs = freshness_module._cookie_pairs
+    assert pairs(["p; q"]) != pairs(["q; p"])
+    assert pairs(["=x; =y"]) != pairs(["=y; =x"])
+    assert pairs(["q; =x; p"]) == ("q", "=x", "p")
+    assert pairs(["b=1; q; a=2; p"]) == ("q", "p", "a=2", "b=1")
+
+
 async def test_a_request_max_age_edge_is_inclusive() -> None:
     """``max-age=N`` accepts a response exactly N seconds old."""
     clock = _Clock()

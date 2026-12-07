@@ -429,7 +429,8 @@ def _cookie_pairs(values: Iterable[str]) -> tuple[str, ...]:
 
     Stably -- a repeated name keeps its values in order, since a server may
     read either. A part without ``=`` stays one (RFC 6265bis reads it as a
-    value with an empty name, not as ``name=``).
+    value with an empty name, not as ``name=``), and sorts as that empty
+    name: among explicit empty names (``=value``), each keeps its place.
     """
     cookies: list[tuple[str, str]] = []
     for value in values:
@@ -437,8 +438,11 @@ def _cookie_pairs(values: Iterable[str]) -> tuple[str, ...]:
             if pair := part.strip(_OWS):
                 name, equals, cookie = pair.partition("=")
                 cookies.append((name.strip(_OWS), equals and f"={cookie.strip(_OWS)}"))
+    # A bare part's text is its value, not its name: it sorts as the empty
+    # name it has, so ``p; q`` and ``q; p`` stay apart.
     return tuple(
-        f"{name}{cookie}" for name, cookie in sorted(cookies, key=lambda c: c[0])
+        f"{name}{cookie}"
+        for name, cookie in sorted(cookies, key=lambda c: c[0] if c[1] else "")
     )
 
 
