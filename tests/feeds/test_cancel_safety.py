@@ -895,6 +895,53 @@ async def test_a_refresh_cancelled_while_waiting_to_swap_closes_the_new_index(
     assert built[0].index in closes.closed
 
 
+async def test_a_cancel_after_a_publish_an_off_loop_close_raced_closes_the_new_index(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An off-loop close() that read the old index between the swap's check
+    and its publish leaves the new index to the swap; a cancel while the old
+    one closes must not leak it."""
+    _serve(mock_api)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        closes = Closes(monkeypatch)
+        built: list[Any] = []
+        entered = threading.Event()
+        release = threading.Event()
+        old_index = handle._index
+        close_old = old_index.close
+
+        def parked_close() -> None:
+            entered.set()
+            assert release.wait(timeout=5)
+            close_old()
+
+        monkeypatch.setattr(old_index, "close", parked_close)
+        swap = TransitFeedHandle._swap_index
+
+        async def raced(self: TransitFeedHandle, loaded: Any, *args: Any) -> bool:
+            built.append(loaded)
+            # As an off-loop close() does before reading the index: the
+            # flag is set, but _closed is not yet when the swap checks it.
+            self._closing.set()
+            return await swap(self, loaded, *args)
+
+        monkeypatch.setattr(TransitFeedHandle, "_swap_index", raced)
+        _serve(mock_api, etag='"v2"')
+        refresh = asyncio.create_task(handle.refresh_static())
+        assert await asyncio.to_thread(entered.wait, 5)
+        refresh.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+        release.set()
+        async with asyncio.timeout(10):
+            while old_index not in closes.closed:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)  # the old index's close ends
+        # Before any later close() of the handle, which would close it too.
+        assert built[0].index in closes.closed
+        handle.close()
+
+
 async def test_refreshing_a_closed_handle_does_nothing(mock_api: MockApi) -> None:
     _serve(mock_api)
     async with MobilityFeedsClient() as client:

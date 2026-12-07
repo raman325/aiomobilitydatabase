@@ -5718,16 +5718,17 @@ class TransitFeedHandle:
                     snapshot.flex,
                 )
                 published = True
-                await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
                 if self._closing.is_set():
                     # An off-loop close() (which sets this before reading
                     # the index) read the old index between the check
-                    # above and the publish, and closed that one:
-                    # the new one is closed the same way (closing an
-                    # index twice is harmless).
-                    await asyncio.to_thread(
-                        _serialized, self._read_lock, new_index.close
-                    )
+                    # above and the publish, and closed that one: the new
+                    # one is closed as close() would, before any await, so
+                    # a cancel at the await below can't leak it (closing an
+                    # index twice is harmless). A close() setting this from
+                    # here on reads, and closes, the new index itself.
+                    self._close_on_read_lock(new_index)
+                await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+                if self._closing.is_set():
                     return False
         except asyncio.CancelledError:
             if not published:
@@ -6020,7 +6021,16 @@ class TransitFeedHandle:
         """
         self._closing.set()
         self._closed = True
-        index = self._index
+        self._close_on_read_lock(self._index)
+
+    def _close_on_read_lock(self, index: StaticIndex) -> None:
+        """Close ``index`` in its turn on the read lock, without waiting.
+
+        At once if no read holds the lock, else on a thread of its own once
+        the running read ends -- never under a read. Never blocks the loop,
+        nor awaits, so a cancel can't come between the decision and the
+        close.
+        """
         if self._read_lock.acquire(blocking=False):
             try:
                 index.close()
