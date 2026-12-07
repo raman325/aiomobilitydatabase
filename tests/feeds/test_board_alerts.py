@@ -697,6 +697,11 @@ def _board_against_rows(
     return body
 
 
+# Selectors that only a realtime stop's parent, or a call's station, brings
+# to a board: drawn as often as any other, rather than left to chance.
+_FOCUSED_SELECTOR = st.sampled_from(
+    [{"stop_id": "ST"}, {"route_id": "R", "stop_id": "ST"}, {"stop_id": "POP"}]
+)
 # Every realtime piece (and every stop) as often as a drawn subset of them,
 # and many alerts: an alert only one realtime call brings to the board is
 # then often drawn.
@@ -704,9 +709,14 @@ _GUARANTEE_DRAWS: dict[str, st.SearchStrategy[object]] = {
     "included": st.just(set(_GUARANTEE_REALTIME))
     | st.sets(st.sampled_from(_GUARANTEE_REALTIME)),
     "selectors": st.lists(
-        st.lists(_place_selector(), min_size=1, max_size=2), min_size=1, max_size=12
+        st.lists(_place_selector() | _FOCUSED_SELECTOR, min_size=1, max_size=2),
+        min_size=1,
+        max_size=12,
     ),
+    # Every stop, a few focused boards (the detour's realtime stop alone, a
+    # station's stop, two plain stops), or any few.
     "stop_ids": st.just(list(_GUARANTEE_STOPS))
+    | st.sampled_from([["POP"], ["S0"], ["S1", "S3"]])
     | st.lists(st.sampled_from([*_GUARANTEE_STOPS, "NOPE"]), max_size=3, unique=True),
     "route_ids": st.none()
     | st.lists(st.sampled_from([*_GUARANTEE_ROUTES, "NOPE"]), max_size=2, unique=True),
@@ -741,18 +751,22 @@ _GUARANTEE_SELECTORS: list[list[dict[str, object]]] = [
     [{"route_id": "R", "direction_id": 1, "stop_id": "S0"}],  # a4
     [{"agency_id": "A"}],  # a5
     [{"route_type": 0}],  # a6
+    # A route and a station together: at a call of the route at one of the
+    # station's stops -- POP's through the parent realtime gives it.
+    [{"route_id": "R", "stop_id": "ST"}],  # a7
 ]
 
 
 @pytest.mark.parametrize(
     ("stop_ids", "route_ids", "carried"),
     [
-        pytest.param(_GUARANTEE_STOPS, None, set(range(7)), id="every-stop"),
+        pytest.param(_GUARANTEE_STOPS, None, set(range(8)), id="every-stop"),
         # The detour's realtime stop, and its station through it.
-        pytest.param(["POP"], None, {0, 1, 5}, id="detour-stop"),
+        pytest.param(["POP"], None, {0, 1, 5, 7}, id="detour-stop"),
+        pytest.param(["POP"], ["R"], {0, 1, 5, 7}, id="detour-stop-on-its-route"),
         pytest.param(["S1"], ["R2"], {2, 5, 6}, id="new-trip"),
         pytest.param(["S2"], ["Q"], {3, 5}, id="added-trip"),
-        pytest.param(["S0"], ["R"], {1, 4, 5}, id="replacement"),
+        pytest.param(["S0"], ["R"], {1, 4, 5, 7}, id="replacement"),
     ],
 )
 def test_the_randomized_guarantee_s_fixtures_reach_the_board(
