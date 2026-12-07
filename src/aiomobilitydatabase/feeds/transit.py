@@ -501,7 +501,8 @@ class _HandleClosedError(Exception):
 
     Raised inside the handle's cache, so it ends every caller sharing that
     fetch; :meth:`TransitFeedHandle._fetch_source` turns it into a silent
-    stop.
+    stop for a refresh, and a closed handle's ``sqlite3.ProgrammingError``
+    for a query that joined the refresh's fetch.
     """
 
 
@@ -3707,8 +3708,10 @@ class TransitFeedHandle:
 
         Once ``closing`` is set, the request is not sent -- checked as it
         would be, after any wait for another fetch of ``url`` (the cache
-        runs one at a time) -- and None is returned, to every caller
-        sharing that fetch.
+        runs one at a time) -- and every caller sharing that fetch stops: a
+        refresh (``closing`` given) gets None, and a query that joined it
+        (no ``closing``) raises ``sqlite3.ProgrammingError``, as its next
+        read of the closed handle's index would.
         """
         failed_as = _failure_key(source, url, self._api_key)
         if (
@@ -3751,6 +3754,13 @@ class TransitFeedHandle:
                 ),
             )
         except _HandleClosedError:
+            if closing is None:
+                # A query that joined a refresh's fetch the close stopped:
+                # the handle is closed, and the query raises as its index
+                # read would (see close()) -- not schedule-only data.
+                raise sqlite3.ProgrammingError(
+                    "Cannot operate on a closed database."
+                ) from None
             return None
         except MobilityFeedsError as err:
             if memo is not None:
@@ -6003,7 +6013,10 @@ class TransitFeedHandle:
         from any thread, and its transfer or build stops at its next read
         or checkpoint. A :meth:`refresh_realtime` sends no further request
         and records nothing more; one already out (shared with concurrent
-        queries through the handle's cache) isn't aborted.
+        queries through the handle's cache) isn't aborted. A query that
+        joined a refresh's fetch the close stopped before it was sent
+        raises ``sqlite3.ProgrammingError`` too, rather than read as
+        schedule only.
         """
         self._closing.set()
         self._closed = True

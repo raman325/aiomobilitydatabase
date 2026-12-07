@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import sqlite3
 from typing import Any
 
 import pytest
@@ -416,3 +417,43 @@ async def test_a_close_mid_layer_keeps_the_layer_s_earlier_failure_recorded(
         layer = errors[EntityType.TRIP_UPDATES]
         assert isinstance(layer, SourceConnectionError)
         assert layer.args == failed.args
+
+
+async def test_a_query_sharing_a_fetch_a_close_stopped_raises_as_a_closed_handle(
+    mock_api: MockApi,
+) -> None:
+    """A query that joined a refresh's fetch before it was sent, which the
+    close then stopped, raises as a query on the closed handle reading its
+    index would -- it doesn't return schedule-only data, recording nothing."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)  # stores nothing: the refresh must ask
+
+    async with MobilityFeedsClient() as client:
+        handle = await _handle(mock_api, client, skip=True, vehicles=True)
+        mock_api.get(TU_PATH, status=500)
+        mock_api.get(VP_PATH, respond=respond)
+        # A first query holds the vehicle URL: the refresh's fetch waits.
+        first = asyncio.ensure_future(handle.get_vehicles())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        lock = handle._rt_cache._locks[mock_api.url(VP_PATH)]
+        async with asyncio.timeout(10):
+            while not getattr(lock, "_waiters", None):  # noqa: ASYNC110
+                await asyncio.sleep(0)  # the refresh's fetch waits, unsent
+        joined = asyncio.ensure_future(handle.get_vehicles())
+        for _ in range(5):
+            await asyncio.sleep(0)  # the second query joins that fetch
+        handle.close()
+        release.set()
+        async with asyncio.timeout(10):
+            await asyncio.gather(first, return_exceptions=True)
+            await refresh  # raises nothing
+            with pytest.raises(sqlite3.ProgrammingError):
+                await joined
+        assert _paths(mock_api, VP_PATH) == 1  # the first query's only
