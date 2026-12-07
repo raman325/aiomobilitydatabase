@@ -567,46 +567,51 @@ def _without_notices(reports: GtfsFeedValidationReports) -> GtfsFeedValidationRe
     )
 
 
-# Pages in a row adding no row that end a paging run as a loop (see _Paging):
-# the GTFS list counts feeds, so a full page repeating only feeds already read
-# is a server ignoring ``offset``; a GBFS system's tail page may repeat it.
-_IDLE_PAGES = {"GTFS": 1, "GBFS": 2}
+# An offset far past the end of any catalog: a server honouring ``offset``
+# answers it with no feed (see _Paging).
+_PROBE_OFFSET = 1_000_000_000
 
 
 class _Paging:
     """One paging run's rows (see :func:`_rows`), to tell progress from a loop.
 
-    A server ignoring ``offset`` answers its first page every time, in
-    whatever order: reading on would never end, so a full GTFS page adding
-    no feed to those this run read is an invalid answer, as are two GBFS
-    pages in a row adding no row. One GBFS page is allowed: an older
-    deployment applies ``limit`` to GBFS systems joined with their versions
-    but loads each system's versions in full, so a system split across two
-    pages comes whole on both, and the tail page adds nothing -- an empty
-    page or new systems follow it. A page adding a row starts the count
-    again. Only a feed with an id adds a row: a page of feeds without ids
-    counts as a repeat, as nothing in it shows it is new.
+    A page adding a row is progress. One adding none is not proof of a loop:
+    an older deployment applies ``limit`` to GBFS systems joined with their
+    versions but loads each system's versions in full, so a split system's
+    tail page repeats it; a feed added to the catalog between two requests
+    shifts the next page back over feeds already read; and nothing tells a
+    feed without an id from one read before. So the first such page asks
+    the server directly, with ``probe`` (one feed at :data:`_PROBE_OFFSET`):
+    a server honouring ``offset`` answers no feed, and its paging ends at
+    its catalog's end; a server ignoring ``offset`` answers its first page
+    every time, in whatever order, and reading on would never end, so the
+    run raises :class:`MobilityDatabaseConnectionError`. The server is
+    asked once a run.
     """
 
-    def __init__(self, kind: str) -> None:
+    def __init__(
+        self,
+        kind: str,
+        probe: Callable[[], Coroutine[Any, Any, Sequence[BasicFeed]]],
+    ) -> None:
         self._kind = kind
+        self._probe = probe
         self._seen: set[object] = set()
-        self._idle = 0
+        self._honours_offset = False
 
-    def note(self, page: Iterable[BasicFeed]) -> None:
-        """Note a continuing page's rows, or raise at the last idle page allowed."""
+    async def note(self, page: Iterable[BasicFeed]) -> None:
+        """Note a continuing page's rows; raise if it shows ``offset`` ignored."""
         rows = set().union(*(_rows(feed) for feed in page))
-        if rows <= self._seen:
-            self._idle += 1
-            if self._idle == _IDLE_PAGES[self._kind]:
-                raise MobilityDatabaseConnectionError(
-                    f"API repeated a page of {self._kind} feeds"
-                    if rows
-                    else f"API gave a page of {self._kind} feeds without ids to page by"
-                )
+        if not rows <= self._seen:
+            self._seen |= rows
             return
-        self._idle = 0
-        self._seen |= rows
+        if self._honours_offset:
+            return
+        if await self._probe():
+            raise MobilityDatabaseConnectionError(
+                f"API repeated a page of {self._kind} feeds"
+            )
+        self._honours_offset = True
 
 
 class MobilityDatabaseClient:
@@ -900,12 +905,15 @@ class MobilityDatabaseClient:
         Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
-        request at a time; a feed found more than once is one feed. A full
-        page adding no feed id to those its query has given (a server
-        ignoring ``offset`` repeats its first page, in any order) raises
-        :class:`MobilityDatabaseConnectionError` rather than reading on --
-        feeds without an id are kept, but nothing tells them from feeds
-        read before, so a page of only those raises too;
+        request at a time; a feed found more than once is one feed. At the
+        first full page adding no feed id to those its query has given,
+        the query is asked once for one feed far past any catalog's end: a
+        server answering with feeds ignores ``offset`` (it repeats its
+        first page, in any order), and reading on would never end, so
+        :class:`MobilityDatabaseConnectionError` is raised; one answering
+        none is read to the end (a feed added between two requests shifts
+        a page back; feeds without an id, which are kept, show no
+        progress);
         an error from a page is raised as
         :meth:`get_gtfs_feeds` raises it.
         """
@@ -917,7 +925,17 @@ class MobilityDatabaseClient:
                 BoundingFilterMethod.COMPLETELY_ENCLOSED,
             ):
                 offset = 0
-                paging = _Paging("GTFS")
+                paging = _Paging(
+                    "GTFS",
+                    functools.partial(
+                        self.get_gtfs_feeds,
+                        limit=1,
+                        offset=_PROBE_OFFSET,
+                        dataset_latitudes=latitudes,
+                        dataset_longitudes=longitudes,
+                        bounding_filter_method=method,
+                    ),
+                )
                 while True:
                     page = await self.get_gtfs_feeds(
                         limit=_GTFS_FEEDS_MAX_LIMIT,
@@ -930,7 +948,7 @@ class MobilityDatabaseClient:
                     # The GTFS list counts feeds: a short page is the last.
                     if len(page) < _GTFS_FEEDS_MAX_LIMIT:
                         break
-                    paging.note(page)
+                    await paging.note(page)
                     offset += _GTFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
 
@@ -1033,25 +1051,29 @@ class MobilityDatabaseClient:
         rows joined with each system's versions, so a short page need not
         be the last and a system split across two pages is one system, with
         the versions of both (a version is its name and source; one on both
-        pages is as the later page has it). Two pages in a row adding no
-        system id or version of one to those read (a server ignoring
-        ``offset`` repeats its first page, in any order, whatever
-        timestamps change) raise :class:`MobilityDatabaseConnectionError`
-        rather than reading on -- one is allowed, as a split system's tail
-        page may repeat all its versions; systems without an id are kept,
-        but nothing tells them from systems read before, so they add
-        nothing; an error from a page is raised as
+        pages is as the later page has it). At the first page adding no
+        system id or version of one to those read, the list is asked once
+        for one system far past any catalog's end: a server answering with
+        systems ignores ``offset`` (it repeats its first page, in any
+        order, whatever timestamps change), and reading on would never
+        end, so :class:`MobilityDatabaseConnectionError` is raised; one
+        answering none is read to the end (a split system's tail page
+        repeats its versions; systems without an id, which are kept, show
+        no progress); an error from a page is raised as
         :meth:`get_gbfs_feeds` raises it.
         """
         if not zone.bounding_boxes():
             return []
         found: dict[object, GbfsFeed] = {}
         offset = 0
-        paging = _Paging("GBFS")
+        paging = _Paging(
+            "GBFS",
+            functools.partial(self.get_gbfs_feeds, limit=1, offset=_PROBE_OFFSET),
+        )
         while page := await self.get_gbfs_feeds(
             limit=_GBFS_FEEDS_MAX_LIMIT, offset=offset
         ):
-            paging.note(page)
+            await paging.note(page)
             _gather(found, page)
             offset += _GBFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
