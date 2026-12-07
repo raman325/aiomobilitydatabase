@@ -80,7 +80,7 @@ class PointGrid:
         None (scan every point) when the zone holds a pole (its box spans
         every longitude), its values aren't finite, or it covers more cells
         than hold a point -- reading every point is then no slower. The
-        centre's longitude is wrapped exactly onto [-180, 180) first, as
+        centre's longitude is brought exactly into [-180, 180] first, as
         each point's is (see :func:`_wrapped_longitude`): far past 180 a
         float can't resolve the box's metre of padding, and the box would
         shrink to the centre's column. The padded box encloses the circle by

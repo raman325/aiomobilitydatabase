@@ -16,10 +16,15 @@ from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase import BoundingBox
-from aiomobilitydatabase._geo import _EARTH_RADIUS_M, distance_to_box_m
+from aiomobilitydatabase._geo import (
+    _EARTH_RADIUS_M,
+    _wrapped_longitude,
+    distance_to_box_m,
+)
 from aiomobilitydatabase.feeds import geo
 from aiomobilitydatabase.feeds.geo import (
     Circle,
+    PointGrid,
     _candidate_pairs,
     _exact_rings,
     _orientation,
@@ -1624,3 +1629,94 @@ def test_a_feed_box_is_as_far_from_a_far_centre_as_from_its_equivalent(
     assert distance_to_box_m(Circle(10.0, longitude, 0.0), box) == distance_to_box_m(
         Circle(10.0, centre, 0.0), box
     )
+
+
+@pytest.mark.parametrize(
+    "longitude",
+    [180.0, -180.0, math.nextafter(180.0, 0), -179.99, 0.0, -0.0, 179.5],
+)
+def test_an_in_range_longitude_is_untouched(longitude: float) -> None:
+    """[-180, 180] is the identity range, both ends included."""
+    wrapped = _wrapped_longitude(longitude)
+    assert wrapped == longitude
+    assert math.copysign(1, wrapped) == math.copysign(1, longitude)
+
+
+@pytest.mark.parametrize(
+    ("longitude", "expected"),
+    [
+        (540.0, -180.0),
+        (-540.0, -180.0),
+        (360.5, 0.5),
+        (-180.5, 179.5),
+        (180.5, -179.5),
+        (math.nextafter(180.0, math.inf), -180.0 + (math.nextafter(180.0, 1e3) - 180)),
+    ],
+)
+def test_a_longitude_outside_wraps_onto_minus_180_up_to_180(
+    longitude: float, expected: float
+) -> None:
+    assert _wrapped_longitude(longitude) == expected
+
+
+def _measured_as_given(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """great_circle_m's formula on the longitudes as given, no wrap."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    numerator = math.hypot(
+        math.cos(phi2) * math.sin(dlambda),
+        math.cos(phi1) * math.sin(phi2)
+        - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda),
+    )
+    denominator = math.sin(phi1) * math.sin(phi2) + math.cos(phi1) * math.cos(
+        phi2
+    ) * math.cos(dlambda)
+    return _EARTH_RADIUS_M * math.atan2(numerator, denominator)
+
+
+@pytest.mark.parametrize(
+    ("lat1", "lon1", "lat2", "lon2"),
+    [(10.0, 179.9, 20.0, 180.0), (-35.0, 180.0, -36.0, 179.3), (0.0, 0.0, 1.0, 180.0)],
+)
+def test_a_longitude_at_180_is_measured_as_given(
+    lat1: float, lon1: float, lat2: float, lon2: float
+) -> None:
+    """180 is in range: it isn't moved to -180 before the difference."""
+    assert great_circle_m(lat1, lon1, lat2, lon2) == _measured_as_given(
+        lat1, lon1, lat2, lon2
+    )
+
+
+@pytest.mark.parametrize("latitude", [0.0, 10.0, -45.5, 89.0])
+def test_180_and_minus_180_are_one_meridian(latitude: float) -> None:
+    """A zero-radius circle at 180 holds a point at -180, and the other way
+    round; the grid, the boxes and a feed box's distance agree."""
+    assert great_circle_m(latitude, 180.0, latitude, -180.0) == 0.0
+    assert great_circle_m(latitude, -180.0, latitude, 180.0) == 0.0
+    for centre, point in ((180.0, -180.0), (-180.0, 180.0)):
+        zone = Circle(latitude, centre, 0.0)
+        assert in_circle(zone, latitude, point)
+        grid = PointGrid([(latitude, point), (latitude, 0.0)])
+        candidates = grid.candidates(zone)
+        assert candidates is None or 0 in candidates
+        boxes = zone.bounding_boxes()
+        assert any(
+            box.minimum_longitude is not None
+            and box.maximum_longitude is not None
+            and box.minimum_longitude <= point <= box.maximum_longitude
+            for box in boxes
+        )
+        west = BoundingBox(
+            minimum_latitude=latitude - 1,
+            maximum_latitude=latitude + 1,
+            minimum_longitude=-180.0,
+            maximum_longitude=-179.0,
+        )
+        east = BoundingBox(
+            minimum_latitude=latitude - 1,
+            maximum_latitude=latitude + 1,
+            minimum_longitude=179.0,
+            maximum_longitude=180.0,
+        )
+        assert distance_to_box_m(zone, west) == 0.0
+        assert distance_to_box_m(zone, east) == 0.0

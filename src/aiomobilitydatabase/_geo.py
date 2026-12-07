@@ -97,15 +97,18 @@ class Circle:
 
 
 def _wrapped_longitude(longitude: float) -> float:
-    """Return ``longitude`` wrapped onto [-180, 180), exactly.
+    """Return ``longitude`` in range, exactly: [-180, 180] as it is.
 
-    One already there is returned as it is, as is one that isn't finite.
-    ``math.fmod`` is exact, and so is the one turn then added or taken (its
-    operands are within a factor of two of each other), so a longitude far
-    past 180 -- where a float's spacing dwarfs a metre -- lands on the very
-    meridian it names, which ``(x + 180) % 360 - 180`` rounds.
+    One in [-180, 180] -- both ends, which name one meridian -- is returned
+    as it is, as is one that isn't finite; one outside is wrapped onto
+    [-180, 180). ``math.fmod`` is exact, and so is the one turn then added
+    or taken (its operands are within a factor of two of each other), so a
+    longitude far past 180 -- where a float's spacing dwarfs a metre --
+    lands on the very meridian it names, which ``(x + 180) % 360 - 180``
+    rounds. Whoever compares two longitudes reads them modulo 360 (see
+    :func:`great_circle_m`).
     """
-    if -_HALF_TURN_DEG <= longitude < _HALF_TURN_DEG or not math.isfinite(longitude):
+    if -_HALF_TURN_DEG <= longitude <= _HALF_TURN_DEG or not math.isfinite(longitude):
         return longitude
     wrapped = math.fmod(longitude, _FULL_TURN_DEG)
     if wrapped >= _HALF_TURN_DEG:
@@ -127,12 +130,20 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     of the range, costs the same, and agrees with haversine to float
     precision over the short distances this library actually queries.
     A longitude past 180, however far, is its meridian: each is wrapped
-    exactly (see :func:`_wrapped_longitude`) before the difference.
+    exactly (see :func:`_wrapped_longitude`) before the difference, which
+    is read modulo 360 (180 and -180 are one meridian).
     """
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     # Each wrapped first, exactly: a longitude far past 180 is still its
     # meridian, which the difference of two such floats would round away.
-    dlambda = math.radians(_wrapped_longitude(lon2) - _wrapped_longitude(lon1))
+    difference = _wrapped_longitude(lon2) - _wrapped_longitude(lon1)
+    # Read modulo 360, onto [-180, 180]: 180 and -180 are one meridian, a
+    # zero difference. Exact, as the difference is within [-360, 360].
+    if difference > _HALF_TURN_DEG:
+        difference -= _FULL_TURN_DEG
+    elif difference < -_HALF_TURN_DEG:
+        difference += _FULL_TURN_DEG
+    dlambda = math.radians(difference)
     sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
     cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
     cos_phi2, sin_phi2 = math.cos(phi2), math.sin(phi2)
