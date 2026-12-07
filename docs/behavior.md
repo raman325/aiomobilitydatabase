@@ -32,8 +32,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   rather than per GTFS stop — so a narrow filter can never come back empty
   because busier routes used up the limit. A board that matches nothing
   (see the filter rule below), or asks for no row (`limit=0`), is `[]`,
-  answered with no read and no request, and it neither widens nor narrows
-  the other boards in its batch. A `grace` window (default one hour)
+  adding no read and no request of its own, and it neither widens nor
+  narrows the other boards in its batch. A `grace` window (default one hour)
   keeps a delayed trip listed past its scheduled time until its prediction
   passes, while a schedule-only departure still drops at its scheduled time.
 - **One rule for every id/name filter, library-wide**: `None` is no filter,
@@ -289,7 +289,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   never with a dated one. An empty set asks for nothing; a query whose
   sets give one pair answers exactly as the single-id query does. As a
   board that matches nothing, a query with an empty set or `limit=0` is
-  `[]`, answered with no read and no request, and adds none of its stops
+  `[]`, adding no read and no request of its own, and none of its stops
   to the batch's realtime matching; a batch of only such queries fetches
   no realtime at all.
 - **Realtime accessibility wins**: a row's `wheelchair_accessible` is what

@@ -444,9 +444,9 @@ class TripQuery:
     ``service_date`` (a NEW trip realtime names no day for) merges only
     with the other undated rows of its trip, never with a dated one; a
     row with no ``trip_id`` has no identity and is never merged. An empty
-    set asks for nothing: ``[]``, with no read and no request (the filter
-    rule). A query whose sets give one pair answers exactly as the
-    single-id query.
+    set asks for nothing: ``[]``, adding no read and no request of its own
+    to the batch (the filter rule). A query whose sets give one pair
+    answers exactly as the single-id query.
 
     ``limit`` caps this query's result, nearest effective origin departure
     first; ``None`` means unlimited (only allowed with an explicit ``end``)
