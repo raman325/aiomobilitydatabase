@@ -387,7 +387,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
   record). Schedule only, no network. Meant for circles of up to a few
-  hundred kilometres that do not reach a pole, like `stops_in`.
+  hundred kilometres that do not reach a pole, as `locations_in` measures
+  zones on a plane (`stops_in`, which measures on the sphere, takes any
+  circle, a pole's included).
 - **On-demand windows on dates, with booking**: `await
   get_on_demand_windows(zone, start=..., end=..., limit=...,
   route_ids=...)` places each of those calls on every GTFS service date its

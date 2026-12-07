@@ -42,13 +42,13 @@ async def main() -> None:
             on_progress=lambda p: print(p.phase, p.fraction),
         )
 
-        # Picker-style helpers: stops in a zone, routes serving a stop.
+        # Picker-style helpers: stops in a zone, routes serving a station.
         # stations_in collapses GTFS station hierarchies (platforms group
         # under their parent station, entrances are dropped) for clean UIs.
         home = Circle(latitude=45.52, longitude=-122.68, radius_m=800)
         stations = transit.stations_in(home)
         nearby_stops = transit.stops_in(home)
-        routes = await transit.get_routes_serving(stations[0].stop_ids[0])
+        routes = await transit.get_routes_serving_stops(stations[0].stop_ids)
 
         # Scheduled arrivals merged with realtime (delays, cancellations,
         # new and replacement trips) when the feed publishes TripUpdates.
