@@ -33,11 +33,17 @@ from yarl import URL
 
 from .._http import CREDENTIAL_HEADERS, REQUEST_OPTIONS, URL_ERRORS, require_session
 from ._urls import _require_http_url, has_credentials, redact, require_requestable
-from .exceptions import MobilityFeedsError, SourceConnectionError
+from .exceptions import (
+    MobilityFeedsError,
+    SourceAuthenticationError,
+    SourceConnectionError,
+)
 
 # aiohttp's own redirect limit: the tenth redirect raises.
 _MAX_REDIRECTS = 10
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+# The statuses a source refuses credentials, or their lack, with.
+_AUTH_STATUSES = frozenset({HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN})
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,39 @@ class Carried:
     params: bool
     headers: frozenset[str]
     userinfo: bool
+
+
+def refused(
+    status: int,
+    carried: Carried,
+    *,
+    source: str,
+    url: str | None,
+    caller_url: bool,
+) -> SourceAuthenticationError | None:
+    """Return the error for a 401 or 403 answer; None for any other status.
+
+    One rule for every fetch (GTFS-RT, GBFS documents, the export, static
+    datasets): ``credentials_sent`` is whether the final hop carried the
+    caller's credentials -- the given query parameters (only a key goes
+    there), any given header (the library can't tell which are
+    credentials), or the given URL's credentials when ``caller_url`` says
+    the URL is the caller's own: one taken from catalog or producer data
+    carries the data's credentials, not the caller's. What a redirect left
+    behind (see :class:`Carried`) never counts. ``source`` starts the
+    message; ``url`` is the URL asked for, redacted (see
+    :func:`._urls.redact`).
+    """
+    if status not in _AUTH_STATUSES:
+        return None
+    return SourceAuthenticationError(
+        f"{source} rejected credentials ({status})",
+        status=status,
+        url=url,
+        credentials_sent=(
+            carried.params or bool(carried.headers) or (carried.userinfo and caller_url)
+        ),
+    )
 
 
 async def network[T](awaitable: Awaitable[T], url: str) -> T:

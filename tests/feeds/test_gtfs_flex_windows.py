@@ -236,6 +236,27 @@ def test_route_ids_narrow_the_windows(tmp_path: Path) -> None:
         w.service.trip_id
         for w in _windows(index, _AT_Z, start=_JULY_30, limit=4, route_ids=["Q"])
     } == {"U"}
+    assert {
+        w.service.trip_id
+        for w in _windows(index, _AT_Z, start=_JULY_30, limit=4, route_ids=None)
+    } == {"T", "U"}
+
+
+def test_an_empty_route_list_dates_no_window_without_a_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty ``route_ids`` matches no call, as in ``ArrivalsQuery``,
+    and is answered without reading the index."""
+    index = partial(_build, tmp_path, _zone_feed("T,,Z,08:00:00,09:00:00,1,2,2,,\n"))
+    assert _windows(index, _AT_Z, start=_JULY_30, limit=4, route_ids=["R"])
+    unread_index = index()
+
+    def unread(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the index was read")
+
+    for name in ("on_demand_rows", "on_demand_windows"):
+        monkeypatch.setattr(unread_index, name, unread)
+    assert _windows(unread_index, _AT_Z, start=_JULY_30, limit=4, route_ids=[]) == []
 
 
 def test_a_rule_the_dataset_lacks_places_no_booking(tmp_path: Path) -> None:

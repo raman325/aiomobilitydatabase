@@ -727,6 +727,14 @@ async def test_a_token_expiring_in_year_one_is_refreshed_not_an_overflow(
 # -- Every endpoint is covered; ids --------------------------------------------------
 
 
+# Methods made of other methods' requests (one endpoint, asked several
+# times), tested in tests/test_catalog_zone.py: method -> the one it asks.
+_COMPOSITES = {
+    "get_gtfs_feeds_in": "get_gtfs_feeds",
+    "get_gbfs_feeds_in": "get_gbfs_feeds",
+}
+
+
 def test_every_public_endpoint_is_in_the_table() -> None:
     """A catalog method added without _one/_many would otherwise go untested."""
     methods = {
@@ -736,7 +744,8 @@ def test_every_public_endpoint_is_in_the_table() -> None:
         )
         if not name.startswith("_") and name != "close"
     }
-    assert methods == set(_ENDPOINTS)
+    assert methods == set(_ENDPOINTS) | set(_COMPOSITES)
+    assert set(_COMPOSITES.values()) <= set(_ENDPOINTS)
 
 
 @pytest.mark.parametrize("feed_id", [b"..", b"mdb-1", 1, None])

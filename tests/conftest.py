@@ -3,10 +3,17 @@
 from collections.abc import AsyncGenerator
 
 import pytest
+from hypothesis import settings
 
 from aiomobilitydatabase.client import MobilityDatabaseClient
 
 from tests.mock_server import MockApi
+
+# A shared CI runner can stall a single example for hundreds of milliseconds,
+# so a per-example deadline measures the runner, not the code. Properties
+# still run every example; an explicit @settings(...) inherits this default.
+settings.register_profile("default", deadline=None)
+settings.load_profile("default")
 
 
 @pytest.fixture

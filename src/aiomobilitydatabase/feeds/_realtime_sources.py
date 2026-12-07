@@ -1,0 +1,138 @@
+"""Which realtime sources a transit handle fetches, and where an API key goes.
+
+One rule for both factories, the handle and consumers listing feeds; it
+needs no protobuf, so a GBFS-only install can import it.
+
+A sibling is *live* when the catalog still maintains it: its ``status`` is
+unset or ``active`` (not deprecated, inactive, in development or planned
+for the future), and no redirect names a feed replacing it. A status word
+this library doesn't know reads as None in the export's model, so such a
+feed counts as live: an unknown word is no evidence the catalog stopped
+maintaining it. (The API's ``GtfsRtFeed`` refuses an unknown status when
+it is read, so none reaches this check.) A handle fetches a live sibling
+that has a ``producer_url`` and declares entity types.
+"""
+
+from __future__ import annotations
+
+from .._http import is_text, is_token
+from ..models import FeedStatus, GtfsRtFeed
+from .models import PublicGtfsRtFeed
+
+AUTH_TYPE_QUERY_PARAM = 1
+AUTH_TYPE_HEADER = 2
+
+# Header names catalog data may not use for an API key: each one changes
+# where the request goes, how it is framed, or what is answered (RFC 9110
+# sections 7.2, 7.6.1, 8.6, 13 and 14; RFC 9112 section 6), so a key under
+# it is a different request -- or reaches a proxy instead of the producer.
+RESERVED_HEADERS = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "expect",
+        "host",
+        "if-match",
+        "if-modified-since",
+        "if-none-match",
+        "if-range",
+        "if-unmodified-since",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-connection",
+        "range",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+
+def key_applies(
+    auth_type: int | None, api_key_name: str | None, api_key: str | None
+) -> bool:
+    """Whether a request to a source with this auth carries ``api_key``.
+
+    The key goes out only when there is one, the source names where it
+    belongs, and its authentication type is a query parameter or a header.
+    """
+    return (
+        api_key is not None
+        and bool(api_key_name)
+        and auth_type in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
+    )
+
+
+def key_name_problem(auth_type: int | None, api_key_name: str) -> str | None:
+    """Why a key can't go under ``api_key_name``; None when it can.
+
+    The name is catalog data, and a bad one doesn't always raise: yarl
+    drops a lone surrogate from a query name, and compiled aiohttp from a
+    header name (or sends X:Key, which the server reads as X) -- a
+    different request, not an error. The text keeps the name out.
+    """
+    if auth_type == AUTH_TYPE_QUERY_PARAM and not is_text(api_key_name):
+        return "The feed's api_key_parameter_name isn't text"
+    if auth_type == AUTH_TYPE_HEADER:
+        if not is_token(api_key_name):
+            return "The feed's api_key_parameter_name is no header field name"
+        if api_key_name.lower() in RESERVED_HEADERS:
+            return (
+                "The feed's api_key_parameter_name names a header that "
+                "changes the request, not one an API key can go in"
+            )
+    return None
+
+
+def is_live(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
+    """Whether the catalog still maintains this realtime feed.
+
+    Its status is unset or ``active``, and no redirect names a replacement.
+    An export status this library doesn't know is None: live.
+    """
+    if feed.status not in (None, FeedStatus.ACTIVE):
+        return False
+    return not any(redirect.target_id for redirect in feed.redirects or ())
+
+
+def fetched(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
+    """Whether a handle fetches this sibling: live, with a URL and entity types."""
+    source = feed.source_info
+    return (
+        is_live(feed)
+        and source is not None
+        and bool(source.producer_url)
+        and bool(feed.entity_types)
+    )
+
+
+def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
+    """Whether a transit handle sends its ``api_key`` to this realtime feed.
+
+    True for a feed a handle fetches (live, with a ``producer_url`` and
+    entity types) whose ``source_info`` places a key: authentication type
+    1 (query parameter) or 2 (header) and an ``api_key_parameter_name`` a
+    key can go under (see :func:`key_name_problem`). A handle refuses to
+    send its key under any other name, so for such a feed this is False.
+    Whether a key is set doesn't matter: this says where one would go.
+    Anything but a realtime feed record raises ``TypeError``.
+    """
+    if not isinstance(feed, (GtfsRtFeed, PublicGtfsRtFeed)):
+        raise TypeError(
+            f"feed must be a GtfsRtFeed or PublicGtfsRtFeed, not {type(feed).__name__}"
+        )
+    source = feed.source_info
+    if (
+        not fetched(feed)
+        or source is None
+        or source.authentication_type not in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
+        or not source.api_key_parameter_name
+    ):
+        return False
+    return (
+        key_name_problem(source.authentication_type, source.api_key_parameter_name)
+        is None
+    )

@@ -64,6 +64,32 @@ def test_parent_station_outside_input_falls_back_to_child_name() -> None:
     ]
 
 
+def test_parents_name_a_station_outside_input() -> None:
+    """With ``parents`` (the dataset's stops), a platform's station is named
+    after the station wherever it is; a parent that is no station, or
+    names no stop, still gives the platform's name."""
+    parents = {
+        stop.id: stop
+        for stop in (
+            _stop("ST1", "Metro Center", location_type=1),
+            _stop("X1", "Not a station", location_type=0),
+        )
+    }
+    groups = group_stations(
+        [
+            _stop("P1", "Platform 1", parent="ST1"),
+            _stop("P2", "Platform 2", parent="X1"),
+            _stop("P3", "Platform 3", parent="GHOST"),
+        ],
+        parents,
+    )
+    assert groups == [
+        StationGroup(id="ST1", name="Metro Center", stop_ids=("P1",)),
+        StationGroup(id="X1", name="Platform 2", stop_ids=("P2",)),
+        StationGroup(id="GHOST", name="Platform 3", stop_ids=("P3",)),
+    ]
+
+
 def test_nameless_platform_with_absent_parent_uses_parent_id() -> None:
     groups = group_stations([_stop("P1", None, parent="ST1", location_type=0)])
     assert groups == [StationGroup(id="ST1", name="ST1", stop_ids=("P1",))]

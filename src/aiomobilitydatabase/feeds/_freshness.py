@@ -11,6 +11,8 @@ freshness information counts as stale.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import re
 import time
@@ -19,12 +21,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
+import aiohttp
+import aiohttp.http
 from yarl import URL
-
-if TYPE_CHECKING:
-    import aiohttp
 
 # RFC 9111 section 1.2.2: a cache treats any delta-seconds value it cannot
 # represent, or larger than this, as this value.
@@ -427,17 +428,73 @@ def _cookie_pairs(values: Iterable[str]) -> tuple[str, ...]:
     """Return Cookie field values as ``name=value`` pairs sorted by name.
 
     Stably -- a repeated name keeps its values in order, since a server may
-    read either.
+    read either. A part without ``=`` stays one (RFC 6265bis reads it as a
+    value with an empty name, not as ``name=``), and sorts as that empty
+    name: among explicit empty names (``=value``), each keeps its place.
     """
     cookies: list[tuple[str, str]] = []
     for value in values:
         for part in value.split(";"):
             if pair := part.strip(_OWS):
-                name, _, cookie = pair.partition("=")
-                cookies.append((name.strip(_OWS), cookie.strip(_OWS)))
+                name, equals, cookie = pair.partition("=")
+                cookies.append((name.strip(_OWS), equals and f"={cookie.strip(_OWS)}"))
+    # A bare part's text is its value, not its name: it sorts as the empty
+    # name it has, so ``p; q`` and ``q; p`` stay apart.
     return tuple(
-        f"{name}={cookie}" for name, cookie in sorted(cookies, key=lambda c: c[0])
+        f"{name}{cookie}"
+        for name, cookie in sorted(cookies, key=lambda c: c[0] if c[1] else "")
     )
+
+
+# An explicit Cookie header aiohttp parses alike in every supported
+# version: plain ``name=value`` pairs (RFC 6265 tokens and cookie-octets).
+# Before 3.12 it reads the header with ``SimpleCookie.load``, which takes
+# attribute names (``path``, ``expires``...) as attributes, skips ``$`` names
+# and stops at a bare name; later versions read it leniently.
+_COOKIE_NAME = re.compile(r"[!#%&'*+\-.^_`|~0-9A-Za-z][!#$%&'*+\-.^_`|~0-9A-Za-z]*")
+_COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*")
+_COOKIE_ATTRIBUTES = frozenset(
+    {
+        "comment",
+        "domain",
+        "expires",
+        "httponly",
+        "max-age",
+        "partitioned",
+        "path",
+        "samesite",
+        "secure",
+        "version",
+    }
+)
+
+
+def _parsed_cookie_header(value: str) -> dict[str, str] | None:
+    """Return the cookies aiohttp reads from ``value``, the last of a name kept.
+
+    None (unknown) when any pair isn't plain ``name=value`` (see
+    ``_COOKIE_NAME``), or an empty one comes before a pair (``a=1;;b=2``,
+    ``;a=1``: ``SimpleCookie.load`` stops there, later aiohttp reads on):
+    the versions aiohttp supports read those differently.
+    """
+    cookies: dict[str, str] = {}
+    gap = False
+    for part in value.split(";"):
+        if not (pair := part.strip(_OWS)):
+            gap = True
+            continue
+        if gap:
+            return None
+        name, equals, cookie = pair.partition("=")
+        if (
+            not equals
+            or not _COOKIE_NAME.fullmatch(name)
+            or name.lower() in _COOKIE_ATTRIBUTES
+            or not _COOKIE_VALUE.fullmatch(cookie)
+        ):
+            return None
+        cookies[name] = cookie
+    return cookies
 
 
 def request_fields(
@@ -448,8 +505,10 @@ def request_fields(
     The session's default headers merged with ``headers`` as aiohttp merges
     them (a request header replaces the defaults' same-named one, whatever
     its case; a later spelling of one name replaces an earlier one), and
-    the cookies sent: explicit Cookie headers, then the session jar's for
-    ``url``, canonical (see :func:`_cookie_pairs`), and the session's
+    the cookies sent, canonical (see :func:`_cookie_pairs`): the explicit
+    Cookie headers as given when the session jar holds none for ``url``,
+    else the first of them parsed with the jar's replacing same-named ones
+    (as aiohttp rewrites it), and the session's
     ``auth`` as the Authorization it sends when nothing sets one. aiohttp's
     automatic headers are left out: unless set here, they are fixed for the
     process. A stored response's Vary is matched against them: the
@@ -458,7 +517,9 @@ def request_fields(
 
     None (unknown) when the session has client middlewares (aiohttp 3.12+)
     or trace configs: those can add a header the prediction can't see, so
-    any response with a Vary is revalidated rather than matched.
+    any response with a Vary is revalidated rather than matched. None too
+    when aiohttp would rewrite an explicit Cookie header that isn't plain
+    ``name=value`` pairs, which its versions read differently.
     """
     if getattr(session, "_middlewares", ()) or getattr(session, "trace_configs", ()):
         return None
@@ -474,9 +535,16 @@ def request_fields(
             added.add(key)
     explicit = fields.pop("cookie", [])
     jar = session.cookie_jar.filter_cookies(URL(url))
-    pairs = _cookie_pairs(
-        [*explicit, *(f"{morsel.key}={morsel.coded_value}" for morsel in jar.values())]
-    )
+    if not jar:
+        pairs = _cookie_pairs(explicit)  # aiohttp sends them as given
+    else:
+        # aiohttp rewrites the Cookie header then: the first explicit one,
+        # parsed, with the jar's cookies replacing same-named ones.
+        merged = _parsed_cookie_header(explicit[0]) if explicit else {}
+        if merged is None:
+            return None
+        merged.update((morsel.key, morsel.coded_value) for morsel in jar.values())
+        pairs = tuple(f"{name}={value}" for name, value in sorted(merged.items()))
     # Deprecated in aiohttp 3.14 (and gone in 4), but still sent while set.
     auth = getattr(session, "auth", None)
     if auth is not None and "authorization" not in fields:
@@ -639,6 +707,109 @@ def _selects(stored: Fields, new: Fields) -> bool:
     return tag_matches and modified_matches
 
 
+def validators_to_keep(fields: Fields, received_at: datetime) -> Validators | None:
+    """Return the validators to keep from a response, to revalidate it later.
+
+    Pinned at receipt as the cache pins a stored response's (see
+    :func:`_received`). None when it offers none, or may not be reused:
+    ``no-store`` forbids keeping any part of it (RFC 9111 section
+    5.2.2.5), and a Vary of ``*`` matches no later request (section 4.1).
+    Any other Vary is the keeper's to honor: keep the validators with the
+    :func:`request_sha256` of the fields it names, and send them only with
+    a request whose fields give the same.
+    """
+    if reuse_forbidden(fields):
+        return None
+    return Validators.from_fields(_received(fields, received_at))
+
+
+def reuse_forbidden(fields: Fields) -> bool:
+    """Whether nothing of a response may be kept to reuse (see above).
+
+    ``no-store`` (RFC 9111 section 5.2.2.5), or a Vary of ``*`` (section
+    4.1). A 304's fields update the stored response's (section 4.3.4), so
+    a 304 saying so ends the reuse of what was kept too.
+    """
+    directives, _invalid = _directives(fields.get("cache-control", ()))
+    return "no-store" in directives or _varies_by_everything(fields)
+
+
+def vary_of(fields: Fields) -> tuple[str, ...]:
+    """Return the request fields a response's Vary names: lower-cased, sorted."""
+    return tuple(sorted(_vary_names(fields)))
+
+
+def predicted_fields(
+    session: aiohttp.ClientSession, url: str, headers: Mapping[str, str]
+) -> dict[str, tuple[str, ...]] | None:
+    """Return every header field a GET of ``url`` will carry, as far as known.
+
+    :func:`request_fields`, plus aiohttp's automatic Accept,
+    Accept-Encoding and User-Agent as this process's aiohttp sends them
+    (each unless set, or skipped by the session): a prediction kept on
+    disk outlives the process, and another aiohttp or Python may send
+    others. A Host set here is included; the URL's own is left out (the
+    URL names it). None (unknown) when :func:`request_fields` can't tell,
+    the session builds its requests with a class of its own, this aiohttp
+    doesn't name its defaults where they are read, or the session trusts
+    the environment and nothing sets an Authorization (aiohttp then sends
+    one from ``.netrc``).
+    """
+    fields = request_fields(session, url, headers)
+    request_class = getattr(session, "_request_class", None)
+    defaults = getattr(request_class, "DEFAULT_HEADERS", None)
+    if (
+        fields is None
+        or request_class is not aiohttp.ClientRequest
+        or not isinstance(defaults, Mapping)
+    ):
+        return None
+    if getattr(session, "trust_env", True) and "authorization" not in fields:
+        return None
+    automatic = {
+        **{name.lower(): value for name, value in defaults.items()},
+        "user-agent": aiohttp.http.SERVER_SOFTWARE,
+    }
+    skipped = {name.lower() for name in getattr(session, "skip_auto_headers", ())}
+    for name, value in automatic.items():
+        if name not in fields and name not in skipped:
+            fields[name] = (value,)
+    return fields
+
+
+def request_sha256(names: Iterable[str], predicted: Fields | None) -> str | None:
+    """Return a digest of the request fields ``names`` (a Vary's) in ``predicted``.
+
+    What a response's Vary nominates, as the request that drew it carried
+    them (:func:`predicted_fields`): a later request may reuse what was
+    kept from that response -- revalidate it -- only when its own fields
+    give the same digest (RFC 9111 section 4.1). A named field absent from
+    the request is part of the digest as absent; so is a Host taken from
+    the URL, which is kept alongside. None when the fields are unknown and
+    a Vary names any: nothing can be keyed.
+    """
+    named = sorted({name.lower() for name in names})
+    if named and predicted is None:
+        return None
+    present = predicted or {}
+    payload = [[name, list(present.get(name, ()))] for name in named]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+def revalidates(kept: Validators, fields: Fields, received_at: datetime) -> bool:
+    """Whether a 304 with ``fields`` identifies the response ``kept`` came from.
+
+    RFC 9111 section 4.3.4, as the cache applies it (:func:`_selects`),
+    with ``kept`` standing in for the stored response's fields.
+    """
+    stored: dict[str, tuple[str, ...]] = {}
+    if kept.etag:
+        stored["etag"] = (kept.etag,)
+    if kept.last_modified:
+        stored["last-modified"] = (kept.last_modified,)
+    return _selects(stored, _received(fields, received_at))
+
+
 # Stands in for a date that named no instant when its response arrived.
 _NO_INSTANT = "-"
 
@@ -658,7 +829,8 @@ def _received(fields: Fields, received_at: datetime) -> Fields:
     304 lacking one replaces the stored Date instead of leaving it to age.
     """
     received_at = received_at.astimezone(UTC)
-    pinned = dict(fields)
+    # Tuples: a stored response's fields never share a list with a caller.
+    pinned = {name: tuple(values) for name, values in fields.items()}
     for name in ("date", "expires", "last-modified"):
         value = _first(fields, name)
         # IMF-fixdate text, a leap second's :60 included: an IMF-fixdate as
@@ -725,6 +897,21 @@ class _Entry[T]:
     # kept apart: its request was the original one, the predicted one.
     hop_vary: tuple[str, ...] = ()
     first_hop_vary: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Stored[T]:
+    """A stored response, as :meth:`FreshnessCache.stored` reports it.
+
+    ``fields`` are the stored header fields (304s merged in), read-only;
+    ``url`` the resource that answered; ``redirected`` whether redirects
+    led there.
+    """
+
+    value: T
+    fields: Fields
+    url: str | None
+    redirected: bool
 
 
 def _hop_freshness(response: Response[object]) -> list[Freshness]:
@@ -821,7 +1008,9 @@ class FreshnessCache[T]:
     those its Vary nominates (RFC 9111 section 4.1): ``get`` takes the
     controlled fields the next request would carry (see
     :func:`request_fields`) and fetches whenever they differ from the
-    stored response's -- a cookie the producer set since, say. A
+    stored response's -- a cookie the producer set since, say -- and then
+    unconditionally: the stored validators identify another variant, which
+    a 304 matching only its Last-Modified would wrongly stand for. A
     selecting 304 makes the stored response the answer to the request that
     drew it. Concurrent ``get`` calls for one key with the same request
     fields share one fetch -- callers that joined before it was sent, which
@@ -877,14 +1066,31 @@ class FreshnessCache[T]:
         )
 
     async def get(
-        self, key: str, fetch: Fetch[T], *, request_fields: Fields | None = _NONE
+        self,
+        key: str,
+        fetch: Fetch[T],
+        *,
+        request_fields: Fields | None = _NONE,
+        predict: Callable[[], Fields | None] | None = None,
     ) -> T:
         """Return the value for ``key``, fetching only when it is not fresh.
 
         ``request_fields`` are the predicted header fields ``fetch``'s
         request will carry (see :func:`request_fields`; default none; None:
-        unknown), which a stored response's Vary must match.
+        unknown), which a stored response's Vary must match. ``predict``,
+        when given, predicts them instead -- now, and again before each
+        request is sent, under the key's lock: a fetch this call waited
+        for may have changed them (a cookie its answer set), and the fields
+        the request actually carries decide whether a stored response
+        answers it, whether its validators go with it, and what the answer
+        is stored as answering. Callers join a fetch by the fields they
+        predicted on arrival. ``predict`` may raise, ending the fetch for
+        every caller sharing it, as ``fetch`` may. A fetch holds the key's
+        lock, so awaiting ``get`` for the same key from inside ``fetch``
+        deadlocks.
         """
+        if predict is not None:
+            request_fields = predict()
         entry = self._entries.get(key)
         if entry is not None and self._fresh(entry, request_fields):
             return entry.value
@@ -892,7 +1098,9 @@ class FreshnessCache[T]:
         slot = (key, _frozen(request_fields))
         task = self._in_flight.get(slot)
         if task is None:
-            task = asyncio.ensure_future(self._refresh(slot, fetch, request_fields))
+            task = asyncio.ensure_future(
+                self._refresh(slot, fetch, request_fields, predict)
+            )
             # An eager task factory can run the request -- or all of it --
             # inside ensure_future: one already sent must never be joined.
             if not task.done() and task not in self._sent:
@@ -904,6 +1112,91 @@ class FreshnessCache[T]:
         # every waiter abandoned).
         await asyncio.wait((task,))
         return task.result()
+
+    def remaining(self, key: str) -> float | None:
+        """Return how long the stored response for ``key`` stays fresh (seconds).
+
+        None when nothing is stored, zero once stale. Counts the stored
+        response's own lifetime only: a request whose Vary-nominated fields
+        differ is not answered by it even while this is positive.
+        """
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        return max(0.0, entry.lifetime - (self._clock() - entry.stored_at))
+
+    def stored(self, key: str) -> Stored[T] | None:
+        """Return the stored response for ``key``, or None."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        return Stored(
+            value=entry.value,
+            fields=MappingProxyType(dict(entry.fields)),
+            url=entry.url,
+            redirected=entry.redirected,
+        )
+
+    def seed(self, key: str, value: T, fields: Fields, url: str | None) -> bool:
+        """Store ``value`` as a stale response for ``key``; False if not stored.
+
+        For a response kept elsewhere (on disk): stale, so the next
+        :meth:`get` revalidates it with the validators in ``fields``, and a
+        selecting 304 makes it fresh as any stored response. Its request
+        fields are unknown (None): with a Vary in ``fields`` no request can
+        be shown to match it, so it is asked for unconditionally. ``url`` is
+        the resource that answered, which alone may be asked with its
+        validators.
+
+        Not stored when a response is stored already, or ``fields`` forbid
+        storing it (``no-store``, ``Vary: *``). Field names are read in any
+        case, and dates are read as on receipt (see :func:`_received`): a
+        Last-Modified that is no HTTP-date validates nothing.
+        """
+        if key in self._entries:
+            return False
+        named: dict[str, list[str]] = {}
+        for name, values in fields.items():
+            named.setdefault(name.lower(), []).extend(values)
+        now = datetime.now(UTC)
+        pinned = _received(named, now)
+        if not freshness_of(pinned, requested_at=now, received_at=now).storable:
+            return False
+        self._entries[key] = _Entry(
+            value=value,
+            fields=pinned,
+            stored_at=self._clock(),
+            lifetime=0.0,
+            request_fields=None,
+            url=url,
+        )
+        return True
+
+    def discard(self, key: str) -> None:
+        """Forget the stored response for ``key``, validators and all."""
+        self._entries.pop(key, None)
+
+    async def discard_if_stale(self, key: str, value: T) -> bool:
+        """Forget the stored response for ``key`` if it is ``value`` and stale.
+
+        Returns whether it did. Takes the key's lock first: a fetch of the
+        key holds it while its request is out, so a revalidation in flight
+        finishes before the check, and one that made the entry fresh again
+        keeps it. For a timer dropping an entry when its freshness ends.
+        Awaiting it for a key from inside that key's fetch deadlocks, since
+        the fetch holds the lock it waits for.
+        """
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        async with lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.value is not value:
+                return False
+            if self._clock() - entry.stored_at < entry.lifetime:
+                return False
+            del self._entries[key]
+            return True
 
     def _finished(self, slot: _Slot, task: asyncio.Task[T]) -> None:
         # Normally _refresh already left _in_flight; this covers a task
@@ -937,7 +1230,11 @@ class FreshnessCache[T]:
         )
 
     async def _refresh(
-        self, slot: _Slot, fetch: Fetch[T], upcoming: Fields | None
+        self,
+        slot: _Slot,
+        fetch: Fetch[T],
+        upcoming: Fields | None,
+        predict: Callable[[], Fields | None] | None,
     ) -> T:
         key = slot[0]
         try:
@@ -945,6 +1242,10 @@ class FreshnessCache[T]:
             if lock is None:
                 lock = self._locks[key] = asyncio.Lock()
             async with lock:
+                if predict is not None:
+                    # A fetch this one waited for may have changed what
+                    # its request carries (a cookie its answer set).
+                    upcoming = predict()
                 # Another fetch for this key may have stored what this
                 # request needs while it waited.
                 entry = self._entries.get(key)
@@ -958,21 +1259,29 @@ class FreshnessCache[T]:
                     self._sent.add(current)
                 if self._in_flight.get(slot) is current:
                     del self._in_flight[slot]
-                return await self._revalidate(key, fetch, upcoming)
+                return await self._revalidate(key, fetch, upcoming, predict)
         finally:
             if self._in_flight.get(slot) is asyncio.current_task():
                 del self._in_flight[slot]
 
     async def _revalidate(
-        self, key: str, fetch: Fetch[T], upcoming: Fields | None
+        self,
+        key: str,
+        fetch: Fetch[T],
+        upcoming: Fields | None,
+        predict: Callable[[], Fields | None] | None,
     ) -> T:
         entry = self._entries.get(key)
-        # A request carrying no-store: no part of any response to it may be
-        # stored (RFC 9111 section 5.2.1.5) -- a 304 updates nothing either.
-        # (The other request directives are advisory, section 5.2.1.)
-        asked = (upcoming or {}).get("cache-control", ())
-        keep = "no-store" not in _directives(asked)[0]
-        validators = Validators.from_fields(entry.fields, entry.url) if entry else None
+        # Only a stored response that answers this request may make it
+        # conditional: one drawn by other Vary-nominated fields -- or by
+        # fields unknown, as a copy seeded from disk -- is another variant,
+        # which a 304 matching its Last-Modified would wrongly stand for.
+        # As the static dataset GET decides (see transit._sendable).
+        validators = (
+            Validators.from_fields(entry.fields, entry.url)
+            if entry is not None and _entry_matches(entry, upcoming)
+            else None
+        )
         requested = self._clock()
         response = await fetch(validators=validators)
         if (
@@ -988,10 +1297,19 @@ class FreshnessCache[T]:
         ):
             # A 304 that doesn't identify the stored response -- or comes
             # from another resource, a redirect having moved -- can't update
-            # it (RFC 9111 section 4.3.4): ask again, unconditionally.
+            # it (RFC 9111 section 4.3.4): ask again, unconditionally --
+            # with what that request carries, the 304 having perhaps set a
+            # cookie.
+            if predict is not None:
+                upcoming = predict()
             validators = None
             requested = self._clock()
             response = await fetch(validators=None)
+        # A request carrying no-store: no part of any response to it may be
+        # stored (RFC 9111 section 5.2.1.5) -- a 304 updates nothing either.
+        # (The other request directives are advisory, section 5.2.1.)
+        asked = (upcoming or {}).get("cache-control", ())
+        keep = "no-store" not in _directives(asked)[0]
         fields = _received(response.fields, response.received_at)
         if response.value is None:
             if entry is None or validators is None:

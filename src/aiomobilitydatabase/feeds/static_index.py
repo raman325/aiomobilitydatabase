@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .._json import loads as json_loads
 from ._booking import booking_window
 from ._numbers import ascii_number, exact_number
+from ._static_validators import DatasetValidators
 from .exceptions import FeedParseError
 from .geo import polygon_is_valid
 from .models import (
@@ -282,7 +283,10 @@ def _column_types() -> dict[str, type]:
             for _cid, name, declared, *_rest in conn.execute(
                 f"PRAGMA table_info({table})"
             ).fetchall():
-                assert found.setdefault(name, kinds[declared]) is kinds[declared]
+                # Not an assert: ``python -O`` would strip the setdefault.
+                kind = kinds[declared]
+                if found.setdefault(name, kind) is not kind:
+                    raise RuntimeError(f"column {name} has two types")
         return found
     finally:
         conn.close()
@@ -1177,6 +1181,60 @@ def _timepoint_exact(stored: int | None) -> bool | None:
     return None if stored is None else bool(stored)
 
 
+class BuildCancelledError(Exception):
+    """A build stopped because its ``cancelled`` check said so.
+
+    A plain Exception, outside ``_READ_ERRORS``: the CSV readers turn those
+    into FeedParseError, and a cancelled build is no parse problem.
+    """
+
+
+def _checkpointed(
+    progress: Callable[[int, int | None], None] | None,
+    cancelled: Callable[[], bool] | None,
+) -> Callable[[int, int | None], None] | None:
+    """Return ``progress`` with a cancellation check before each report.
+
+    The loaders report after each file and every ``_BATCH_SIZE`` rows within
+    one, so a cancelled build stops within a batch. None when neither is
+    given: the loaders then skip reporting entirely.
+    """
+    if cancelled is None:
+        return progress
+
+    def step(done: int, total: int | None) -> None:
+        if cancelled():
+            raise BuildCancelledError
+        if progress is not None:
+            progress(done, total)
+
+    return step
+
+
+def _stop_if_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    """Raise :class:`BuildCancelledError` once ``cancelled`` answers True."""
+    if cancelled is not None and cancelled():
+        raise BuildCancelledError
+
+
+def _install(
+    build_path: str, db_target: str, cancelled: Callable[[], bool] | None
+) -> None:
+    """Move a finished scratch file over ``db_target``: the last checkpoint.
+
+    A build cancelled at this point, or a rename that fails, removes the
+    scratch file and leaves ``db_target`` untouched. Kept out of ``build``
+    so its cleanup branches don't push ``build`` past ruff's branch and
+    statement limits.
+    """
+    try:
+        _stop_if_cancelled(cancelled)
+        Path(build_path).replace(db_target)
+    except (BuildCancelledError, OSError):
+        Path(build_path).unlink(missing_ok=True)
+        raise
+
+
 def _reporter(
     progress: Callable[[int, int | None], None] | None,
     fp: IO[bytes],
@@ -1460,12 +1518,19 @@ class StaticIndex:
     """Read interface over the built SQLite database."""
 
     def __init__(
-        self, conn: sqlite3.Connection, dataset_id: str, timezone_name: str
+        self,
+        conn: sqlite3.Connection,
+        dataset_id: str,
+        timezone_name: str,
     ) -> None:
         """Wrap an open connection. Use ``build``/``open_cached`` instead."""
         self._conn = conn
         self.dataset_id = dataset_id
         self.timezone_name = timezone_name
+        # The validators of the response that delivered the dataset, as the
+        # acquisition learned them: kept beside the file (see
+        # save_validators), never in it, and an open never reads them back.
+        self.validators: DatasetValidators | None = None
         self._tz = ZoneInfo(timezone_name)
         self._last_dates: dict[str, date] | None = None
         self._first_dates: dict[str, date] | None = None
@@ -1484,6 +1549,8 @@ class StaticIndex:
         dataset_id: str,
         timezone_name: str | None,
         progress: Callable[[int, int | None], None] | None = None,
+        *,
+        cancelled: Callable[[], bool] | None = None,
     ) -> StaticIndex:
         """Parse the GTFS zip into a fresh database.
 
@@ -1495,12 +1562,18 @@ class StaticIndex:
         target never write into each other's file. ``progress``,
         when given, is called with ``(done_bytes, total_bytes)`` as each
         source file is parsed (``total_bytes`` may be ``None``).
+        ``cancelled``, when given, is asked before the zip is opened, before
+        each progress report, before the commit and before the rename; once
+        it answers True the build raises :class:`BuildCancelledError`, its
+        scratch file removed and ``db_target`` untouched.
 
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
         catalog's ``timezone_name`` is used only when agency.txt names no
         valid zone (absent file, blank cell, unknown name).
         """
+        _stop_if_cancelled(cancelled)
+        step = _checkpointed(progress, cancelled)
         with _open_zip(zip_path) as archive:
             names = set(archive.namelist())
             # Before the timezone: a zip whose files sit in a subfolder has
@@ -1528,7 +1601,7 @@ class StaticIndex:
             try:
                 conn = sqlite3.connect(build_path, check_same_thread=False)
                 conn.executescript(_SCHEMA)
-                cls._load_all(conn, archive, names, progress)
+                cls._load_all(conn, archive, names, step)
                 cls._store_first_departures(conn)
                 conn.executemany(
                     "INSERT INTO meta (key, value) VALUES (?, ?)",
@@ -1538,6 +1611,7 @@ class StaticIndex:
                         ("timezone", timezone_name),
                     ],
                 )
+                _stop_if_cancelled(cancelled)
                 # Single commit for the whole build: sqlite3's implicit-BEGIN
                 # semantics already wrap everything above in one transaction,
                 # so a mid-build commit would only risk leaving a partially
@@ -1552,11 +1626,7 @@ class StaticIndex:
         if in_memory:
             return cls(conn, dataset_id, timezone_name)
         conn.close()
-        try:
-            Path(build_path).replace(db_target)
-        except OSError:
-            Path(build_path).unlink(missing_ok=True)
-            raise
+        _install(build_path, db_target, cancelled)
         # Reopened by name: a concurrent build of the same target may have
         # replaced ours since the rename. Label the index with the dataset
         # the file actually holds, so it is never served as another (the
@@ -1639,6 +1709,33 @@ class StaticIndex:
             # __init__, one layer below the guards above.
             conn.close()
             return None
+
+    @staticmethod
+    def stored_dataset(db_path: Path) -> str | None:
+        """Return the id of the dataset the index at ``db_path`` holds.
+
+        Reads its meta only: :meth:`open_cached` checks the file when the
+        index is opened. None when there is no index of this schema there.
+        Total, as :meth:`open_cached` is.
+        """
+        if not Path(db_path).is_file():
+            return None
+        try:
+            conn = sqlite3.connect(
+                f"{_file_uri(str(db_path))}?mode=ro", uri=True, check_same_thread=False
+            )
+        except _CACHE_DAMAGE:
+            return None
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        except _CACHE_DAMAGE:
+            return None
+        finally:
+            conn.close()
+        dataset_id = meta.get("dataset_id")
+        if meta.get("schema_version") != str(SCHEMA_VERSION):
+            return None
+        return dataset_id if isinstance(dataset_id, str) else None
 
     @staticmethod
     def _intact(conn: sqlite3.Connection) -> bool:
@@ -3455,6 +3552,65 @@ class StaticIndex:
             )
         ]
 
+    def route_ids_serving_stops(self, stop_ids: Sequence[str]) -> list[str]:
+        """Return the ids of routes with a scheduled stop_time at the stops, sorted.
+
+        Ids only: the handle takes the routes from its snapshot.
+        """
+        rows = self._select(
+            "SELECT DISTINCT r.id FROM stop_times st "
+            "JOIN trips t ON t.id = st.trip_id "
+            "JOIN routes r ON r.id = t.route_id "
+            f"WHERE st.stop_id IN {_IDS}",
+            [_ids(stop_ids)],
+        )
+        # Slices of a long id list each answer DISTINCT on their own.
+        return sorted({route_id for (route_id,) in rows})
+
+    def route_calls(
+        self,
+        *,
+        stop_ids: Sequence[str] | None,
+        route_ids: Sequence[str] | None,
+    ) -> set[tuple[str | None, str, int | None]]:
+        """Return the distinct (stop_id, route_id, direction_id) of scheduled calls.
+
+        With ``stop_ids``, each call at one of them, by its trip's route and
+        ``direction_id`` (None for a trip without one); with ``route_ids``
+        too, of those routes only. Without ``stop_ids``, every trip of the
+        routes, with stop_id None: the routes run anywhere. One of the two
+        must be given.
+        """
+        if stop_ids is None:
+            assert route_ids is not None
+            rows = [
+                (None, route_id, direction_id)
+                for route_id, direction_id in self._select(
+                    "SELECT DISTINCT route_id, direction_id FROM trips "
+                    f"WHERE route_id IN {_IDS}",
+                    [_ids(route_ids)],
+                )
+            ]
+        elif route_ids is None:
+            rows = self._select(
+                "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
+                "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
+                f"WHERE st.stop_id IN {_IDS}",
+                [_ids(stop_ids)],
+            )
+        else:
+            rows = self._select(
+                "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
+                "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
+                f"WHERE st.stop_id IN {_IDS} AND t.route_id IN {_IDS}",
+                [_ids(stop_ids), _ids(route_ids)],
+            )
+        # Slices of a long id list each answer DISTINCT on their own.
+        return {
+            (stop_id, route_id, direction_id)
+            for stop_id, route_id, direction_id in rows
+        }
+
     def headsigns_serving(self, stop_id: str, route_id: str | None = None) -> list[str]:
         """Distinct headsigns shown at a stop, optionally narrowed to one route.
 
@@ -3730,10 +3886,10 @@ class StaticIndex:
             f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
         )
         params: list[object] = [_ids(stop_ids)]
-        if route_ids:
+        if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
-        if headsigns:
+        if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
         sql += " GROUP BY t.service_id"
@@ -4181,7 +4337,8 @@ class StaticIndex:
         materialized repetition, under synthetic ``{trip_id}#{start_secs}``
         trip ids (see ``_load_frequencies``); the bare template trip id
         never appears. ``route_ids``/``headsigns`` (the headsign at the stop)
-        narrow the rows in SQL; None or empty means no narrowing.
+        narrow the rows in SQL; None means no narrowing, an empty list
+        matches nothing.
         """
         results: list[ScheduledDeparture] = []
         for (
@@ -4249,10 +4406,10 @@ class StaticIndex:
             f"{window_sql}"
         )
         params: list[object] = [_ids(stop_ids), _ids(active), *window_params]
-        if route_ids:
+        if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
-        if headsigns:
+        if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
         for (

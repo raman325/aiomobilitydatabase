@@ -1195,3 +1195,11 @@ async def test_a_numeric_vehicle_type_id_reads_as_written(
     ids = [found.id for found in await handle.get_vehicle_types()]
     # The fixture's others keep their ids (one has none and is skipped).
     assert ids == [*([type_id] if type_id is not None else []), "scooter"]
+
+
+def test_a_gbfs_alert_refuses_a_naive_instant() -> None:
+    # No periods: nothing to compare with, so only the refusal can raise.
+    alert = _gbfs_alert()
+    assert alert.is_active(datetime(2026, 7, 1, tzinfo=UTC))
+    with pytest.raises(ValueError, match="at must be timezone-aware"):
+        alert.is_active(datetime(2026, 7, 1))

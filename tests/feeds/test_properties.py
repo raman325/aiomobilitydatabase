@@ -88,7 +88,11 @@ from aiomobilitydatabase.feeds.static_index import (
     _strict_int,
     parse_gtfs_time,
 )
-from aiomobilitydatabase.feeds.transit import TransitFeedHandle, group_stations
+from aiomobilitydatabase.feeds.transit import (
+    TransitFeedHandle,
+    _Snapshot,
+    group_stations,
+)
 
 from tests.feeds.fixtures import (
     _FILES,
@@ -619,7 +623,7 @@ def _point_at(
     -179.6, so the naive linear bbox comparison happened to still "work" by
     accident.
     """
-    radius = 6_371_000.0  # must match geo._EARTH_RADIUS_M
+    radius = 6_371_000.0  # must match _geo._EARTH_RADIUS_M
     delta = distance_m / radius
     theta = math.radians(bearing_deg)
     phi1 = math.radians(lat)
@@ -1652,7 +1656,11 @@ def _run_gbfs_probe(status: int, body: bytes, content_type: str) -> str:
                 )
                 try:
                     await handle._document("system_information")
-                except (SourceConnectionError, FeedParseError):
+                except (
+                    SourceAuthenticationError,
+                    SourceConnectionError,
+                    FeedParseError,
+                ):
                     return "ours"
                 return "success"
         finally:
@@ -1940,39 +1948,57 @@ def _random_gtfs_zip(draw: st.DrawFn) -> bytes:
 # review found upcoming_trips non-empty on ~1.5% of draws (3/206) and the
 # determinism property on ~17% -- low enough that most assertions ran on
 # empty results. The biased strategies below must keep the non-empty rate
-# healthy, and the *_nonvacuity_rate guard tests (which pytest runs AFTER
-# their property, in definition order) fail the suite if it collapses.
+# healthy, and the *_nonvacuity_rate guard tests fail the suite if it
+# collapses.
+#
 # Non-vacuity tallies for the two generated-feed query properties below.
 #
 # These stay module-level because the properties that write to them are
-# plain @given functions, and the fragility worth fixing is not WHERE the
-# counts live -- a pytest stash is global mutable state too, keyed on the
-# config instead of the module, with identical ordering semantics -- but
-# that the guard assertions used to depend on running AFTER the property.
-# Each guard now seeds its own measurement when it finds an empty tally
-# (see _seeded_tally), which makes it correct when selected alone with -k,
-# under a random-order plugin, and on an xdist worker that received the
-# guard but not the property.
+# plain @given functions. Each guard measures the rate itself, with a
+# derandomized run of its property's body over the same strategies (see
+# _measured_tally): its own fixed draws, never the property's random ones
+# or the example database, so the guard's verdict is the same on every run
+# -- correct when selected alone with -k, under a random-order plugin, and
+# on an xdist worker that received the guard but not the property. A
+# random run could fall under the floor by chance (one did: 2 of ~10).
 #
 # Honest-measurement caveat: a count is bumped once per example that
-# reached the assertions, including Hypothesis's reuse-phase replays of
-# database entries, so "examples" can exceed max_examples. Both counters
-# are bumped together, so the RATE the guards assert is unaffected; only
-# the absolute floor is (upward, i.e. conservatively).
+# reached the assertions; examples a feed's build rejects never do, so
+# "examples" can be below max_examples.
 _DEPARTURES_VACUITY = {"examples": 0, "nonempty": 0}
 _TRIPS_VACUITY = {"examples": 0, "nonempty": 0}
+# The draws of both properties, and of their guards' measured runs: one
+# definition, so a guard always measures the strategies its property uses.
+_GENERATED_FEED_DRAWS: dict[str, st.SearchStrategy[object]] = {
+    "zip_bytes": _random_gtfs_zip(),
+    "data": st.data(),
+}
 
 
-def _seeded_tally(
-    tally: dict[str, int], property_test: Callable[[], None]
+def _measured_tally(
+    tally: dict[str, int], property_test: Callable[..., None]
 ) -> dict[str, int]:
-    """Return ``tally``, first running ``property_test`` if it is empty.
+    """Return ``tally`` as a derandomized run of ``property_test`` fills it.
 
-    An empty tally means the property has not run in this process yet, so
-    the guard would otherwise assert on nothing.
+    The property's body (its ``inner_test``) under the same strategies
+    (:data:`_GENERATED_FEED_DRAWS`, which the property is given), with
+    fixed draws and no example database.
     """
-    if not tally["examples"]:
-        property_test()
+    tally.update(examples=0, nonempty=0)
+    inner = property_test.hypothesis.inner_test  # type: ignore[attr-defined]
+
+    def body(**drawn: object) -> None:
+        # A plain function: the inner test carries the property's settings.
+        inner(**drawn)
+
+    measured = settings(
+        max_examples=25,
+        deadline=None,
+        derandomize=True,
+        database=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )(given(**_GENERATED_FEED_DRAWS)(body))
+    measured()
     return tally
 
 
@@ -1986,7 +2012,7 @@ _GEN_PROBE_NOWS = (
 )
 
 
-@given(zip_bytes=_random_gtfs_zip(), data=st.data())
+@given(**_GENERATED_FEED_DRAWS)
 @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_upcoming_departures_deterministic(
     zip_bytes: bytes, data: st.DataObject
@@ -2070,13 +2096,13 @@ def test_upcoming_departures_deterministic(
 
 def test_upcoming_departures_nonvacuity_rate() -> None:
     """Guard for the property above: fail if its non-empty rate collapses."""
-    tally = _seeded_tally(_DEPARTURES_VACUITY, test_upcoming_departures_deterministic)
+    tally = _measured_tally(_DEPARTURES_VACUITY, test_upcoming_departures_deterministic)
     examples = tally["examples"]
-    assert examples > 0, "no example reached the assertions even after seeding"
+    assert examples > 0, "no example reached the assertions"
     assert tally["nonempty"] >= max(3, examples // 5)
 
 
-@given(zip_bytes=_random_gtfs_zip(), data=st.data())
+@given(**_GENERATED_FEED_DRAWS)
 @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_upcoming_trips_invariants(zip_bytes: bytes, data: st.DataObject) -> None:
     """Over messy generated feeds: identical origin→destination queries are
@@ -2154,9 +2180,9 @@ def test_upcoming_trips_invariants(zip_bytes: bytes, data: st.DataObject) -> Non
 
 def test_upcoming_trips_nonvacuity_rate() -> None:
     """Guard for the property above: fail if its non-empty rate collapses."""
-    tally = _seeded_tally(_TRIPS_VACUITY, test_upcoming_trips_invariants)
+    tally = _measured_tally(_TRIPS_VACUITY, test_upcoming_trips_invariants)
     examples = tally["examples"]
-    assert examples > 0, "no example reached the assertions even after seeding"
+    assert examples > 0, "no example reached the assertions"
     assert tally["nonempty"] >= max(3, examples // 5)
 
 
@@ -3251,7 +3277,7 @@ def test_generated_feeds_end_to_end_totality(
         # dropped coordinate-null check) would be caught here).
         zone = Circle(latitude=34.05, longitude=-118.25, radius_m=500_000.0)
         handle = TransitFeedHandle.__new__(TransitFeedHandle)
-        handle._stops = all_stops
+        handle._snapshot = _Snapshot.of(index)
         returned = handle.stops_in(zone)
         assert all(
             s.latitude is not None
@@ -3457,10 +3483,22 @@ def _rt_fetch_count(api: MockApi) -> int:
 def _expected_rt_fetches(queries: list[ArrivalsQuery]) -> int:
     """Realtime fetches one get_arrivals call over ``queries`` must issue.
 
-    One per CALL, never per query -- except that a batch naming no stops at
-    all short-circuits to empty boards before any fetch.
+    One per CALL, never per query -- except that a batch whose every query
+    matches nothing (an empty stop, route or headsign list: None is no
+    filter) or asks for no row (``limit=0``) short-circuits to empty boards
+    before any fetch.
     """
-    return 1 if any(query.stop_ids for query in queries) else 0
+    return (
+        1
+        if any(
+            query.stop_ids
+            and query.route_ids != ()
+            and query.headsigns != ()
+            and query.limit != 0
+            for query in queries
+        )
+        else 0
+    )
 
 
 @dataclass(frozen=True)
@@ -3771,8 +3809,8 @@ def test_arrivals_headsign_filter_matches_oracle(
     letting a None headsign through) cannot agree with it.
 
     RT-added rows announce no headsign, so a non-empty filter never returns
-    one; an EMPTY list narrows nothing, for ``headsigns`` and ``route_ids``
-    alike, which nothing else asserts.
+    one; an EMPTY list matches nothing, for ``headsigns`` and ``route_ids``
+    alike, RT-added rows included.
     """
     msg, added_ids, headsigns, limit = scenario
     allowed = set(headsigns)
@@ -3788,7 +3826,7 @@ def test_arrivals_headsign_filter_matches_oracle(
         _HEADSIGN_NOW,
         _HEADSIGN_LOOKAHEAD,
     )
-    [[board, filtered, unnarrowed]] = boards
+    [[board, filtered, nothing]] = boards
     # Non-vacuity: both fixture headsigns must actually be on the board.
     assert {_expected_headsign(row.trip_id, added_ids) for row in board} >= {
         "Downtown",
@@ -3799,14 +3837,11 @@ def test_arrivals_headsign_filter_matches_oracle(
     event(f"limit binds: {limit < len(board)}")
 
     keep = [
-        row
-        for row in board
-        if not allowed or _expected_headsign(row.trip_id, added_ids) in allowed
+        row for row in board if _expected_headsign(row.trip_id, added_ids) in allowed
     ]
     assert filtered == keep[:limit]
-    if allowed:
-        assert all(row.trip_id not in added_ids for row in filtered)
-    assert unnarrowed == board  # empty filter lists narrow nothing
+    assert all(row.trip_id not in added_ids for row in filtered)
+    assert nothing == []  # empty filter lists match nothing
 
 
 _SORT_ADDED_POOL = ["GEN-A", "GEN-B"]

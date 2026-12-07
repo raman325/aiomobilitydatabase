@@ -1,4 +1,4 @@
-"""Zone geometry: circles (bbox prefilter + great-circle distance), polygons."""
+"""Zone geometry: circles (from :mod:`.._geo`), point grids, polygons."""
 
 from __future__ import annotations
 
@@ -7,104 +7,113 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
 from fractions import Fraction
 from typing import NamedTuple
 
+# Defined beside the catalog client (see .._geo), and public here.
+from .._geo import (
+    _BBOX_PAD_M,
+    _BBOX_SAFETY,
+    _FULL_TURN_DEG,
+    _HALF_TURN_DEG,
+    _M_PER_DEG_LAT,
+    Circle,
+    _longitude_half_width,
+    _wrapped_longitude,
+    great_circle_m,
+    in_circle,
+)
 from .models import FlexPolygon
 
-_EARTH_RADIUS_M = 6_371_000.0
-# Derived from _EARTH_RADIUS_M so it stays consistent with great_circle_m forever.
-_M_PER_DEG_LAT = _EARTH_RADIUS_M * math.pi / 180.0
-# The bbox prefilter must strictly enclose the circle. A slightly generous box
-# only costs a few extra distance calls; a tight box wrongly rejects boundary
-# points (e.g. the cos(lat) linearization under-sizes the box at high latitude).
-_BBOX_SAFETY = 1.01
-# ... and by a metre more, for great_circle_m's own rounding: a zero radius
-# scaled by any factor is still zero, but the distance to a point a few ulps
-# from the centre can round to 0.0.
-_BBOX_PAD_M = 1.0
-_HALF_TURN_DEG = 180.0
-_FULL_TURN_DEG = 360.0
+__all__ = [
+    "Circle",
+    "PointGrid",
+    "great_circle_m",
+    "in_circle",
+    "polygon_is_valid",
+    "polygon_overlaps_circle",
+]
+
+# PointGrid's cells: 0.05 degrees (about 5.5 km of latitude) on a side.
+_GRID_CELL_DEG = 0.05
+_GRID_ROWS = 3600  # 180 degrees of latitude
+_GRID_COLUMNS = 7200  # 360 degrees of longitude, wrapping
 
 
-@dataclass(frozen=True)
-class Circle:
-    """A circular geographic zone (matches HA zone entities)."""
-
-    latitude: float
-    longitude: float
-    radius_m: float
+def _grid_row(latitude: float) -> int:
+    """Return the cell row of a latitude, clamped to the grid (poles included)."""
+    row = math.floor((latitude + 90.0) / _GRID_CELL_DEG)
+    return min(max(row, 0), _GRID_ROWS - 1)
 
 
-def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in meters.
+def _grid_column(longitude: float) -> int:
+    """Return the cell column of a longitude, any longitude wrapped onto the grid.
 
-    The atan2 (Vincenty-sphere) form rather than haversine. Haversine
-    computes ``asin(sqrt(a))``, and asin's derivative diverges as a -> 1,
-    so near-antipodal pairs lose all precision: a and (0, 0) to
-    (1e-06, 180) saturates at exactly half the circumference, reporting
-    the two points 0.111 m further apart than they are and VIOLATING the
-    triangle inequality. The atan2 form is conditioned well at both ends
-    of the range, costs the same, and agrees with haversine to float
-    precision over the short distances this library actually queries.
+    Wrapped exactly first (see :func:`_wrapped_longitude`): far past 180,
+    adding the half turn would round away the meridian it names.
     """
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dlambda = math.radians(lon2 - lon1)
-    sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
-    cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
-    cos_phi2, sin_phi2 = math.cos(phi2), math.sin(phi2)
-    numerator = math.hypot(
-        cos_phi2 * sin_dlambda,
-        cos_phi1 * sin_phi2 - sin_phi1 * cos_phi2 * cos_dlambda,
-    )
-    denominator = sin_phi1 * sin_phi2 + cos_phi1 * cos_phi2 * cos_dlambda
-    return _EARTH_RADIUS_M * math.atan2(numerator, denominator)
+    wrapped = _wrapped_longitude(longitude)
+    return math.floor((wrapped + _HALF_TURN_DEG) / _GRID_CELL_DEG) % _GRID_COLUMNS
 
 
-def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
-    """Return True if the point lies within the zone.
+class PointGrid:
+    """Points bucketed into 0.05-degree cells: a circle's candidates, fast.
 
-    That is, within ``radius_m`` of its centre by :func:`great_circle_m`. A
-    cheap bounding-box prefilter rejects most points before the
-    trigonometry runs; the box is padded (``_BBOX_SAFETY``, ``_BBOX_PAD_M``)
-    so it strictly encloses the circle. Its latitude half-height is the radius along a
-    meridian. Its longitude half-width is the spherical cap's own,
-    ``asin(sin r / cos lat)`` for an angular radius ``r``: wider than the
-    radius over the centre's parallel (``r / cos lat``, which leaves out
-    the cap's poleward bulge) for a large or high-latitude circle, and
-    every longitude once the circle reaches a pole. The longitude
-    comparison wraps around the antimeridian: a naive linear delta treats a
-    zone near +180 and a point near -180 (or vice versa) as ~360 degrees
-    apart, when the true angular separation may be a fraction of a degree.
+    Built once (off the event loop) from points given in order; a circle's
+    candidates are the positions of the points in the cells covering the
+    padded bounding box :func:`in_circle` prefilters with, so every point
+    the circle holds is among them. A point with a non-finite coordinate
+    is in no cell: it is in no circle either.
     """
-    padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
-    dlat_deg = padded_m / _M_PER_DEG_LAT
-    if latitude < zone.latitude - dlat_deg or latitude > zone.latitude + dlat_deg:
-        return False
-    dlon_deg = _longitude_half_width(zone.latitude, padded_m)
-    if dlon_deg is not None:
-        dlon = abs(longitude - zone.longitude)
-        if dlon > _HALF_TURN_DEG:
-            dlon = _FULL_TURN_DEG - dlon
-        if dlon > dlon_deg:
-            return False
-    distance = great_circle_m(zone.latitude, zone.longitude, latitude, longitude)
-    return distance <= zone.radius_m
 
+    def __init__(self, points: Iterable[tuple[float, float]]) -> None:
+        """Bucket ``points``; their positions are their indexes in the iterable."""
+        cells: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+        for position, (latitude, longitude) in enumerate(points):
+            if math.isfinite(latitude) and math.isfinite(longitude):
+                cells[_grid_row(latitude), _grid_column(longitude)].append(position)
+        self._cells = {cell: tuple(found) for cell, found in cells.items()}
 
-def _longitude_half_width(latitude_deg: float, radius_m: float) -> float | None:
-    """Return a circle's longitude half-width in degrees.
+    def candidates(self, zone: Circle) -> list[int] | None:
+        """Return the positions of the points ``zone`` may hold, ascending.
 
-    None when it holds a pole (and so every longitude): its angular radius
-    reaches past the centre's colatitude.
-    """
-    angular = radius_m / _EARTH_RADIUS_M
-    latitude = math.radians(latitude_deg)
-    if angular >= math.pi / 2 - abs(latitude):
-        return None
-    ratio = math.sin(angular) / math.cos(latitude)
-    return None if ratio >= 1 else math.degrees(math.asin(ratio))
+        None (scan every point) when the zone holds a pole (its box spans
+        every longitude), its values aren't finite, or it covers more cells
+        than hold a point -- reading every point is then no slower. The
+        centre's longitude is brought exactly into [-180, 180] first, as
+        each point's is (see :func:`_wrapped_longitude`): far past 180 a
+        float can't resolve the box's metre of padding, and the box would
+        shrink to the centre's column. The padded box encloses the circle by
+        a metre or more; it is still widened by a cell on each side, so the
+        rounding of the division that turns a longitude or latitude into its
+        cell never decides, at a cell's edge, whether a point is a
+        candidate -- however small the padding is against that edge.
+        """
+        padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
+        if not all(map(math.isfinite, (zone.latitude, zone.longitude, padded_m))):
+            return None
+        longitude = _wrapped_longitude(zone.longitude)
+        dlon_deg = _longitude_half_width(zone.latitude, padded_m)
+        if dlon_deg is None:
+            return None
+        dlat_deg = padded_m / _M_PER_DEG_LAT
+        rows = range(
+            _grid_row(zone.latitude - dlat_deg) - 1,
+            _grid_row(zone.latitude + dlat_deg) + 2,
+        )
+        first = math.floor((longitude - dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
+        last = math.floor((longitude + dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
+        columns = {column % _GRID_COLUMNS for column in range(first - 1, last + 2)}
+        if len(rows) * len(columns) > len(self._cells):
+            return None
+        found = [
+            position
+            for row in rows
+            for column in columns
+            for position in self._cells.get((row, column), ())
+        ]
+        found.sort()
+        return found
 
 
 # -- Circle and polygon overlap ------------------------------------------------
@@ -270,9 +279,14 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
 
     Meant for circles of up to a few hundred kilometres that do not reach a
     pole; beyond that the plane bends too far from the sphere. (Unlike
-    :func:`in_circle`, which measures on the sphere at any radius.)
+    :func:`in_circle`, which measures on the sphere at any radius.) A centre
+    far past 180 is its meridian: wrapped exactly first (see
+    :func:`_wrapped_longitude`).
     """
     radius = zone.radius_m
+    # Far past 180, the shift and the plane's differences would round away
+    # the meridian the centre names.
+    centre = _wrapped_longitude(zone.longitude)
     dlat = radius * _BBOX_SAFETY / _M_PER_DEG_LAT
     latitudes = [lat for lat, _lon in polygon.exterior]
     if max(latitudes) < zone.latitude - dlat or min(latitudes) > zone.latitude + dlat:
@@ -283,19 +297,19 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     # half a turn wide, every other copy then lies a quarter turn or more
     # from the circle, out of its reach.
     middle = (max(longitudes) + min(longitudes)) / 2
-    nearest = _FULL_TURN_DEG * round((zone.longitude - middle) / _FULL_TURN_DEG)
+    nearest = _FULL_TURN_DEG * round((centre - middle) / _FULL_TURN_DEG)
 
     def overlaps(shift: float) -> bool:
         def plane(ring: Sequence[tuple[float, float]]) -> list[_Vertex]:
             # Each step errs by at most _UNIT of its operands' magnitudes.
-            east = (abs(shift) + abs(zone.longitude)) * scale
+            east = (abs(shift) + abs(centre)) * scale
             return [
                 _Vertex(
-                    (lon + shift - zone.longitude) * scale,
+                    (lon + shift - centre) * scale,
                     (lat - zone.latitude) * _M_PER_DEG_LAT,
                     4 * _UNIT * (abs(lon) * scale + east),
                     4 * _UNIT * (abs(lat) + abs(zone.latitude)) * _M_PER_DEG_LAT,
-                    (lon, shift, zone.longitude, lat, zone.latitude),
+                    (lon, shift, centre, lat, zone.latitude),
                 )
                 for lat, lon in ring
             ]

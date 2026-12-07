@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -17,6 +16,7 @@ from .._http import URL_ERRORS
 from ..client import MobilityDatabaseClient
 from ..const import PROD_BASE_URL
 from ..exceptions import MobilityDatabaseError
+from ._cache_dirs import purge_cache as _purge_cache
 from ._extra import load_transit_handle
 from ._urls import require_caller_inputs, require_http_url_setting
 from .const import DEFAULT_TIMEOUT_SECONDS, PROD_PUBLIC_CATALOG_URL
@@ -126,6 +126,8 @@ class MobilityFeedsClient:
         if self._catalog is not None:
             await self._catalog.close()
             self._catalog = None
+        if self._public_catalog is not None:
+            await self._public_catalog._drop_export()  # deliberate friend access
         self._public_catalog = None
         if (
             self._owns_session
@@ -226,47 +228,26 @@ class MobilityFeedsClient:
         relative to itself, and would delete every feed's cache. Purging
         every feed likewise leaves a symlinked entry (and what it points
         at) alone.
+
+        ``.public-catalog``, where the public catalog export is kept, is no
+        feed's: naming it raises ``ValueError`` too, and only purging every
+        feed deletes it.
+
+        A purge stops and waits for writes in what it deletes, from any
+        client in this process: a build of that feed running meanwhile
+        stops at its next checkpoint, leaves no file behind, and its open
+        raises :class:`StaticDataInterruptedError`. The whole purge,
+        checks included, runs on a worker thread.
+
+        A purge doesn't wait for open handles: their index connection
+        stays open. On POSIX they keep reading the unlinked file until
+        closed or refreshed; on Windows deleting an open index fails and
+        this raises ``PermissionError``, so close the feed's handles
+        before purging it there.
         """
         if self._cache_dir is None:
             return
-        if feed_id is not None:
-            candidate = Path(feed_id)
-            target = self._cache_dir / feed_id
-            root = self._cache_dir.resolve()
-            # The input itself must be a bare child name. Resolving first
-            # and checking only the destination accepts ids that reach a
-            # feed the caller cannot name directly (an absolute path, or
-            # one routed through ``..``), and hands symlinked entries to
-            # rmtree, which rejects them with OSError.
-            invalid = (
-                candidate.is_absolute()
-                or candidate.name != feed_id
-                or target.is_symlink()
-            )
-            if not invalid:
-                resolved = target.resolve()
-                invalid = resolved == root or resolved.parent != root
-            if invalid:
-                raise ValueError(
-                    f"feed_id {feed_id!r} escapes the cache directory: "
-                    "it does not name a direct child"
-                )
-            targets = [target]
-        elif not self._cache_dir.exists():
-            return  # nothing cached yet: the directory is made on first build
-        else:
-            # The feed directories the library made: never a symlink, which
-            # rmtree refuses (an OSError that left every later feed behind)
-            # and whose target isn't the cache's to delete.
-            targets = [
-                path
-                for path in self._cache_dir.iterdir()
-                if path.is_dir() and not path.is_symlink()
-            ]
-        for target in targets:
-            if not target.exists():
-                continue
-            await asyncio.to_thread(shutil.rmtree, target)
+        await asyncio.to_thread(_purge_cache, self._cache_dir, feed_id)
 
     async def get_transit_feed(
         self,
@@ -279,13 +260,18 @@ class MobilityFeedsClient:
     ) -> TransitFeedHandle:
         """Resolve a GTFS or GTFS-RT feed ID into a TransitFeedHandle.
 
+        The handle fetches the live realtime siblings (status unset or
+        active, not redirected); a realtime id that is itself not live
+        still resolves its static feed.
+
         Realtime responses are reused only as the producer allows (its
         declared HTTP freshness, or a 304). ``rt_min_interval`` is an
         opt-in request budget for producers that declare no freshness at
         all: a parse from such a response is reused while younger than the
         interval. It never extends a declared lifetime (``no-cache``,
         ``max-age=0``, an expired ``max-age``/``Expires``) or ``no-store``.
-        A negative interval raises ``ValueError``.
+        A negative interval raises ``ValueError``. A GBFS feed id raises
+        :class:`WrongFeedTypeError` (a ``ValueError``).
 
         ``skip_failed_realtime`` makes a realtime source that fails to
         fetch or parse drop out of that query instead of raising, so its

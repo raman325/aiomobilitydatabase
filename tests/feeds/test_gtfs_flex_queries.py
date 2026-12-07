@@ -100,11 +100,25 @@ def test_route_ids_narrow_the_calls(tmp_path: Path) -> None:
         ("ZONE1", 1),
         ("ZONE1", 2),
     ]
-    assert _calls(_services(_flex_index(tmp_path), _AT_H2, [])) == [
+    assert _calls(_services(_flex_index(tmp_path), _AT_H2, None)) == [
         ("DEV1", 2),
         ("ZONE1", 1),
         ("ZONE1", 2),
     ]
+
+
+def test_an_empty_route_list_asks_for_nothing_without_a_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty ``route_ids`` matches no call, as in ``ArrivalsQuery``,
+    and is answered without reading the index."""
+    index = _flex_index(tmp_path)
+
+    def unread(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the index was read")
+
+    monkeypatch.setattr(index, "on_demand_rows", unread)
+    assert _services(index, _AT_H2, []) == []
 
 
 def test_locations_in_picks_the_zones_a_circle_overlaps(tmp_path: Path) -> None:

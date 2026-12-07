@@ -1,6 +1,9 @@
 """Tests for endpoint methods: URL construction, params, and return types."""
 
 from datetime import UTC, datetime
+from typing import Any
+
+import pytest
 
 from aiomobilitydatabase.client import MobilityDatabaseClient
 from aiomobilitydatabase.models import (
@@ -10,6 +13,7 @@ from aiomobilitydatabase.models import (
     FeedStatus,
     GtfsFeed,
     License,
+    SearchResults,
     SortOrder,
 )
 
@@ -252,3 +256,147 @@ async def test_get_matching_licenses(
     assert req.json == {
         "license_url": "https://creativecommons.org/licenses/by/4.0/deed.nl"
     }
+
+
+# --- the filter rule: None is no filter, an empty sequence matches nothing ---
+
+_SEARCH_LIST_FILTERS: dict[str, tuple[str, list[Any]]] = {
+    # parameter -> (query key, a non-empty value)
+    "statuses": ("status", [FeedStatus.ACTIVE]),
+    "data_types": ("data_type", [DataType.GTFS]),
+    "features": ("feature", ["Shapes"]),
+    "license_ids": ("license_ids", ["MIT"]),
+    "license_tags": ("license_tags", ["open"]),
+}
+
+
+async def test_an_empty_entity_types_lists_nothing_without_a_request(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    """Not even the token request: an empty filter matches no feed."""
+    _mock_token(mock_api)
+    mock_api.get("/v1/gtfs_rt_feeds", payload=[GTFS_RT_FEED])
+    assert await client.get_gtfs_rt_feeds(entity_types=[], provider="x") == []
+    assert mock_api.requests == []
+
+
+async def test_a_none_entity_types_is_no_filter(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    _mock_token(mock_api)
+    mock_api.get("/v1/gtfs_rt_feeds", payload=[GTFS_RT_FEED])
+    feeds = await client.get_gtfs_rt_feeds(entity_types=None)
+    assert [feed.id for feed in feeds] == ["mdb-1211"]
+    assert _last_request(mock_api, "/v1/gtfs_rt_feeds").query == {}
+
+
+@pytest.mark.parametrize("name", list(_SEARCH_LIST_FILTERS))
+async def test_an_empty_search_filter_finds_nothing_without_a_request(
+    mock_api: MockApi, client: MobilityDatabaseClient, name: str
+) -> None:
+    """The API's answer for no match: a total of 0 and no results."""
+    _mock_token(mock_api)
+    mock_api.get("/v1/search", payload=SEARCH_RESPONSE)
+    results = await client.search_feeds(search_query="new york", **{name: []})
+    assert results == SearchResults(total=0, results=())
+    assert mock_api.requests == []
+
+
+@pytest.mark.parametrize("name", list(_SEARCH_LIST_FILTERS))
+async def test_a_none_search_filter_is_no_filter(
+    mock_api: MockApi, client: MobilityDatabaseClient, name: str
+) -> None:
+    _mock_token(mock_api)
+    mock_api.get("/v1/search", payload=SEARCH_RESPONSE)
+    results = await client.search_feeds(search_query="new york", **{name: None})
+    assert results.total == 1
+    assert _last_request(mock_api, "/v1/search").query == {"search_query": "new york"}
+
+
+@pytest.mark.parametrize("name", list(_SEARCH_LIST_FILTERS))
+async def test_a_non_empty_search_filter_is_sent(
+    mock_api: MockApi, client: MobilityDatabaseClient, name: str
+) -> None:
+    key, value = _SEARCH_LIST_FILTERS[name]
+    _mock_token(mock_api)
+    mock_api.get("/v1/search", payload=SEARCH_RESPONSE)
+    results = await client.search_feeds(**{name: value})
+    assert results.total == 1
+    assert _last_request(mock_api, "/v1/search").query == {
+        key: ",".join(getattr(item, "value", item) for item in value)
+    }
+
+
+async def test_a_bad_value_beside_an_empty_filter_is_still_refused(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    """The arguments are checked first: an empty filter hides no mistake."""
+    with pytest.raises(ValueError, match="comma"):
+        await client.search_feeds(features=[], license_tags=["a,b"])
+    with pytest.raises(ValueError):
+        await client.search_feeds(statuses=[], search_query="\ud800")
+    with pytest.raises(ValueError):
+        await client.get_gtfs_rt_feeds(entity_types=[], provider="\ud800")
+    assert mock_api.requests == []
+
+
+@pytest.mark.parametrize(
+    ("paging", "message"),
+    [
+        ({"limit": -1}, "limit must be from 0 to 1000"),
+        ({"limit": 1001}, "limit must be from 0 to 1000"),
+        ({"offset": -1}, "offset must not be negative"),
+    ],
+)
+async def test_an_empty_entity_types_still_checks_the_paging(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    paging: dict[str, int],
+    message: str,
+) -> None:
+    """Out of the API's bounds: ValueError, as the public catalog's, no request.
+
+    The request itself is not made to have the API refuse it: the empty
+    filter would have to be dropped, and a lenient server would answer it
+    unfiltered.
+    """
+    with pytest.raises(ValueError, match=message):
+        await client.get_gtfs_rt_feeds(entity_types=[], **paging)
+    assert mock_api.requests == []
+
+
+async def test_an_empty_entity_types_takes_the_paging_bounds(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    for paging in ({"limit": 0}, {"limit": 1000}, {"offset": 0}):
+        assert await client.get_gtfs_rt_feeds(entity_types=[], **paging) == []
+    assert mock_api.requests == []
+
+
+@pytest.mark.parametrize(
+    ("paging", "message"),
+    [
+        ({"limit": -5}, "limit must be from 0 to 3500"),
+        ({"limit": 3501}, "limit must be from 0 to 3500"),
+        ({"offset": -1}, "offset must not be negative"),
+        ({"limit": -5, "offset": -1}, "limit must be from 0 to 3500"),
+    ],
+)
+async def test_an_empty_search_filter_still_checks_the_paging(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    paging: dict[str, int],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        await client.search_feeds(statuses=[], **paging)
+    assert mock_api.requests == []
+
+
+async def test_an_empty_search_filter_takes_the_paging_bounds(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    for paging in ({"limit": 0}, {"limit": 3500}, {"offset": 0}):
+        results = await client.search_feeds(license_tags=[], **paging)
+        assert results == SearchResults(total=0, results=())
+    assert mock_api.requests == []

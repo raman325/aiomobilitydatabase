@@ -15,10 +15,16 @@ import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
+from aiomobilitydatabase import BoundingBox
+from aiomobilitydatabase._geo import (
+    _EARTH_RADIUS_M,
+    _wrapped_longitude,
+    distance_to_box_m,
+)
 from aiomobilitydatabase.feeds import geo
 from aiomobilitydatabase.feeds.geo import (
-    _EARTH_RADIUS_M,
     Circle,
+    PointGrid,
     _candidate_pairs,
     _exact_rings,
     _orientation,
@@ -1418,7 +1424,7 @@ def _destination(
 ) -> tuple[float, float]:
     """The point ``distance_m`` from (lat, lon) along ``bearing`` (radians)
     on the same sphere great_circle_m measures."""
-    delta = distance_m / geo._EARTH_RADIUS_M
+    delta = distance_m / _EARTH_RADIUS_M
     phi1, lambda1 = math.radians(lat), math.radians(lon)
     phi2 = math.asin(
         math.sin(phi1) * math.cos(delta)
@@ -1560,3 +1566,157 @@ def test_a_zero_radius_zone_overlaps_exactly_when_inside_or_on_the_polygon(  # n
     ]
     polygon = FlexPolygon(exterior=ring, holes=())
     assert polygon_overlaps_circle(polygon, zone) is _exactly_inside_or_on(exact)
+
+
+def test_distance_helpers_are_exported_from_the_package() -> None:
+    from aiomobilitydatabase import feeds  # noqa: PLC0415
+
+    assert feeds.great_circle_m is geo.great_circle_m
+    assert feeds.in_circle is geo.in_circle
+    assert {"great_circle_m", "in_circle"} <= set(feeds.__all__)
+
+
+def _equivalent_longitude(longitude: float) -> float:
+    """The longitude in [-180, 180) naming the same meridian, exactly."""
+    turn = Fraction(longitude) % 360
+    return float(turn if turn < 180 else turn - 360)
+
+
+# Far past 180, where a float's spacing (2**-7 degrees at 3.6e13, 2 degrees
+# at 1.1e16) dwarfs a metre.
+_FAR_LONGITUDES = [3.6e13, 3.6e13 + 45.5, 1.1e16, -1.1e16, 1.1e16 + 6]
+_OFFSETS = [0.3, 0.7, 1.1, -0.3, -0.7, -1.1]  # degrees east of the centre
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+@pytest.mark.parametrize("offset", _OFFSETS)
+def test_a_polygon_meets_a_far_centre_as_its_in_range_equivalent(
+    longitude: float, offset: float
+) -> None:
+    centre = _equivalent_longitude(longitude)
+    west, east = sorted((centre + offset, centre + offset + math.copysign(0.2, offset)))
+    polygon = FlexPolygon(
+        exterior=(
+            (9.99, west),
+            (9.99, east),
+            (10.01, east),
+            (10.01, west),
+            (9.99, west),
+        ),
+        holes=(),
+    )
+    reach = abs(offset) * 111_000 * math.cos(math.radians(10.0))
+    for radius in (0.0, reach * 0.98, reach * 1.02, reach + 30_000):
+        far, near = Circle(10.0, longitude, radius), Circle(10.0, centre, radius)
+        assert polygon_overlaps_circle(polygon, far) == polygon_overlaps_circle(
+            polygon, near
+        )
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+@pytest.mark.parametrize("offset", _OFFSETS)
+def test_a_feed_box_is_as_far_from_a_far_centre_as_from_its_equivalent(
+    longitude: float, offset: float
+) -> None:
+    centre = _equivalent_longitude(longitude)
+    west, east = sorted((centre + offset, centre + offset + math.copysign(0.2, offset)))
+    box = BoundingBox(
+        minimum_latitude=9.99,
+        maximum_latitude=10.01,
+        minimum_longitude=west,
+        maximum_longitude=east,
+    )
+    assert distance_to_box_m(Circle(10.0, longitude, 0.0), box) == distance_to_box_m(
+        Circle(10.0, centre, 0.0), box
+    )
+
+
+@pytest.mark.parametrize(
+    "longitude",
+    [180.0, -180.0, math.nextafter(180.0, 0), -179.99, 0.0, -0.0, 179.5],
+)
+def test_an_in_range_longitude_is_untouched(longitude: float) -> None:
+    """[-180, 180] is the identity range, both ends included."""
+    wrapped = _wrapped_longitude(longitude)
+    assert wrapped == longitude
+    assert math.copysign(1, wrapped) == math.copysign(1, longitude)
+
+
+@pytest.mark.parametrize(
+    ("longitude", "expected"),
+    [
+        (540.0, -180.0),
+        (-540.0, -180.0),
+        (360.5, 0.5),
+        (-180.5, 179.5),
+        (180.5, -179.5),
+        (math.nextafter(180.0, math.inf), -180.0 + (math.nextafter(180.0, 1e3) - 180)),
+    ],
+)
+def test_a_longitude_outside_wraps_onto_minus_180_up_to_180(
+    longitude: float, expected: float
+) -> None:
+    assert _wrapped_longitude(longitude) == expected
+
+
+def _measured_as_given(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """great_circle_m's formula on the longitudes as given, no wrap."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    numerator = math.hypot(
+        math.cos(phi2) * math.sin(dlambda),
+        math.cos(phi1) * math.sin(phi2)
+        - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda),
+    )
+    denominator = math.sin(phi1) * math.sin(phi2) + math.cos(phi1) * math.cos(
+        phi2
+    ) * math.cos(dlambda)
+    return _EARTH_RADIUS_M * math.atan2(numerator, denominator)
+
+
+@pytest.mark.parametrize(
+    ("lat1", "lon1", "lat2", "lon2"),
+    [(10.0, 179.9, 20.0, 180.0), (-35.0, 180.0, -36.0, 179.3), (0.0, 0.0, 1.0, 180.0)],
+)
+def test_a_longitude_at_180_is_measured_as_given(
+    lat1: float, lon1: float, lat2: float, lon2: float
+) -> None:
+    """180 is in range: it isn't moved to -180 before the difference."""
+    assert great_circle_m(lat1, lon1, lat2, lon2) == _measured_as_given(
+        lat1, lon1, lat2, lon2
+    )
+
+
+@pytest.mark.parametrize("latitude", [0.0, 10.0, -45.5, 89.0])
+def test_180_and_minus_180_are_one_meridian(latitude: float) -> None:
+    """A zero-radius circle at 180 holds a point at -180, and the other way
+    round; the grid, the boxes and a feed box's distance agree."""
+    assert great_circle_m(latitude, 180.0, latitude, -180.0) == 0.0
+    assert great_circle_m(latitude, -180.0, latitude, 180.0) == 0.0
+    for centre, point in ((180.0, -180.0), (-180.0, 180.0)):
+        zone = Circle(latitude, centre, 0.0)
+        assert in_circle(zone, latitude, point)
+        grid = PointGrid([(latitude, point), (latitude, 0.0)])
+        candidates = grid.candidates(zone)
+        assert candidates is None or 0 in candidates
+        boxes = zone.bounding_boxes()
+        assert any(
+            box.minimum_longitude is not None
+            and box.maximum_longitude is not None
+            and box.minimum_longitude <= point <= box.maximum_longitude
+            for box in boxes
+        )
+        west = BoundingBox(
+            minimum_latitude=latitude - 1,
+            maximum_latitude=latitude + 1,
+            minimum_longitude=-180.0,
+            maximum_longitude=-179.0,
+        )
+        east = BoundingBox(
+            minimum_latitude=latitude - 1,
+            maximum_latitude=latitude + 1,
+            minimum_longitude=179.0,
+            maximum_longitude=180.0,
+        )
+        assert distance_to_box_m(zone, west) == 0.0
+        assert distance_to_box_m(zone, east) == 0.0

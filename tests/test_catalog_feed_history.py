@@ -108,6 +108,45 @@ async def test_validation_report_severities_are_sent_repeated(
     ]
 
 
+async def test_an_empty_severities_keeps_the_reports_but_no_notice(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    """The filter rule: an empty sequence matches nothing. ``severities``
+    narrows each report's notices, not the reports, so the reports and
+    their counts are the API's (asked for with no severity filter) and no
+    notice is kept."""
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    path = "/v1/gtfs_feeds/mdb-123/validation_reports"
+    mock_api.get(path, payload=VALIDATION_REPORTS_RESPONSE)
+    reports = await client.get_gtfs_feed_validation_reports(
+        "mdb-123", min_errors=1, severities=[]
+    )
+    assert _last(mock_api, path).query_items == [("min_errors", "1")]
+    assert reports.total == 1
+    assert [report.notices for report in reports.items] == [()]
+    assert reports.latest is not None
+    assert reports.latest.notices == ()
+    assert reports.latest == reports.items[0]
+    assert reports.items[0].total_error == 2
+    assert reports.items[0].unique_warning_count == 4
+
+
+async def test_a_none_severities_keeps_every_notice(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    path = "/v1/gtfs_feeds/mdb-123/validation_reports"
+    mock_api.get(path, payload=VALIDATION_REPORTS_RESPONSE)
+    reports = await client.get_gtfs_feed_validation_reports("mdb-123", severities=None)
+    assert _last(mock_api, path).query_items == []
+    assert [n.code for n in reports.items[0].notices] == [
+        "foreign_key_violation",
+        "unused_shape",
+    ]
+    assert reports.latest is not None
+    assert len(reports.latest.notices) == 2
+
+
 @given(
     severities=st.lists(st.sampled_from(list(NoticeSeverity)), max_size=5),
     statuses=st.lists(st.sampled_from(["a", "b"]), max_size=3),
@@ -117,7 +156,8 @@ def test_a_repeated_filter_encodes_item_by_item(
 ) -> None:
     """A _Repeated filter keeps each value apart (for the request to repeat
     the parameter), in order; a plain list still joins with commas; either,
-    empty, is no filter."""
+    empty, has no wire form and is left out (the methods answer an empty
+    filter before encoding: see the filter rule)."""
     encoded = encode_params({"severity": _Repeated(severities), "status": statuses})
     assert encoded.get("severity") == (
         tuple(s.value for s in severities) if severities else None

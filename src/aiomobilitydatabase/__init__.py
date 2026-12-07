@@ -1,5 +1,6 @@
 """Async Python client for the Mobility Database catalog API."""
 
+from ._geo import Circle
 from .client import MobilityDatabaseClient
 from .const import __version__
 from .exceptions import (
@@ -73,6 +74,7 @@ __all__ = [
     "BasicFeed",
     "BoundingBox",
     "BoundingFilterMethod",
+    "Circle",
     "CoverageWindowSource",
     "CriterionStatus",
     "DataType",

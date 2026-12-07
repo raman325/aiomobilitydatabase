@@ -5,6 +5,8 @@ import io
 import os
 import sqlite3
 import struct
+import subprocess
+import sys
 import traceback
 import zipfile
 from collections.abc import Callable, Mapping
@@ -18,6 +20,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from aiomobilitydatabase.feeds import static_index
+from aiomobilitydatabase.feeds._cache_dirs import ticket
 from aiomobilitydatabase.feeds._numbers import exact_number
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
 from aiomobilitydatabase.feeds.models import StopLocationType
@@ -2028,7 +2032,9 @@ def test_any_damage_opens_as_a_miss_or_reads_as_feed_parse_error(
 
 def _opened_through_the_handle(db_path: Path) -> _Snapshot | None:
     """What a handle's open takes from the cache: a snapshot, or None (rebuild)."""
-    loaded = asyncio.run(TransitFeedHandle._open_cached(db_path, DATASET))
+    loaded = asyncio.run(
+        TransitFeedHandle._open_cached(db_path, DATASET, ticket(db_path.parent))
+    )
     if loaded is None:
         return None
     loaded.index.close()
@@ -2108,3 +2114,55 @@ def test_any_damage_opens_through_the_handle_as_a_miss_or_a_snapshot(
         fp.seek((page - 1) * size + at)
         fp.write((fill * length)[: size - at])
     _opened_through_the_handle(db_path)
+
+
+_OPTIMIZED_CHECK = """
+import sys
+from pathlib import Path
+
+from aiomobilitydatabase.feeds.static_index import StaticIndex
+
+assert sys.flags.optimize, "not run under -O"
+zip_path, db_path = Path(sys.argv[1]), Path(sys.argv[2])
+StaticIndex.build(zip_path, str(db_path), "mdb-100-1", "America/Los_Angeles").close()
+reopened = StaticIndex.open_cached(db_path, "mdb-100-1")
+if reopened is None:
+    raise SystemExit("the index did not reopen")
+try:
+    print(sorted(stop.id for stop in reopened.stops()))
+finally:
+    reopened.close()
+"""
+
+
+def test_an_index_builds_and_opens_under_python_optimize(tmp_path: Path) -> None:
+    """``python -O`` strips asserts: none may hold work the library needs."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            _OPTIMIZED_CHECK,
+            str(_write_zip(tmp_path)),
+            str(tmp_path / "static.db"),
+        ],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "['S1', 'S2', 'S3', 'ST1']"
+
+
+def test_a_column_name_with_two_types_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        static_index,
+        "_SCHEMA",
+        "CREATE TABLE a (code INTEGER); CREATE TABLE b (code TEXT);",
+    )
+    with pytest.raises(RuntimeError, match="column code has two types"):
+        static_index._column_types()

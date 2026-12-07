@@ -205,3 +205,17 @@ def http_url_problem(url: str) -> str | None:
     except URL_ERRORS:
         return "the URL doesn't parse"
     return None
+
+
+def feed_url_problem(url: str) -> str | None:
+    """Why this library would refuse to fetch ``url``; None when it would fetch it.
+
+    The check every caller-given and catalog-given feed URL passes before
+    a request: UTF-8 text, an http(s) URL that parses, a host, and
+    credentials Basic auth can carry. The reason is text safe to show a
+    user: it never contains the URL or any part of it. No I/O; a URL
+    this accepts can still fail when fetched.
+    """
+    if not isinstance(url, str):
+        raise TypeError("url must be a str")
+    return http_url_problem(url)

@@ -16,7 +16,7 @@ from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.const import STATIC_DB_FILENAME
 from aiomobilitydatabase.feeds.exceptions import (
     SourceConnectionError,
-    StaticDataUnavailableError,
+    StaticDataInterruptedError,
 )
 from aiomobilitydatabase.feeds.geo import Circle
 from aiomobilitydatabase.feeds.models import (
@@ -222,7 +222,7 @@ async def test_refresh_static_overtaken_by_another_build(
         assert handle.static_dataset is not None
         assert handle.static_dataset.id == "mdb-100-202608010000"
     else:
-        with pytest.raises(StaticDataUnavailableError, match="concurrent builds"):
+        with pytest.raises(StaticDataInterruptedError, match="concurrent builds"):
             await handle.refresh_static()
         assert handle.static_dataset == served
     assert closed == overtaken  # every overtaken index closed

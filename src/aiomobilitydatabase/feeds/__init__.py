@@ -9,16 +9,20 @@ without it raises an ``ImportError`` naming the extra.
 from typing import TYPE_CHECKING, Any
 
 from . import _extra
+from ._realtime_sources import takes_api_key
+from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
 from .exceptions import (
     FeedParseError,
     MobilityFeedsError,
     SourceAuthenticationError,
     SourceConnectionError,
+    StaticDataInterruptedError,
     StaticDataUnavailableError,
+    WrongFeedTypeError,
 )
 from .gbfs import GbfsFeedHandle
-from .geo import Circle
+from .geo import Circle, great_circle_m, in_circle
 from .models import (
     Agency,
     AlertCause,
@@ -47,6 +51,7 @@ from .models import (
     GbfsVehicle,
     GbfsVehicleType,
     LocationGroup,
+    NearbyStation,
     OccupancyStatus,
     OnDemandService,
     OnDemandWindow,
@@ -117,6 +122,7 @@ __all__ = [
     "LocationGroup",
     "MobilityFeedsClient",
     "MobilityFeedsError",
+    "NearbyStation",
     "OccupancyStatus",
     "OnDemandService",
     "OnDemandWindow",
@@ -131,6 +137,7 @@ __all__ = [
     "SourceConnectionError",
     "StaticBuildPhase",
     "StaticBuildProgress",
+    "StaticDataInterruptedError",
     "StaticDataUnavailableError",
     "StationGroup",
     "Stop",
@@ -143,4 +150,9 @@ __all__ = [
     "VehiclePosition",
     "VehicleStopStatus",
     "WheelchairAccess",
+    "WrongFeedTypeError",
+    "feed_url_problem",
+    "great_circle_m",
+    "in_circle",
+    "takes_api_key",
 ]

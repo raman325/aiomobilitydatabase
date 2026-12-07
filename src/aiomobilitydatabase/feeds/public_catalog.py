@@ -3,22 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import re
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from itertools import islice
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .._geo import Circle, feeds_in
 from .._http import require_text
 
-# Deliberate friend access: the argument checks are shared with the API
-# client so both answer a bad argument alike.
-from ..client import _require_id, _typed
+# Deliberate friend access: the argument checks and paging bounds are
+# shared with the API client so both answer a bad argument alike.
+from ..client import (
+    _GBFS_FEEDS_MAX_LIMIT,
+    _GTFS_FEEDS_MAX_LIMIT,
+    _GTFS_RT_FEEDS_MAX_LIMIT,
+    _check_paging,
+    _require_id,
+    _typed,
+)
 from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
+from ._cache_dirs import (
+    EXPORT_DIR,
+    DirectoryPurgedError,
+    Ticket,
+    replace_file,
+    run,
+    ticket,
+)
 from ._catalog_csv import (
     CatalogFormatError,
     CatalogRows,
@@ -28,9 +49,14 @@ from ._catalog_csv import (
 )
 from ._documents import cached_document
 from ._extra import load_transit_handle
-from ._freshness import FreshnessCache
+from ._freshness import Fields, FreshnessCache, Stored, Validators
+from ._realtime_sources import is_live
 from ._urls import redact, require_caller_inputs
-from .exceptions import FeedParseError, StaticDataUnavailableError
+from .exceptions import (
+    FeedParseError,
+    StaticDataUnavailableError,
+    WrongFeedTypeError,
+)
 from .models import (
     PublicGbfsFeed,
     PublicGtfsFeed,
@@ -42,13 +68,30 @@ if TYPE_CHECKING:
     from .client import MobilityFeedsClient
     from .transit import TransitFeedHandle
 
-# The API's paging bounds (mobility-feed-api, feeds_api.py: ``limit`` is
-# ``Query(N, ge=0, le=N)``, ``offset`` ``ge=0``): each endpoint's default
-# limit is also its largest.
-_GTFS_FEEDS_MAX_LIMIT = 2500
-_GTFS_RT_FEEDS_MAX_LIMIT = 1000
-_GBFS_FEEDS_MAX_LIMIT = 500
 _HEURISTIC_LIFETIME = 3600.0  # seconds
+
+
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class _Export:
+    """One export as the cache holds it.
+
+    ``rows`` is its parse, None once released: by ``close()``, by a timer
+    dropping an export no 304 can answer for, or (with a copy on disk)
+    when its freshness ends, until read again from ``path``, that copy
+    under ``cache_dir``. ``raw`` is the body, kept only until it has been
+    written there. ``sha256`` identifies the body, so a damaged copy is
+    never read back. ``written`` are the header fields last written with
+    the copy (see :data:`_PERSISTED_FIELDS`): a 304 that changes them has
+    them written again. ``held`` is the ticket taken before the request
+    that brought the body, so a purge from then on stops its copy.
+    """
+
+    rows: CatalogRows | None
+    sha256: str
+    raw: bytes | None = None
+    path: Path | None = None
+    written: dict[str, tuple[str, ...]] | None = None
+    held: Ticket | None = None
 
 
 class PublicCatalog:
@@ -65,10 +108,11 @@ class PublicCatalog:
       bounding box (the API has no such filter) with no ``system_id`` or
       ``version`` filter.
     - Results are ordered by provider, then id, by code point (the API's
-      GTFS list sorts by its database's collation; its GTFS Realtime and
-      GBFS lists set no order), so a ``limit``/``offset`` page can hold
-      other feeds. An RT feed's ``entity_types`` and ``feed_references``
-      are in the export's order (see :class:`~.models.PublicGtfsRtFeed`).
+      GTFS and GBFS lists sort by provider, then id, in its database's
+      collation; its GTFS Realtime list sets no order), so a
+      ``limit``/``offset`` page can hold other feeds. An RT feed's
+      ``entity_types`` and ``feed_references`` are in the export's order
+      (see :class:`~.models.PublicGtfsRtFeed`).
     - The bounding filters test the feed's bounding box; the API's GTFS
       filter matches a feed when any of its datasets' boxes (past ones too)
       passes. A box of zero width or height (a single-stop feed, or a query
@@ -76,9 +120,10 @@ class PublicCatalog:
       on its GEOS version (see :mod:`._bounds`).
     - The export holds published feeds only: the API's GBFS list doesn't
       filter on publication, and its get-by-id endpoints may return an
-      unpublished feed to some accounts. The API's GBFS list applies
+      unpublished feed to some accounts. The API's GBFS list counts feeds
+      per page as of mobility-feed-api v1.16.16; before, it applied
       ``limit`` to its rows joined with each system's versions and
-      endpoints, so its pages can hold fewer feeds; here a page holds
+      endpoints, so a page could hold fewer feeds. Here a page holds
       ``limit`` feeds.
     - ``provider`` and ``producer_url`` match as the API's ``ILIKE`` (see
       :func:`_ilike`), comparing case by Python's ``str.lower`` where
@@ -92,6 +137,10 @@ class PublicCatalog:
       1000 GTFS Realtime, 500 GBFS feeds) or below 0, or a negative
       ``offset``, raises ValueError before any request, where the API
       answers 422.
+    - An empty ``entity_types`` matches no feed, as on the catalog client
+      (the library's filter rule; see :class:`~.models.ArrivalsQuery`),
+      where the API reads it as no filter: ``[]``, without reading the
+      export, once the other arguments are checked. None is no filter.
 
     As the API, ``get_gtfs_rt_feeds`` leaves out a feed without entity
     types (its query inner-joins them; a type this library doesn't know
@@ -102,12 +151,15 @@ class PublicCatalog:
     The export is fetched as the feeds layer fetches a GBFS document:
     redirects followed, cached as HTTP allows (RFC 9111; an hour when the
     answer declares no freshness at all), shared by concurrent callers, and
-    parsed off the event loop. Errors are the feeds
-    layer's: :class:`SourceConnectionError` when it can't be fetched (with
-    the ``status`` of an error answer), :class:`FeedParseError` when it is
-    no export -- or carries no GBFS feeds at all, for a GBFS lookup, which
-    then can't say whether a system exists (MobilityData's carries none
-    until mobility-feed-api #1888 is deployed). An id no feed of the asked
+    parsed off the event loop. Errors are the feeds layer's:
+    :class:`SourceAuthenticationError` when its host refuses the request
+    (401/403; ``credentials_sent`` when the credentials of the
+    ``public_catalog_url`` given went with it),
+    :class:`SourceConnectionError` when it can't be fetched otherwise
+    (with the ``status`` of an error answer), :class:`FeedParseError` when
+    it is no export -- or carries no GBFS feeds at all, for a GBFS lookup,
+    which then can't say whether a system exists (MobilityData's carries
+    none until mobility-feed-api #1888 is deployed). An id no feed of the asked
     type has is :class:`MobilityDatabaseNotFoundError`, as in the API.
     """
 
@@ -121,41 +173,402 @@ class PublicCatalog:
         # MobilityData regenerates the export daily: without declared
         # freshness it is reused for an hour (RFC 9111 section 4.2.2), never
         # past a declared lifetime, no-cache or no-store.
-        self._cache: FreshnessCache[CatalogRows] = FreshnessCache(
+        self._cache: FreshnessCache[_Export] = FreshnessCache(
             min_interval=_HEURISTIC_LIFETIME
         )
+        # The timer acting when the stored export goes stale, and the tasks
+        # it starts to drop one (see _expire).
+        self._release_timer: asyncio.TimerHandle | None = None
+        self._expiring: set[asyncio.Task[None]] = set()
+        # The export stored when _keep last looked, weakly: one replaced
+        # since is released even if something else still refers to it.
+        self._seen: weakref.ref[_Export] | None = None
+        # Set by close(), cleared by the next lookup: a fetch still running
+        # at close() stores nothing a closed catalog would keep.
+        self._closed = False
+        # A copy on disk seeds the cache once, before the first request.
+        self._seed_lock = asyncio.Lock()
+        self._seeded = False
 
     async def _rows(self) -> CatalogRows:
-        """Return the export, from the cache while fresh."""
-        return await cached_document(
-            self._cache,
-            self._client,
-            self._url,
-            headers={},
-            label="Public catalog",
-            missing="an export",
-            parse=_read,
+        """Return the export's parse, revalidating it once stale.
+
+        Without ``cache_dir`` the parse is held with the stored response
+        while a 304 can answer with it, and one no 304 can answer for goes
+        when its freshness ends (see :meth:`_expire`). With ``cache_dir``
+        the body is kept on disk with its validators, so the parse is
+        released when its freshness ends, and this client, or any client
+        after a restart, revalidates instead of downloading: a 304 reads
+        the copy back. The copy follows the stored response (see
+        :meth:`_mirror`).
+        """
+        self._closed = False  # a catalog kept past close() is used again
+        async with self._seed_lock:
+            if not self._seeded:
+                await self._seed_from_disk()
+                self._seeded = True
+        for _attempt in range(3):
+            held = await self._ticket_for_fetch()
+            export = await cached_document(
+                self._cache,
+                self._client,
+                self._url,
+                headers={},
+                label="Public catalog",
+                missing="an export",
+                parse=partial(self._parse, held),
+                # public_catalog_url is the caller's setting (the default
+                # holds no credentials)
+                caller_url=True,
+            )
+            rows = export.rows
+            raw, export.raw = export.raw, None
+            reloaded = False
+            if rows is None and export.path is not None:
+                rows = await self._reload(export.path, export.sha256)
+                if rows is None:
+                    # Another lookup sharing this answer read it back while
+                    # this one tried, and may have removed the copy since
+                    # (see _mirror). Its parse, unless already released.
+                    rows = export.rows
+                reloaded = rows is not None
+            if rows is None:
+                self._forget(export)
+                continue
+            export.rows = rows
+            await self._mirror(export, raw)
+            del raw
+            if reloaded and export.path is not None:
+                # Read back from the copy, still kept: the timer releases
+                # the parse again when its freshness ends. A copy removed
+                # meanwhile left an export the cache no longer stores, whose
+                # parse another lookup sharing it may still take up.
+                self._keep()
+            return rows
+        # Reached only if the export is released, and its copy unusable,
+        # between each of three fetches and this check.
+        raise FeedParseError(
+            "Public catalog export was released while being read; try again",
+            url=redact(self._url),
         )
+
+    async def _seed_from_disk(self) -> None:
+        """Seed the cache with the copy on disk, if there is a usable one."""
+        root = self._client.cache_dir
+        if root is None:
+            return
+        found = await asyncio.to_thread(_read_copy, root, self._url)
+        if found is None:
+            return
+        digest, answered, fields, body = found
+        seeded = _Export(None, digest, path=body, written=fields)
+        self._cache.seed(self._url, seeded, fields, answered)
+
+    async def _ticket_for_fetch(self) -> Ticket | None:
+        """Take a ticket for the copy before a request that may bring a body.
+
+        A purge from here on stops the copy of what the request brings
+        (:func:`_write_copy` refuses a stale ticket at once). A ticket is
+        only a stamp of each directory's generation: holding one blocks no
+        purge, which waits only for a write in progress. None without
+        ``cache_dir``, or while the stored export is fresh and no request
+        is expected (one sent anyway takes its ticket when it writes).
+        """
+        root = self._client.cache_dir
+        if root is None or self._cache.remaining(self._url):
+            return None
+        return await asyncio.to_thread(ticket, root, root / EXPORT_DIR)
+
+    async def _mirror(self, export: _Export, raw: bytes | None) -> None:
+        """Make the copy on disk follow the stored response, after a lookup.
+
+        A new body (``raw``) is written when the stored response can be
+        revalidated from a copy (see :meth:`_persist`); otherwise any
+        older copy is removed, since the cache now holds a response no
+        copy can stand for (or none). An export with a copy that the cache
+        let go (a 304 forbidding storage: ``no-store``, ``Vary: *``) has
+        its copy removed: in memory the next request is unconditional, and
+        so must it be after a restart. One still stored has its header
+        fields written again if a 304 changed them. A closed catalog
+        leaves the copy as it is: the close let the entry go, not the
+        producer. An export replaced since its fetch is the newer
+        lookup's to mirror.
+
+        Two edges remove a copy that could have stayed, costing one whole
+        download on the next start, never a stale answer: a lookup started
+        right after ``close()`` clears the closed flag while an older
+        lookup's request is still in flight, and that older lookup then
+        finds its export no longer stored -- whether a revalidation (the
+        cache can't say why an entry went) or a 200, which counts as one no
+        copy can hold.
+        """
+        root = self._client.cache_dir
+        if root is None or self._closed:
+            return
+        stored = self._cache.stored(self._url)
+        if stored is not None and stored.value is not export:
+            return
+        if raw is not None:
+            if stored is not None and _copyable(stored):
+                await self._persist(export, raw, root, stored)
+            else:
+                await self._remove_copy(root, None)
+        elif export.path is not None:
+            if stored is None:
+                await self._remove_copy(root, export.sha256)
+                export.path = None
+            else:
+                await self._rewrite_fields(export, export.path, stored)
+
+    async def _persist(
+        self, export: _Export, raw: bytes, root: Path, stored: Stored[_Export]
+    ) -> None:
+        """Keep a newly fetched export on disk (``stored`` answers with it).
+
+        Best effort: an OSError, or a purge of the cache since the request
+        was sent, leaves it in memory only. The outcome is recorded by
+        :meth:`_written` when the write ends, even if this lookup is
+        cancelled first: the write goes on in its thread regardless, and a
+        copy on disk unknown to the export would never be revalidated or
+        rewritten.
+        """
+        fields = _persisted(stored.fields)
+        meta = _copy_meta(self._url, stored.url, export.sha256, fields)
+        held, export.held = export.held, None
+        write = asyncio.get_running_loop().create_task(
+            asyncio.to_thread(_write_copy, root, self._url, raw, meta, held),
+            name="public catalog copy",
+        )
+        write.add_done_callback(partial(self._written, export, fields))
+        await asyncio.wait((write,))
+        try:
+            write.result()
+        except (OSError, DirectoryPurgedError):
+            return
+
+    def _written(
+        self,
+        export: _Export,
+        fields: dict[str, tuple[str, ...]],
+        write: asyncio.Task[Path],
+    ) -> None:
+        """Record a finished copy (a done callback, on the loop).
+
+        A failed write leaves the export in memory only. A written one
+        gets its path and fields, and :meth:`_keep` sets the timer that
+        releases its parse -- none after ``close()``, or for an export the
+        cache has let go meanwhile.
+        """
+        if write.cancelled() or write.exception() is not None:
+            return
+        export.path = write.result()
+        export.written = fields
+        self._keep()
+
+    async def _rewrite_fields(
+        self, export: _Export, body: Path, stored: Stored[_Export]
+    ) -> None:
+        """Write the copy's header fields again when a 304 changed them.
+
+        A 304's fields replace the stored ones (RFC 9111 section 4.3.4),
+        so a client seeded after a restart must start from those: from the
+        200's, a bare 304 then would keep the export fresh past a
+        ``no-cache`` or an ``Age`` a later 304 brought. Only the metadata
+        is written; the body at ``body``, and its digest, stay. Tried once
+        for each change. A rewrite that fails leaves no metadata (see
+        :func:`_write_fields`): the next start fetches whole. A purge
+        meanwhile deleted the copy: the export is then kept in memory
+        only, as one never written.
+        """
+        # A 304 reached through a redirect back to this URL is harmless
+        # here: a seed is always stale, and these are the target's own
+        # fields; each hop is read again from the response that revalidates.
+        fields = _persisted(stored.fields)
+        if fields == export.written:
+            return
+        export.written = fields
+        meta = _copy_meta(self._url, stored.url, export.sha256, fields)
+        try:
+            await asyncio.to_thread(_write_fields, body, meta, export.sha256)
+        except OSError:
+            return
+        except DirectoryPurgedError:
+            export.path = None
+            self._keep()  # cancels the timer: kept as an export never written
+
+    async def _remove_copy(self, root: Path, digest: str | None) -> None:
+        """Remove the copy for this URL, best effort (see :func:`_drop_copy`)."""
+        try:
+            await asyncio.to_thread(_drop_copy, root, self._url, digest)
+        except (OSError, DirectoryPurgedError):
+            return
+
+    @staticmethod
+    async def _reload(path: Path, digest: str) -> CatalogRows | None:
+        """Read a released parse back from ``path``; None if the copy is unusable.
+
+        Unusable: gone or unreadable, no longer matching ``digest``, or no
+        export this library reads (a copy another version of it wrote).
+        Two lookups finding the parse released at once each read it back;
+        the later parse is the one kept.
+        """
+        try:
+            return await asyncio.to_thread(_reread, path, digest)
+        except (OSError, CatalogFormatError):
+            return None
+
+    async def _parse(
+        self, held: Ticket | None, raw: bytes, shown: str | None
+    ) -> _Export:
+        """Read a fetched export, and set its timer once the cache stores it.
+
+        The cache stores the export in the same step this returns to, so
+        the callback runs after it: the timer is set even when every
+        lookup waiting for the fetch was cancelled meanwhile, and one that
+        isn't stored (``no-store``) sets none. ``held`` is the ticket the
+        lookup that sent the request took before it (see
+        :meth:`_ticket_for_fetch`), kept on the export for its copy.
+        """
+        export = await _read(raw, shown)
+        export.held = held
+        asyncio.get_running_loop().call_soon(self._keep)
+        return export
+
+    def _schedule(
+        self, delay: float, callback: Callable[[], None]
+    ) -> asyncio.TimerHandle | None:
+        """Run ``callback`` on the loop after ``delay`` seconds (a seam for tests)."""
+        return asyncio.get_running_loop().call_later(delay, callback)
+
+    def _keep(self) -> None:
+        """Set the timer for the stored export going stale, if it needs one.
+
+        None is needed while the stored export has a validator and no copy
+        on disk: a 304 answers with its parse, held until the client
+        closes. With a copy, the timer releases the parse when its
+        freshness ends; with no validator, it drops the export. A timer
+        set before, for this export or one no longer stored, is cancelled.
+
+        An export replaced since the last call is released: an error from
+        a failed fetch of it (its traceback) may still refer to it. After
+        ``close()`` -- a fetch still running then stored this one --
+        nothing is kept; lookups waiting for that fetch have its parse.
+        """
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
+        if self._closed:
+            self._cache.discard(self._url)
+            return
+        stored = self._cache.stored(self._url)
+        current = None if stored is None else stored.value
+        seen = None if self._seen is None else self._seen()
+        if seen is not None and seen is not current:
+            seen.rows = seen.raw = None
+        self._seen = None if current is None else weakref.ref(current)
+        if stored is None:
+            return
+        if (
+            stored.value.path is None
+            and Validators.from_fields(stored.fields) is not None
+        ):
+            return
+        delay = self._cache.remaining(self._url) or 0.0
+        self._release_timer = self._schedule(delay, partial(self._expire, stored.value))
+
+    def _expire(self, export: _Export) -> None:
+        """Act on ``export`` going stale (the timer's callback, on the loop).
+
+        Still fresh -- a fetch extended it meanwhile, or the timer fired
+        early -- it is set again. Otherwise a parse with a copy on disk is
+        released; one without goes with its entry, from a task: see
+        :meth:`_drop_stale`.
+        """
+        self._release_timer = None  # fired: its handle no longer refers to it
+        stored = self._cache.stored(self._url)
+        if stored is None or stored.value is not export:
+            return
+        if remaining := self._cache.remaining(self._url):
+            self._release_timer = self._schedule(
+                remaining, partial(self._expire, export)
+            )
+            return
+        if export.path is not None:
+            # The copy on disk answers a 304: the stored response and its
+            # validators stay, and the parse is read back when needed.
+            export.rows = None
+            return
+        task = asyncio.get_running_loop().create_task(self._drop_stale(export))
+        self._expiring.add(task)
+        task.add_done_callback(self._expiring.discard)
+
+    async def _drop_stale(self, export: _Export) -> None:
+        """Discard ``export`` if still stale, then release it if it is gone.
+
+        ``discard_if_stale`` first waits for a fetch of the export in
+        flight, so this never drops an entry a response is about to
+        answer for; a fetch that replaced it leaves the old export unused.
+        A lookup holding the parse keeps it: only the reference here goes.
+        """
+        await self._cache.discard_if_stale(self._url, export)
+        stored = self._cache.stored(self._url)
+        if stored is None or stored.value is not export:
+            export.rows = export.raw = None
+
+    def _forget(self, export: _Export) -> None:
+        """Discard the stored response if it is ``export`` (its parse is gone)."""
+        stored = self._cache.stored(self._url)
+        if stored is not None and stored.value is export:
+            self._cache.discard(self._url)
+
+    async def _drop_export(self) -> None:
+        """Release the export now, and end any drop in flight: the client closes.
+
+        Waits for each drop it cancels, so none is left pending.
+        """
+        self._closed = True
+        self._seeded = False  # a catalog used past close() seeds again
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
+        stored = self._cache.stored(self._url)
+        if stored is not None:
+            stored.value.rows = stored.value.raw = None
+        self._cache.discard(self._url)
+        if expiring := set(self._expiring):
+            for task in expiring:
+                task.cancel()
+            await asyncio.wait(expiring)
 
     @_typed
     async def get_gtfs_feed(self, feed_id: str) -> PublicGtfsFeed:
         """Get a single GTFS feed by ID."""
         key = _require_id(feed_id)  # as the client's, before any request
-        return _find(await self._rows(), key, PublicGtfsFeed)
+        return _raised(_lookup(await self._rows(), key, PublicGtfsFeed, self._url))
 
     @_typed
     async def get_gtfs_rt_feed(self, feed_id: str) -> PublicGtfsRtFeed:
         """Get a single GTFS Realtime feed by ID."""
         key = _require_id(feed_id)  # as the client's, before any request
-        return _find(await self._rows(), key, PublicGtfsRtFeed)
+        return _raised(_lookup(await self._rows(), key, PublicGtfsRtFeed, self._url))
 
     @_typed
     async def get_gbfs_feed(self, feed_id: str) -> PublicGbfsFeed:
         """Get a single GBFS feed by ID."""
         key = _require_id(feed_id)  # as the client's, before any request
-        rows = await self._rows()
-        _gbfs(rows, self._url)
-        return _find(rows, key, PublicGbfsFeed)
+        return _raised(_lookup(await self._rows(), key, PublicGbfsFeed, self._url))
+
+    @_typed
+    async def get_gtfs_feed_gtfs_rt_feeds(self, feed_id: str) -> list[PublicGtfsRtFeed]:
+        """Get the GTFS Realtime feeds referencing a GTFS feed.
+
+        As the API's: every realtime feed whose ``feed_references`` name
+        ``feed_id``, whatever its status or redirects, in the export's row
+        order (the API returns its database's). An id no GTFS feed has
+        raises :class:`MobilityDatabaseNotFoundError`.
+        """
+        key = _require_id(feed_id)  # as the client's, before any request
+        return _raised(_gtfs_rt_feeds_of(await self._rows(), key, self._url))
 
     async def get_transit_feed(
         self,
@@ -175,8 +588,9 @@ class PublicCatalog:
         a realtime feed referencing several, that can differ from the
         catalog API's order, and so from the static feed
         :meth:`MobilityFeedsClient.get_transit_feed` picks. The handle
-        fetches every realtime feed whose ``feed_references`` name that
-        static feed, placing ``api_key`` as each feed's
+        fetches every live realtime feed (status unset or active, not
+        redirected) whose ``feed_references`` name that static feed,
+        placing ``api_key`` as each feed's
         ``authentication_type`` says.
 
         The schedule is the export's hosted copy of the latest dataset
@@ -193,7 +607,7 @@ class PublicCatalog:
         rebuilds.
 
         Raises :class:`MobilityDatabaseNotFoundError` for an id no feed has,
-        ``ValueError`` for a GBFS id, and
+        :class:`WrongFeedTypeError` (a ``ValueError``) for a GBFS id, and
         :class:`StaticDataUnavailableError` when the static feed has no
         hosted dataset or a realtime feed references none, or names a
         GTFS Realtime or GBFS feed first. A realtime id whose first
@@ -210,44 +624,11 @@ class PublicCatalog:
         from .transit import _require_interval  # noqa: PLC0415
 
         _require_interval(rt_min_interval)
-        rows = await self._rows()
-        feed = rows.by_id.get(key)
-        if isinstance(feed, PublicGbfsFeed):
-            raise ValueError(f"Feed {key} is GBFS; use get_gbfs_feed_from_url()")
-        if isinstance(feed, PublicGtfsRtFeed):
-            if not feed.feed_references:
-                raise StaticDataUnavailableError(
-                    f"GTFS-RT feed {key} has no feed_references to a static feed"
-                )
-            static_id = feed.feed_references[0]
-            referenced = rows.by_id.get(static_id)
-            if referenced is not None and not isinstance(referenced, PublicGtfsFeed):
-                kind = "GTFS-RT" if isinstance(referenced, PublicGtfsRtFeed) else "GBFS"
-                raise StaticDataUnavailableError(
-                    f"Feed {key} references {static_id}, which is a {kind} "
-                    "feed, not GTFS"
-                )
-        else:
-            static_id = key
-        try:
-            static_feed = _find(rows, static_id, PublicGtfsFeed)
-        except MobilityDatabaseNotFoundError:
-            if static_id == key:
-                raise
-            raise MobilityDatabaseNotFoundError(
-                f"Feed {static_id} (referenced by {key}) not found"
-            ) from None
-        latest_url = rows.gtfs_latest_urls.get(static_feed.id)
-        if latest_url is None:
-            raise StaticDataUnavailableError("The feed has no hosted static dataset")
-        # Mirrors the API's feed.gtfs_rt_feeds relationship, which does not
-        # drop rows without entity types (only the list endpoint does).
-        rt_feeds = [
-            candidate
-            for candidate in rows.by_id.values()
-            if isinstance(candidate, PublicGtfsRtFeed)
-            and static_feed.id in candidate.feed_references
-        ]
+        # Every catalog feed's parse stays out of this frame: not held across
+        # a download that can take minutes, nor in the traceback of a failure.
+        static_feed, latest_url, rt_feeds = _raised(
+            _transit_sources(await self._rows(), key)
+        )
         return await handle_type.create_from_public_catalog(
             self._client,
             static_feed,
@@ -292,6 +673,23 @@ class PublicCatalog:
         return query.select(rows.gtfs)
 
     @_typed
+    async def get_gtfs_feeds_in(self, zone: Circle) -> list[PublicGtfsFeed]:
+        """Get the GTFS schedule feeds whose bounding box meets the zone.
+
+        As :meth:`MobilityDatabaseClient.get_gtfs_feeds_in`, from the
+        export's rows (the same test on the same boxes, so the same answer
+        for the same data, except where the class's differences apply:
+        unpublished GBFS systems; boxes of zero width or height): exact,
+        nearest first, then by id; a feed with no
+        bounding box is in no zone, and a zone that holds no point gives
+        ``[]`` without reading the export.
+        """
+        if not zone.bounding_boxes():
+            return []
+        rows = await self._rows()
+        return feeds_in(zone, rows.gtfs)
+
+    @_typed
     async def get_gtfs_rt_feeds(
         self,
         *,
@@ -304,7 +702,9 @@ class PublicCatalog:
     ) -> list[PublicGtfsRtFeed]:
         """Get GTFS Realtime feeds.
 
-        Filters as :meth:`MobilityDatabaseClient.get_gtfs_rt_feeds`.
+        Filters as :meth:`MobilityDatabaseClient.get_gtfs_rt_feeds`: an
+        empty ``entity_types`` matches no feed, ``[]`` without reading the
+        export (the other arguments are checked first).
         """
         query = _Query.of(
             limit=limit,
@@ -316,6 +716,8 @@ class PublicCatalog:
             is_official=is_official,
             trimmed=True,
         )
+        if query.matches_nothing:
+            return []
         # The API's list inner-joins the entity types: a feed without any
         # isn't listed, though get_gtfs_rt_feed returns it.
         rows = await self._rows()
@@ -346,44 +748,328 @@ class PublicCatalog:
             zero_is_no_limit=True,
             trimmed=False,
         )
-        rows = await self._rows()
-        return query.select(_gbfs(rows, self._url))
+        feeds = (await self._rows()).gbfs
+        if not feeds:
+            raise _no_gbfs(self._url)
+        return query.select(feeds)
+
+    @_typed
+    async def get_gbfs_feeds_in(self, zone: Circle) -> list[PublicGbfsFeed]:
+        """Get the GBFS feeds whose bounding box meets the zone.
+
+        As :meth:`get_gtfs_feeds_in`, on the system's box. As
+        :meth:`get_gbfs_feeds`, :class:`FeedParseError` when the export
+        carries no GBFS feeds at all: it can't say none is in the zone.
+        """
+        if not zone.bounding_boxes():
+            return []
+        feeds = (await self._rows()).gbfs
+        if not feeds:
+            raise _no_gbfs(self._url)
+        return feeds_in(zone, feeds)
 
 
-async def _read(raw: bytes, shown: str | None) -> CatalogRows:
+async def _read(raw: bytes, shown: str | None) -> _Export:
     """Read the export off the event loop; FeedParseError if it is none."""
     try:
-        rows: CatalogRows | None = await asyncio.to_thread(read_catalog, raw)
+        parsed: tuple[CatalogRows, str] | None = await asyncio.to_thread(_parsed, raw)
     except CatalogFormatError as err:
         problem = str(err)
-        rows = None
-    if rows is None:
+        parsed = None
+    if parsed is None:
         # Outside the except: nothing of the parse rides along.
         raise FeedParseError(f"Public catalog unreadable: {problem}", url=shown)
-    return rows
+    rows, digest = parsed
+    return _Export(rows, digest, raw=raw)
 
 
-def _find[F: PublicFeed](rows: CatalogRows, feed_id: str, kind: type[F]) -> F:
-    """Return the feed with this id and type, or raise not found."""
+def _parsed(raw: bytes) -> tuple[CatalogRows, str]:
+    """Parse an export's body and hash it, on one worker thread."""
+    return read_catalog(raw), hashlib.sha256(raw).hexdigest()
+
+
+# The stored header fields a copy keeps: what revalidates it (validators),
+# dates it, and says how long a 304 keeps it fresh.
+_PERSISTED_FIELDS = (
+    "age",
+    "cache-control",
+    "date",
+    "etag",
+    "expires",
+    "last-modified",
+    "vary",
+)
+
+
+def _persisted(fields: Fields) -> dict[str, tuple[str, ...]]:
+    """Return the stored header fields a copy keeps, of ``fields``."""
+    return {name: tuple(fields[name]) for name in _PERSISTED_FIELDS if name in fields}
+
+
+def _copy_meta(
+    url: str, answered: str | None, digest: str, fields: dict[str, tuple[str, ...]]
+) -> dict[str, object]:
+    """Return a copy's metadata, as :func:`_read_copy` reads it back."""
+    return {
+        "url": url,
+        "answered": answered,
+        "sha256": digest,
+        "fields": {name: list(values) for name, values in fields.items()},
+    }
+
+
+def _copy_paths(root: Path, url: str) -> tuple[Path, Path]:
+    """Return the body and metadata paths of the copy for ``url`` under ``root``."""
+    name = hashlib.sha256(url.encode()).hexdigest()[:16]
+    directory = root / EXPORT_DIR
+    return directory / f"{name}.csv", directory / f"{name}.json"
+
+
+def _copyable(stored: Stored[_Export]) -> bool:
+    """Whether a copy can stand for ``stored``: unredirected, with a validator.
+
+    A copy can't record the freshness of each hop of a redirect, and one
+    without a validator could never be revalidated.
+    """
+    return (
+        not stored.redirected
+        and stored.url is not None
+        and Validators.from_fields(stored.fields) is not None
+    )
+
+
+def _write_copy(
+    root: Path, url: str, raw: bytes, meta: dict[str, object], held: Ticket | None
+) -> Path:
+    """Write the export's copy under the purge registry (worker thread).
+
+    The body first, then the metadata naming its SHA-256: a reader racing
+    a writer sees a digest that doesn't match and reads no copy. ``held``
+    is the ticket taken before the body was requested (None: take one
+    now). A purge since raises :class:`DirectoryPurgedError` at once; one
+    meanwhile, once the write ends (it waits for the write, then deletes
+    what was written).
+    """
+    body, meta_path = _copy_paths(root, url)
+    if held is None:
+        held = ticket(root, body.parent)
+
+    def write() -> Path:
+        body.parent.mkdir(parents=True, exist_ok=True)
+        replace_file(body, raw)
+        replace_file(meta_path, json.dumps(meta).encode())
+        return body
+
+    return run(held, write)
+
+
+def _write_fields(body: Path, meta: dict[str, object], digest: str) -> None:
+    """Write a copy's metadata again, under the purge registry (worker thread).
+
+    The body at ``body`` stays as it is. Only metadata naming ``digest``
+    is replaced: any other is another client's copy on this cache_dir,
+    and none at all means the copy is gone (metadata without its body is
+    no copy, so the directory is never made either). The write is atomic,
+    so a reader sees the old metadata or the new; one that fails removes
+    the old, so no restart seeds fields a 304 has since replaced. A purge
+    of the cache meanwhile raises :class:`DirectoryPurgedError` (it waits
+    for the write, then deletes the copy).
+    """
+    meta_path = body.with_suffix(".json")
+    held = ticket(body.parent.parent, body.parent)
+
+    def write() -> None:
+        if _copy_digest(meta_path) != digest:
+            return
+        try:
+            replace_file(meta_path, json.dumps(meta).encode())
+        except OSError:
+            meta_path.unlink(missing_ok=True)
+            raise
+
+    run(held, write)
+
+
+def _drop_copy(root: Path, url: str, digest: str | None) -> None:
+    """Remove the copy for ``url``, under the purge registry (worker thread).
+
+    The metadata first, so no reader finds metadata without its body, then
+    the body: without its metadata no client can use it, and it is
+    megabytes. With ``digest``, only a copy whose metadata names it (any
+    other is another client's).
+    """
+    body, meta_path = _copy_paths(root, url)
+    held = ticket(root, body.parent)
+
+    def drop() -> None:
+        if digest is not None and _copy_digest(meta_path) != digest:
+            return
+        meta_path.unlink(missing_ok=True)
+        body.unlink(missing_ok=True)
+
+    run(held, drop)
+
+
+def _copy_digest(meta_path: Path) -> object:
+    """Return what a copy's metadata names as its SHA-256; None if unreadable."""
+    try:
+        meta = json.loads(meta_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return meta.get("sha256") if isinstance(meta, dict) else None
+
+
+def _read_copy(
+    root: Path, url: str
+) -> tuple[str, str, dict[str, tuple[str, ...]], Path] | None:
+    """Return the copy's digest, answering URL, fields and body path, or None.
+
+    Reads only the metadata (worker thread): the body is read, and checked
+    against the digest, when a 304 says it is still current. None when
+    there is no usable copy, or it was kept for another URL.
+    """
+    body, meta_path = _copy_paths(root, url)
+    try:
+        meta = json.loads(meta_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("url") != url or not body.is_file():
+        return None
+    digest = meta.get("sha256")
+    answered = meta.get("answered")
+    fields = _kept_fields(meta.get("fields"))
+    if not (isinstance(digest, str) and isinstance(answered, str)) or fields is None:
+        return None
+    return digest, answered, fields, body
+
+
+def _kept_fields(fields: object) -> dict[str, tuple[str, ...]] | None:
+    """Return a copy's header fields, checked: None unless each is a kept field."""
+    if not isinstance(fields, dict):
+        return None
+    kept: dict[str, tuple[str, ...]] = {}
+    for name, values in fields.items():
+        if (
+            name not in _PERSISTED_FIELDS
+            or not isinstance(values, list)
+            or not all(isinstance(value, str) for value in values)
+        ):
+            return None
+        kept[name] = tuple(values)
+    return kept
+
+
+def _reread(path: Path, digest: str) -> CatalogRows | None:
+    """Read the copy's body back; None when it no longer matches its digest."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        return None
+    return read_catalog(raw)
+
+
+# The lookups below return their error rather than raise it: raised in a
+# frame holding the rows, its traceback would keep every catalog feed's
+# parse alive for as long as the caller keeps the exception.
+
+
+def _raised[T](found: T | Exception) -> T:
+    """Return a lookup's result, or raise the error it returned."""
+    if isinstance(found, Exception):
+        raise found
+    return found
+
+
+def _lookup[F: PublicFeed](
+    rows: CatalogRows, feed_id: str, kind: type[F], url: str
+) -> F | Exception:
+    """Return the feed with this id and type, or the error saying why not.
+
+    Not found when no feed of that type has the id; for a GBFS lookup in an
+    export without a GBFS section, :func:`_no_gbfs`'s error instead.
+    """
+    if kind is PublicGbfsFeed and not rows.gbfs:
+        return _no_gbfs(url)
     feed = rows.by_id.get(feed_id)
     # The three feed models are siblings: an instance is of exactly one.
     if not isinstance(feed, kind):
-        raise MobilityDatabaseNotFoundError("Not found")
+        return MobilityDatabaseNotFoundError("Not found")
     return feed
 
 
-def _gbfs(rows: CatalogRows, url: str) -> tuple[PublicGbfsFeed, ...]:
-    """Return the export's GBFS feeds; raise when it carries none at all.
+def _gtfs_rt_feeds_of(
+    rows: CatalogRows, key: str, url: str
+) -> list[PublicGtfsRtFeed] | Exception:
+    """Return the realtime feeds referencing GTFS feed ``key``, or the error."""
+    found = _lookup(rows, key, PublicGtfsFeed, url)
+    if isinstance(found, Exception):
+        return found
+    return list(rows.gtfs_rt_by_static.get(key, ()))
+
+
+def _no_gbfs(url: str) -> FeedParseError:
+    """Return the error for an export carrying no GBFS feeds at all.
 
     An export without a GBFS section (one written before mobility-feed-api
     exported GBFS) can't tell whether a system exists: neither an empty
     list nor NotFound would be true.
     """
-    if not rows.gbfs:
-        raise FeedParseError(
-            "Public catalog export carries no GBFS feeds", url=redact(url)
+    return FeedParseError(
+        "Public catalog export carries no GBFS feeds", url=redact(url)
+    )
+
+
+def _static_id(rows: CatalogRows, key: str) -> str | Exception:
+    """Return the id of the static feed ``key`` stands for, or the error why none.
+
+    A GTFS Realtime id stands for its first ``feed_references`` entry.
+    """
+    feed = rows.by_id.get(key)
+    if isinstance(feed, PublicGbfsFeed):
+        return WrongFeedTypeError(f"Feed {key} is GBFS; use get_gbfs_feed_from_url()")
+    if not isinstance(feed, PublicGtfsRtFeed):
+        return key
+    if not feed.feed_references:
+        return StaticDataUnavailableError(
+            f"GTFS-RT feed {key} has no feed_references to a static feed"
         )
-    return rows.gbfs
+    static_id = feed.feed_references[0]
+    referenced = rows.by_id.get(static_id)
+    if referenced is not None and not isinstance(referenced, PublicGtfsFeed):
+        kind = "GTFS-RT" if isinstance(referenced, PublicGtfsRtFeed) else "GBFS"
+        return StaticDataUnavailableError(
+            f"Feed {key} references {static_id}, which is a {kind} feed, not GTFS"
+        )
+    return static_id
+
+
+def _transit_sources(
+    rows: CatalogRows, key: str
+) -> tuple[PublicGtfsFeed, str, list[PublicGtfsRtFeed]] | Exception:
+    """Return the static feed, its hosted dataset and realtime feeds for ``key``.
+
+    Or the error :meth:`PublicCatalog.get_transit_feed` raises for it.
+    """
+    static_id = _static_id(rows, key)
+    if isinstance(static_id, Exception):
+        return static_id
+    static_feed = rows.by_id.get(static_id)
+    if not isinstance(static_feed, PublicGtfsFeed):
+        if static_id == key:
+            return MobilityDatabaseNotFoundError("Not found")
+        return MobilityDatabaseNotFoundError(
+            f"Feed {static_id} (referenced by {key}) not found"
+        )
+    latest_url = static_feed.latest_url
+    if latest_url is None:
+        return StaticDataUnavailableError("The feed has no hosted static dataset")
+    # The API's feed.gtfs_rt_feeds relationship (which keeps rows
+    # without entity types), live siblings only (see _realtime_sources).
+    rt_feeds = [
+        candidate
+        for candidate in rows.gtfs_rt_by_static.get(static_feed.id, ())
+        if is_live(candidate)
+    ]
+    return static_feed, latest_url, rt_feeds
 
 
 def _needle(value: str | None, *, trimmed: bool) -> re.Pattern[str] | None:
@@ -492,13 +1178,14 @@ class _Query:
         ``zero_is_no_limit``: a ``limit`` of 0 returns every feed (the API's
         GBFS list applies a limit only when it is truthy), where otherwise
         it returns none (SQL's ``LIMIT 0``).
+        ``entity_types`` follows the library's filter rule, as the catalog
+        client does, not the API: None is no filter, an empty one matches
+        no feed (see :attr:`matches_nothing`), where the API drops it.
         """
+        # As the catalog client checks them beside an empty list filter.
+        _check_paging(limit, offset, max_limit)
         if limit is None:
             limit = max_limit
-        if not 0 <= limit <= max_limit:
-            raise ValueError(f"limit must be from 0 to {max_limit}")
-        if offset is not None and offset < 0:
-            raise ValueError("offset must not be negative")
         start = offset or 0
         # As the client, which encodes every given range: one alone is
         # checked too, though the API ignores it.
@@ -524,8 +1211,17 @@ class _Query:
             box=box,
             method=method or BoundingFilterMethod.COMPLETELY_ENCLOSED,
             is_official=is_official,
-            entity_types=frozenset(entity_types) if entity_types else None,
+            entity_types=None if entity_types is None else frozenset(entity_types),
         )
+
+    @property
+    def matches_nothing(self) -> bool:
+        """Whether no feed can pass: an empty ``entity_types`` was given.
+
+        The call is then ``[]`` without reading the export, as the catalog
+        client's is without a request.
+        """
+        return self.entity_types == frozenset()
 
     def _keeps(self, feed: PublicFeed) -> bool:
         if not (
@@ -548,7 +1244,7 @@ class _Query:
         return self.is_official is None or (official is True) is self.is_official
 
     def _typed_as(self, entity_types: tuple[EntityType, ...]) -> bool:
-        """Whether the feed has any of the asked entity types."""
+        """Whether the feed has any of the asked entity types (of none: no)."""
         return self.entity_types is None or not self.entity_types.isdisjoint(
             entity_types
         )

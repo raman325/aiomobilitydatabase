@@ -144,6 +144,8 @@ def _assert_parity(feed: PublicFeed, api: GtfsFeed | GtfsRtFeed | GbfsFeed) -> N
     """Every field of ``feed`` equals the API model's same-named field."""
     assert type(feed) is _PUBLIC[type(api)]
     for field in dataclasses.fields(feed):
+        if field.name == "latest_url":
+            continue  # the export's own column: no API field means it
         expected = getattr(api, field.name)
         if field.name == "source_info":
             expected = dataclasses.replace(

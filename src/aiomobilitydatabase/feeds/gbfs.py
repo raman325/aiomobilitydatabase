@@ -20,7 +20,11 @@ from ._numbers import ascii_number
 from ._redirects import same_origin
 from ._urls import _require_http_url  # deliberate friend access: shared guard
 from ._vocab import vocab_or_none
-from .exceptions import FeedParseError, SourceConnectionError
+from .exceptions import (
+    FeedParseError,
+    SourceAuthenticationError,
+    SourceConnectionError,
+)
 from .geo import Circle, in_circle
 from .models import (
     GbfsAlert,
@@ -278,6 +282,18 @@ def _reported_at(value: Any) -> datetime | None:
     return None
 
 
+def _datetime(value: Any) -> datetime | None:
+    """Parse a GBFS Datetime (2.3+), such as a vehicle's ``available_until``.
+
+    A Datetime is always a string, ISO 8601 with its zone, so it is read
+    as :func:`_reported_at` reads a 3.0 timestamp (RFC 3339, the offset
+    REQUIRED; returned in UTC). A number is no Datetime: unlike a 2.x
+    Timestamp, this type was never POSIX seconds, so it is None rather
+    than guessed at.
+    """
+    return _reported_at(value) if isinstance(value, str) else None
+
+
 def _iso_date(value: Any) -> date | None:
     """Parse a GBFS ``YYYY-MM-DD`` cell, degrading to None on anything else.
 
@@ -402,7 +418,8 @@ def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str
 
     A field the row leaves out (or sets to JSON null) is absent, not
     unreadable: only a value present yet unknown to this library -- an
-    enumeration value a newer GBFS adds, or no string at all -- is listed.
+    enumeration value a newer GBFS adds, a Datetime naming no instant, or
+    no string at all -- is listed.
     """
     return tuple(
         name
@@ -599,7 +616,7 @@ class GbfsFeedHandle:
                 self._endpoints = _endpoints_from_discovery(
                     await self._fetch_cached(self._discovery_url, "GBFS discovery URL")
                 )
-            except (SourceConnectionError, FeedParseError):
+            except (SourceAuthenticationError, SourceConnectionError, FeedParseError):
                 if not self._endpoints:
                     raise
         return self._endpoints
@@ -637,6 +654,10 @@ class GbfsFeedHandle:
 
         The cache derives the document's freshness from it (see
         :func:`_document_lifetime`).
+
+        Only the discovery URL given to :meth:`create_from_url` is the
+        caller's (its credentials count as sent); endpoint URLs are the
+        producer's data.
         """
         _require_http_url(url, context)  # the one check, before _headers_for
         return await cached_document(
@@ -647,6 +668,7 @@ class GbfsFeedHandle:
             label="GBFS endpoint",
             missing="a document",
             parse=_json_document,
+            caller_url=url == self._discovery_url,
         )
 
     async def get_system_info(self) -> GbfsSystemInfo:
@@ -956,6 +978,12 @@ class GbfsFeedHandle:
                 and in_circle(zone, position[0], position[1])
             ):
                 continue
+            # "If this field is empty, it indicates that the vehicle is
+            # available indefinitely": an empty string is no deadline, not
+            # an unreadable one.
+            until = row.get("available_until")
+            until = None if until == "" else until
+            available_until = _datetime(until)
             vehicles.append(
                 GbfsVehicle(
                     id=vehicle_id,
@@ -976,6 +1004,11 @@ class GbfsFeedHandle:
                     home_station_id=_record_id(row.get("home_station_id")),
                     pricing_plan_id=_record_id(row.get("pricing_plan_id")),
                     rental_uris=_rental_uris(row.get("rental_uris")),
+                    available_until=available_until,
+                    unreadable_fields=_unreadable(
+                        {"available_until": until},
+                        {"available_until": available_until},
+                    ),
                 )
             )
         return vehicles

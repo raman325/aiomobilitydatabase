@@ -12,14 +12,16 @@ from typing import Any
 import aiohttp
 from google.transit import gtfs_realtime_pb2
 
-from .._http import is_text, is_token
 from ._freshness import Response, Validators, header_fields, request_fields
 from ._freshness import hops as _hops
 from ._language import is_preferred_language
-from ._redirects import get_withholding, network
+from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
+from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
+from ._realtime_sources import key_applies, key_name_problem
+from ._redirects import get_withholding, network, refused
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
-from .exceptions import FeedParseError, SourceAuthenticationError, SourceConnectionError
+from .exceptions import FeedParseError, SourceConnectionError
 from .models import (
     AlertCause,
     AlertEffect,
@@ -44,10 +46,6 @@ from .static_index import TripCall, parse_gtfs_time
 
 # Only these carry the requested representation (RFC 9110 sections 15.3.1, 15.3.4).
 _FEED_STATUSES = frozenset({HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMATION})
-_AUTH_STATUSES = (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
-
-_AUTH_TYPE_QUERY_PARAM = 1
-_AUTH_TYPE_HEADER = 2
 
 # The RT identity a TripDescriptor addresses: (trip_id, start_date,
 # start_secs). start_date pins ONE service day's instance of the trip
@@ -90,50 +88,6 @@ def _pb_enum_name(enum_type: Any, value: int) -> str | None:
         return None
 
 
-# Header names catalog data may not use for an API key: each one changes
-# where the request goes, how it is framed, or what is answered (RFC 9110
-# sections 7.2, 7.6.1, 8.6, 13 and 14; RFC 9112 section 6), so a key under
-# it is a different request -- or reaches a proxy instead of the producer.
-_RESERVED_HEADERS = frozenset(
-    {
-        "connection",
-        "content-encoding",
-        "content-length",
-        "content-type",
-        "expect",
-        "host",
-        "if-match",
-        "if-modified-since",
-        "if-none-match",
-        "if-range",
-        "if-unmodified-since",
-        "keep-alive",
-        "proxy-authorization",
-        "proxy-connection",
-        "range",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
-
-
-def key_applies(
-    auth_type: int | None, api_key_name: str | None, api_key: str | None
-) -> bool:
-    """Whether a request to a source with this auth carries ``api_key``.
-
-    The key goes out only when there is one, the source names where it
-    belongs, and its authentication type is a query parameter or a header.
-    """
-    return (
-        api_key is not None
-        and bool(api_key_name)
-        and auth_type in (_AUTH_TYPE_QUERY_PARAM, _AUTH_TYPE_HEADER)
-    )
-
-
 def _feed_request(
     auth_type: int | None,
     api_key_name: str | None,
@@ -148,27 +102,12 @@ def _feed_request(
     req_headers: dict[str, str] = dict(headers) if headers else {}
     if key_applies(auth_type, api_key_name, api_key):
         assert api_key is not None and api_key_name
-        # The name is catalog data, and a bad one doesn't always raise: yarl
-        # drops a lone surrogate from a query name, and compiled aiohttp from
-        # a header name (or sends X:Key, which the server reads as X) -- a
-        # different request, not an error. Refused, the name kept out of
-        # the message.
+        problem = key_name_problem(auth_type, api_key_name)
+        if problem is not None:
+            raise SourceConnectionError(problem)
         if auth_type == _AUTH_TYPE_QUERY_PARAM:
-            if not is_text(api_key_name):
-                raise SourceConnectionError(
-                    "The feed's api_key_parameter_name isn't text"
-                )
             params[api_key_name] = api_key
-        elif auth_type == _AUTH_TYPE_HEADER:
-            if not is_token(api_key_name):
-                raise SourceConnectionError(
-                    "The feed's api_key_parameter_name is no header field name"
-                )
-            if api_key_name.lower() in _RESERVED_HEADERS:
-                raise SourceConnectionError(
-                    "The feed's api_key_parameter_name names a header that "
-                    "changes the request, not one an API key can go in"
-                )
+        else:
             req_headers[api_key_name] = api_key
     return params, req_headers
 
@@ -244,18 +183,12 @@ async def fetch_feed_message(
         conditional_url=None if validators is None else validators.url,
     ) as (resp, history, carried):
         received_at = datetime.now(UTC)
-        if resp.status in _AUTH_STATUSES:
-            # params hold only the key; headers, the caller's and the key.
-            raise SourceAuthenticationError(
-                f"Producer rejected credentials ({resp.status})",
-                status=resp.status,
-                url=shown,
-                credentials_sent=(
-                    carried.params
-                    or bool(carried.headers)
-                    or (carried.userinfo and caller_url)
-                ),
-            )
+        # params hold only the key; headers, the caller's and the key.
+        refusal = refused(
+            resp.status, carried, source="Producer", url=shown, caller_url=caller_url
+        )
+        if refusal is not None:
+            raise refusal
         fields = header_fields(resp.headers)
         # 304 is the producer confirming the bytes are unchanged, so
         # reusing the previous parse is not a staleness risk.

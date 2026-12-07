@@ -19,7 +19,9 @@ from aiomobilitydatabase.feeds.models import (
 from aiomobilitydatabase.feeds.rt import Modification, ReplacementCall
 from aiomobilitydatabase.feeds.static_index import TripCall
 from aiomobilitydatabase.feeds.transit import (
+    TransitFeedHandle,
     _apply_modification,
+    _filters,
     _match_vehicle,
     _selector_index,
     _vehicle_index,
@@ -447,6 +449,167 @@ async def test_headsign_filter_excludes_added_trips(
         end=NOW + timedelta(hours=1),
     )
     assert [a.trip_id for a in arrivals] == ["T1", "T2"]
+
+
+def _record_schedule_reads(
+    handle: TransitFeedHandle, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[tuple[object, ...]], list[tuple[object, object, object]]]:
+    """Record each ceiling read's filters, and each scan's (stops, routes,
+    headsigns)."""
+    ceilings: list[tuple[object, ...]] = []
+    reads: list[tuple[object, object, object]] = []
+    ceiling = handle._index.departures_ceiling
+    upcoming = handle._index.upcoming_departures
+
+    def recorded_ceiling(*args: object) -> object:
+        ceilings.append(args)
+        return ceiling(*args)  # type: ignore[arg-type]
+
+    def recorded_upcoming(*args: object, **kwargs: object) -> object:
+        reads.append((args[0], args[1], kwargs.get("headsigns")))
+        return upcoming(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(handle._index, "departures_ceiling", recorded_ceiling)
+    monkeypatch.setattr(handle._index, "upcoming_departures", recorded_upcoming)
+    return ceilings, reads
+
+
+async def test_an_empty_filter_list_matches_nothing_in_a_batch(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty ``route_ids`` or ``headsigns`` gives an empty board, realtime
+    rows at its stops included, and neither widens nor narrows the boards
+    it shares a read with; None is no filter."""
+    _mock_catalog(mock_api, rt=True)
+    for _ in range(3):  # one fetch per get_arrivals call
+        mock_api.get("/rt/all", body=ADDED_TRIPS_S1, content_type=PB)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    window = {"start": NOW, "end": NOW + timedelta(hours=1)}
+    route_r1 = ArrivalsQuery(["S1"], ["R1"], limit=None)
+    [alone] = await handle.get_arrivals([route_r1], **window)
+    [unfiltered] = await handle.get_arrivals(
+        [ArrivalsQuery(["S1"], None, None, limit=None)], **window
+    )
+    # Non-vacuous: S1 has realtime-only rows an empty filter must drop too.
+    assert any((row.trip_id or "").startswith("ADDED") for row in alone)
+    assert unfiltered == alone  # every row at S1 is R1's
+
+    ceilings, reads = _record_schedule_reads(handle, monkeypatch)
+    boards = await handle.get_arrivals(
+        [
+            route_r1,
+            ArrivalsQuery(["S1"], route_ids=[], limit=None),
+            ArrivalsQuery(["S1"], headsigns=[], limit=None),
+            ArrivalsQuery(["S1", "S2"], [], ["Downtown"], limit=None),
+        ],
+        **window,
+    )
+    assert boards == [alone, [], [], []]
+    # Only R1's board is read: its ceiling, and its rows at its stop by
+    # route -- not the empty boards' stops (S2).
+    assert ceilings == [(["S1"], ["R1"], None)]
+    assert reads and all(read == (["S1"], ["R1"], None) for read in reads)
+
+
+def test_a_ceiling_read_keeps_an_empty_filter_list() -> None:
+    """The ceiling's filters keep an empty list (the index then matches
+    nothing), never turning it into None (no filter)."""
+    assert _filters(ArrivalsQuery(["S2", "S1", "S1"], [], ["Downtown"])) == (
+        ["S1", "S2"],
+        [],
+        ["Downtown"],
+    )
+    assert _filters(ArrivalsQuery(["S1"], ["R1"], [])) == (["S1"], ["R1"], [])
+    assert _filters(ArrivalsQuery(["S1"])) == (["S1"], None, None)
+
+
+async def test_a_batch_of_empty_filters_reads_nothing(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Boards that can match nothing, or ask for no row (``limit=0``), are
+    answered with no realtime fetch and no schedule read, as an empty
+    ``stop_ids`` is."""
+    _mock_catalog(mock_api, rt=True)
+    mock_api.get("/rt/all", body=ADDED_TRIPS_S1, content_type=PB)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+
+    def unread(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the schedule was read")
+
+    for name in ("departures_ceiling", "upcoming_departures", "instance_departures"):
+        monkeypatch.setattr(handle._index, name, unread)
+    queries = [
+        ArrivalsQuery(["S1"], route_ids=[]),
+        ArrivalsQuery(["S1"], headsigns=[]),
+        ArrivalsQuery([], ["R1"]),
+        ArrivalsQuery(["S1"], limit=0),
+    ]
+    requests = len(mock_api.requests)
+    assert await handle.get_arrivals(queries, start=NOW) == [[], [], [], []]
+    assert await handle.get_scheduled_departures(queries, start=NOW) == [
+        [],
+        [],
+        [],
+        [],
+    ]
+    assert len(mock_api.requests) == requests
+
+
+async def test_a_limit_zero_board_neither_widens_nor_narrows_its_batch(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``limit=0`` board is ``[]`` and reads nothing: the batch reads only
+    the other boards' stops and routes, and their answers are unchanged."""
+    _mock_catalog(mock_api, rt=False)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    window = {"start": NOW, "end": NOW + timedelta(hours=1)}
+    route_r1 = ArrivalsQuery(["S1"], ["R1"], limit=None)
+    [alone] = await handle.get_scheduled_departures([route_r1], **window)
+    assert alone  # non-vacuous
+    ceilings, reads = _record_schedule_reads(handle, monkeypatch)
+    boards = await handle.get_scheduled_departures(
+        [route_r1, ArrivalsQuery(["S1", "S2"], limit=0)], **window
+    )
+    assert boards == [alone, []]
+    assert ceilings == [(["S1"], ["R1"], None)]
+    assert reads and all(read == (["S1"], ["R1"], None) for read in reads)
+
+
+async def test_scheduled_departures_take_an_empty_filter_list_as_nothing(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_catalog(mock_api, rt=False)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    window = {"start": NOW, "end": NOW + timedelta(hours=24)}
+    [alone] = await handle.get_scheduled_departures(
+        [ArrivalsQuery(["S1"], headsigns=["Downtown"], limit=None)], **window
+    )
+    [unfiltered] = await handle.get_scheduled_departures(
+        [ArrivalsQuery(["S1"], None, None, limit=None)], **window
+    )
+    assert [row.trip_id for row in alone] == ["T1", "T2"]
+    assert [row.trip_id for row in unfiltered] == ["T1", "T2", "T3"]
+    ceilings, reads = _record_schedule_reads(handle, monkeypatch)
+    boards = await handle.get_scheduled_departures(
+        [
+            ArrivalsQuery(["S1"], route_ids=[], limit=None),
+            ArrivalsQuery(["S1"], headsigns=["Downtown"], limit=None),
+            ArrivalsQuery(["S1"], headsigns=[], limit=None),
+        ],
+        **window,
+    )
+    assert boards == [[], alone, []]
+    # Only the Downtown board is read: its ceiling, and its rows by headsign.
+    assert ceilings == [(["S1"], None, ["Downtown"])]
+    assert reads and all(read == (["S1"], None, ["Downtown"]) for read in reads)
 
 
 async def test_batch_shares_one_realtime_fetch(

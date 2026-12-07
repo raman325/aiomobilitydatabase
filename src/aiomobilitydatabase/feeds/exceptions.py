@@ -36,12 +36,18 @@ class SourceConnectionError(MobilityFeedsError):
 class SourceAuthenticationError(MobilityFeedsError):
     """The producer rejected the request's credentials, or their lack (401/403).
 
-    ``status`` is that status, and ``url`` the URL asked for without its
-    credentials, query or fragment. ``credentials_sent`` is whether the
-    request that was rejected carried the caller's credentials: the
-    ``api_key``, any of a handle's ``headers`` (the library can't tell
-    which of them are credentials), or credentials in a URL the caller
-    passed. False when there were none, or a redirect left them behind (a
+    Raised for a 401 or 403 on every fetch: a GTFS-RT feed, a static
+    dataset, a GBFS document and the public catalog export. It is not a
+    :class:`SourceConnectionError`. ``status`` is that status, and ``url``
+    the URL asked for without its credentials, query or fragment.
+    ``credentials_sent`` is whether the request that was rejected carried
+    the caller's credentials: the ``api_key``, any of the ``headers`` given
+    (the library can't tell which of them are credentials), or credentials
+    in a URL the caller passed (a ``get_transit_feed_from_urls`` URL, a
+    GBFS discovery URL, ``public_catalog_url``) -- not in one taken from
+    the catalog or a producer's data, nor a key in a URL's query, which
+    can't be told from any other parameter. False when there were none,
+    or a redirect left them behind (a
     hop to another origin sheds the key header, the Authorization, Cookie
     and Proxy-Authorization headers and a URL's credentials; any redirect,
     a query-parameter key, unless its Location repeats the key's name with
@@ -79,7 +85,27 @@ class FeedParseError(MobilityFeedsError):
 class StaticDataUnavailableError(MobilityFeedsError):
     """The feed has no usable hosted static dataset.
 
-    Also raised, rarely, when concurrent builds of another dataset into the
-    same cache keep replacing this one's: that passes, and a later attempt
-    succeeds.
+    From the catalog API or the public catalog this lasts until the catalog
+    changes (no hosted dataset, a realtime feed referencing no static feed,
+    or one that isn't GTFS). The passing cases are the subclass
+    :class:`StaticDataInterruptedError`.
+    """
+
+
+class StaticDataInterruptedError(StaticDataUnavailableError):
+    """The static index couldn't be opened this time; a later attempt can succeed.
+
+    Concurrent builds of another dataset kept replacing this one's, or a
+    purge of the feed's cache ran meanwhile (from any client in the
+    process). Nothing about the feed is wrong. (A handle closed during a
+    refresh raises nothing: ``TransitFeedHandle.refresh_static()`` returns
+    False.)
+    """
+
+
+class WrongFeedTypeError(MobilityFeedsError, ValueError):
+    """The feed id names a feed of another type than the method serves.
+
+    A GBFS id given to a transit factory, for instance. Still a
+    ``ValueError``, which it was before it had a type of its own.
     """

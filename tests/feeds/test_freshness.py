@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -1025,22 +1027,134 @@ VARY_COOKIE = {"Cache-Control": "max-age=600", "Vary": "Cookie", "ETag": '"1"'}
 
 async def test_a_stored_response_answers_only_requests_its_vary_matches() -> None:
     """RFC 9111 section 4.1: a cookie set since the response was drawn
-    changes the request it would stand in for -- so the cache asks, and a
-    selecting 304 makes it the answer for the new request too.
+    changes the request it would stand in for -- so the cache asks, without
+    the stored response's validators: they identify another variant (as the
+    static dataset GET decides).
     """
     cache: FreshnessCache[str] = FreshnessCache(_Clock())
     west = {"cookie": ("region=west",)}
-    producer = _Producer([_sent("a", VARY_COOKIE), _sent(None, {"ETag": '"1"'})])
+    producer = _Producer([_sent("a", VARY_COOKIE), _sent("w", VARY_COOKIE)])
     assert await cache.get("u", producer, request_fields={}) == "a"
     assert await cache.get("u", producer, request_fields={}) == "a"
     assert len(producer.seen) == 1  # same request: fresh
-    assert await cache.get("u", producer, request_fields=west) == "a"
-    assert producer.seen[1] == V1  # asked, with its validators
-    assert await cache.get("u", producer, request_fields=west) == "a"
-    assert len(producer.seen) == 2  # the 304 made it west's answer
+    assert await cache.get("u", producer, request_fields=west) == "w"
+    assert producer.seen[1] is None  # asked, unconditionally
+    assert await cache.get("u", producer, request_fields=west) == "w"
+    assert len(producer.seen) == 2  # now west's answer
     # Back to no cookie: that is no longer the request it answers.
     producer.queue.append(_sent("b", VARY_COOKIE))
     assert await cache.get("u", producer, request_fields={}) == "b"
+    assert producer.seen[2] is None
+
+
+async def test_predict_runs_again_once_a_waited_for_fetch_has_ended() -> None:
+    """A call waiting behind another fetch of the key predicts its request
+    once it may send: a cookie that fetch's answer set goes with it, so the
+    copy drawn without it doesn't answer it under Vary: Cookie."""
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    jar: dict[str, tuple[str, ...]] = {}
+    gate = asyncio.Event()
+    seen: list[Validators | None] = []
+
+    async def setting_a_cookie(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        await gate.wait()
+        jar["cookie"] = ("region=west",)  # its Set-Cookie
+        return _sent("a", VARY_COOKIE)
+
+    async def answering_west(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        return _sent("w", VARY_COOKIE)
+
+    first = asyncio.ensure_future(
+        cache.get("u", setting_a_cookie, predict=lambda: dict(jar))
+    )
+    await _until_waiting()
+    second = asyncio.ensure_future(
+        cache.get("u", answering_west, predict=lambda: dict(jar))
+    )
+    await _until_waiting()
+    gate.set()
+    assert await first == "a"
+    assert await second == "w"
+    assert seen == [None, None]  # asked, unconditionally
+    # Stored as answering the request with the cookie.
+    assert await cache.get("u", answering_west, predict=lambda: dict(jar)) == "w"
+    assert len(seen) == 2
+
+
+async def test_predict_runs_again_before_an_unconditional_retry() -> None:
+    """A 304 that doesn't identify the stored copy is asked again: the
+    retry carries what the request now would (a cookie the 304 set), and
+    its answer is stored as answering that request."""
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    jar: dict[str, tuple[str, ...]] = {}
+    stale = {**VARY_COOKIE, "Cache-Control": "max-age=0"}
+    queue = [
+        _sent("a", stale),
+        _sent(None, {"ETag": '"2"'}),  # identifies another response
+        _sent("w", VARY_COOKIE),
+    ]
+    seen: list[Validators | None] = []
+
+    async def producer(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        response = queue.pop(0)
+        if response.value is None:
+            jar["cookie"] = ("region=west",)  # the 304's Set-Cookie
+        return response
+
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "a"
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "w"
+    assert seen[1] is not None
+    assert seen[2] is None  # re-asked unconditionally
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "w"
+    assert len(seen) == 3  # the retry's answer answers the cookie's request
+
+
+@pytest.mark.parametrize(
+    ("upcoming", "conditional"),
+    [
+        ({"x-region": ("east",)}, True),  # the request it answers
+        ({"x-region": ("west",)}, False),  # another variant
+        (None, False),  # unknown: confirms nothing
+    ],
+)
+async def test_validators_go_only_with_a_request_the_stored_response_answers(
+    upcoming: dict[str, tuple[str, ...]] | None, conditional: bool
+) -> None:
+    # Last-Modified alone: variants built at the same instant share it, so
+    # a 304 for one would stand for the other.
+    clock = _Clock()
+    cache: FreshnessCache[str] = FreshnessCache(clock)
+    varying = {"Cache-Control": "max-age=10", "Vary": "X-Region"}
+    varying["Last-Modified"] = "Thu, 30 Jul 2026 00:00:00 GMT"
+    producer = _Producer([_raw("east", varying), _raw("other", varying)])
+    await cache.get("u", producer, request_fields={"x-region": ("east",)})
+    clock.now = 10.0
+    await cache.get("u", producer, request_fields=upcoming)
+    sent = producer.seen[1]
+    assert (sent is not None) is conditional
+    if sent is not None:
+        assert sent.last_modified == varying["Last-Modified"]
+
+
+async def test_a_copy_seeded_with_a_vary_is_asked_for_unconditionally() -> None:
+    # Its request fields are unknown: no request can be shown to match.
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    fields = header_fields(
+        {"Vary": "X-Region", "Last-Modified": "Thu, 30 Jul 2026 00:00:00 GMT"}
+    )
+    assert cache.seed("u", "kept", fields, "u")
+    producer = _Producer([_raw("new", {})])
+    assert await cache.get("u", producer, request_fields={}) == "new"
+    assert producer.seen == [None]
+    plain = FreshnessCache[str](_Clock())
+    plain_fields = header_fields({"Last-Modified": "Thu, 30 Jul 2026 00:00:00 GMT"})
+    assert plain.seed("u", "kept", plain_fields, "u")
+    plain_producer = _Producer([_raw("new", {})])
+    await plain.get("u", plain_producer, request_fields={})
+    assert plain_producer.seen[0] is not None  # no Vary: still revalidated
 
 
 @pytest.mark.parametrize(
@@ -1833,12 +1947,19 @@ class FreshnessMachine(RuleBasedStateMachine):
         self.log.append((validators, headers, doc))
         return self._response(doc, headers, now)
 
+    def _stored_matches(self) -> bool:
+        """Whether the stored copy answers the client's current request.
+
+        Only then may its validators make the request conditional.
+        """
+        return self.stored_vary is None or (
+            not self.stored_unknown and self.stored_region == self.region
+        )
+
     def _expect_fresh(self) -> bool:
         if self.stored is None:
             return False
-        if self.stored_vary is not None and (
-            self.stored_unknown or self.stored_region != self.region
-        ):
+        if not self._stored_matches():
             return False  # drawn for another region (or unknown): no match
         age = self.clock.now - self.stored_at
         if self.stored_lifetime is not None:
@@ -2052,6 +2173,7 @@ class FreshnessMachine(RuleBasedStateMachine):
             )
             if self.stored is not None
             and (self.stored_etag is not None or self.stored_lm is not None)
+            and self._stored_matches()
             else None
         )
         self.log = []
@@ -2374,8 +2496,9 @@ async def test_a_redirect_that_may_not_be_stored_keeps_nothing() -> None:
 
 async def test_request_fields_merge_as_aiohttp_sends() -> None:
     """A handle header replaces the session's whatever its case, a later
-    spelling replaces an earlier one, and cookies -- explicit, then the
-    jar's -- are sorted by name, stably.
+    spelling replaces an earlier one, and cookies are sorted by name: the
+    explicit header parsed, with the jar's replacing a same-named one (as
+    aiohttp rewrites it).
     """
     url = "http://feed.example/rt"
     async with aiohttp.ClientSession(
@@ -2391,8 +2514,76 @@ async def test_request_fields_merge_as_aiohttp_sends() -> None:
             session, url, CIMultiDict([("X-Tag", "a"), ("X-Tag", "b")])
         )
     assert fields["x-api-key"] == ("last",)
-    assert fields["cookie"] == ("a=0", "a=2", "z=1")
+    assert fields["cookie"] == ("a=2", "z=1")
     assert repeated["x-tag"] == ("a", "b")
+
+
+_PLAIN = ("a=1", "z=1")
+
+
+@pytest.mark.parametrize(
+    ("explicit", "jar", "expected"),
+    [
+        # The jar's cookie replaces the explicit one of its name.
+        ([("Cookie", "z=1; a=0")], {"a": "1"}, _PLAIN),
+        ([("Cookie", "a=0; z=1")], {}, ("a=0", "z=1")),
+        ([], {"a": "1", "z": "1"}, _PLAIN),
+        # A repeated name keeps its last value once rewritten...
+        ([("Cookie", "a=0; a=1")], {"z": "1"}, _PLAIN),
+        # ...and both when nothing rewrites the header.
+        ([("Cookie", "a=0; a=1")], {}, ("a=0", "a=1")),
+        # aiohttp rewrites only the first of repeated explicit headers...
+        ([("Cookie", "a=1"), ("Cookie", "b=2")], {"z": "1"}, _PLAIN),
+        # ...and a later spelling replaces an earlier one.
+        ([("Cookie", "b=2"), ("cookie", "a=1")], {"z": "1"}, _PLAIN),
+        ([("Cookie", "")], {"a": "1", "z": "1"}, _PLAIN),
+        ([("Cookie", "a=1;")], {"z": "1"}, _PLAIN),
+        # A gap before a pair: aiohttp 3.10 stops reading there, later
+        # versions read on.
+        ([("Cookie", "a=1;; z=0")], {"z": "1"}, None),
+        ([("Cookie", "x=1;;y=2")], {"z": "1"}, None),
+        ([("Cookie", "; a=1")], {"z": "1"}, None),
+        # aiohttp's versions read these differently: unknown.
+        ([("Cookie", "path=/x; a=1")], {"z": "1"}, None),
+        ([("Cookie", "$Version=1; a=1")], {"z": "1"}, None),
+        ([("Cookie", 'a="1"')], {"z": "1"}, None),
+        ([("Cookie", "flag; a=1")], {"z": "1"}, None),
+        ([("Cookie", "a = 1")], {"z": "1"}, None),
+        ([("Cookie", "a=1 2")], {"z": "1"}, None),
+    ],
+)
+async def test_predicted_cookies_are_the_ones_aiohttp_sends(
+    explicit: list[tuple[str, str]],
+    jar: dict[str, str],
+    expected: tuple[str, ...] | None,
+) -> None:
+    """The prediction is what goes on the wire, in this aiohttp: a stored
+    response varying by Cookie must never answer a request sending others.
+    """
+    sent: list[list[str]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        sent.append(request.headers.getall("Cookie", []))
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/rt", record)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/rt"))
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True)
+        ) as session:
+            session.cookie_jar.update_cookies(jar, URL(url))
+            headers = CIMultiDict(explicit)
+            fields = freshness_module.request_fields(session, url, headers)
+            async with session.get(url, headers=headers):
+                pass
+    if expected is None:
+        assert fields is None
+        return
+    assert fields is not None
+    assert fields.get("cookie", ()) == expected
+    assert freshness_module._cookie_pairs(sent[0]) == expected
 
 
 async def test_a_304_from_another_resource_selects_nothing() -> None:
@@ -2569,6 +2760,25 @@ def test_repeated_cookie_names_keep_their_order() -> None:
     """``a=2; a=1`` and ``a=1; a=2`` differ: a server may read the first."""
     pairs = freshness_module._cookie_pairs
     assert pairs(["a=2; a=1"]) != pairs(["a=1; a=2"])
+
+
+def test_a_bare_cookie_differs_from_an_empty_value() -> None:
+    """``a`` and ``a=`` are different cookies (RFC 6265bis: an empty name
+    with value ``a``, against name ``a`` with an empty value)."""
+    pairs = freshness_module._cookie_pairs
+    assert pairs(["a"]) != pairs(["a="])
+    assert pairs(["b=1; a"]) == ("a", "b=1")
+
+
+def test_bare_cookies_keep_their_order() -> None:
+    """``p; q`` and ``q; p`` differ: both parts are cookies with an empty
+    name (RFC 6265bis), so a server reading the first sees another value --
+    as for explicit empty names, and among them."""
+    pairs = freshness_module._cookie_pairs
+    assert pairs(["p; q"]) != pairs(["q; p"])
+    assert pairs(["=x; =y"]) != pairs(["=y; =x"])
+    assert pairs(["q; =x; p"]) == ("q", "=x", "p")
+    assert pairs(["b=1; q; a=2; p"]) == ("q", "p", "a=2", "b=1")
 
 
 async def test_a_request_max_age_edge_is_inclusive() -> None:

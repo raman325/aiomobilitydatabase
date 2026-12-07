@@ -1,6 +1,10 @@
 """Tests for TransitFeedHandle.get_upcoming_trips: schedule + RT overlay."""
 
+import sqlite3
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import pytest
 
 from aiomobilitydatabase.feeds import TripQuery
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
@@ -492,3 +496,84 @@ async def test_scheduled_departures_filters_and_degenerate_windows(
             [ArrivalsQuery([], limit=None)], start=start, end=end
         )
     )[0] == []
+
+
+# --- the filter rule: a query that can match nothing reads nothing ---
+
+_NOTHING_QUERIES = [
+    TripQuery(origin_stop_ids=[], destination_stop_id="S2"),
+    TripQuery("S1", destination_stop_ids=[]),
+    TripQuery("S1", "S2", limit=0),
+]
+
+
+async def test_a_batch_of_trip_queries_matching_nothing_reads_nothing(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty stop set has no origin-destination pair and ``limit=0``
+    asks for no row: each is ``[]``, and a batch of only such queries
+    fetches no realtime (a failing source raises nothing) and reads no
+    index, as such a board does in get_arrivals."""
+    _mock_catalog(mock_api, rt=True)
+    mock_api.get("/rt/all", status=500, body=b"boom")
+    handle = await feeds_client.get_transit_feed("mdb-100")
+
+    async def unread(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the index was read")
+
+    monkeypatch.setattr(handle, "_index_read", unread)
+    requests = len(mock_api.requests)
+    for flags in ({}, {"with_vehicles": True, "with_alerts": True}):
+        assert await handle.get_upcoming_trips(
+            _NOTHING_QUERIES, start=NOW, **flags
+        ) == [[], [], []]
+    assert len(mock_api.requests) == requests
+
+
+async def test_a_trip_query_matching_nothing_leaves_its_batch_alone(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a query is ``[]`` beside a real one, whose answer is unchanged,
+    and adds none of its stops to the realtime overlay's."""
+    _mock_catalog(mock_api, rt=True)
+    for _ in range(2):
+        mock_api.get("/rt/all", body=TRIP_UPDATES_T1_BOTH_ENDS, content_type=PB)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    real = TripQuery("S1", "S3")
+    [alone] = await handle.get_upcoming_trips([real], start=NOW)
+    assert alone  # non-vacuous
+    wanted: list[set[str]] = []
+    overlay = handle._realtime_overlay
+
+    async def recording(*args: object, **kwargs: Any) -> Any:
+        wanted.append(set(kwargs["wanted_stops"]))
+        return await overlay(*args, **kwargs)
+
+    monkeypatch.setattr(handle, "_realtime_overlay", recording)
+    nothing = [
+        TripQuery(origin_stop_ids=[], destination_stop_id="S2"),
+        TripQuery("S2", "S4", limit=0),
+    ]
+    assert await handle.get_upcoming_trips(
+        [nothing[0], real, nothing[1]], start=NOW
+    ) == [
+        [],
+        alone,
+        [],
+    ]
+    assert wanted == [{"S1", "S3"}]
+
+
+async def test_a_closed_handle_refuses_trip_queries_matching_nothing(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """The closed-handle check comes first, even for a batch answered empty."""
+    _mock_catalog(mock_api, rt=True)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    handle.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        await handle.get_upcoming_trips(_NOTHING_QUERIES, start=NOW)

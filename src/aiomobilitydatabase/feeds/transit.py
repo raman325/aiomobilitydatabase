@@ -18,9 +18,10 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from enum import Enum
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
 
+from ..exceptions import MobilityDatabaseError
 from ..models import (
     DataType,
     EntityType,
@@ -37,21 +39,45 @@ from ..models import (
     LatestDataset,
     SourceInfo,
 )
-from ._freshness import FreshnessCache, _etag, header_fields
-from ._redirects import get_withholding, network
+from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
+from ._freshness import (
+    Fields,
+    FreshnessCache,
+    Response,
+    Validators,
+    _etag,
+    header_fields,
+    predicted_fields,
+    request_sha256,
+    reuse_forbidden,
+    revalidates,
+    validators_to_keep,
+    vary_of,
+)
+from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
+from ._redirects import get_withholding, network, refused
+from ._static_validators import DatasetValidators, load_validators, save_validators
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
     redact,
 )
-from .const import STATIC_DB_FILENAME
+from .const import STATIC_DB_FILENAME, STATIC_VALIDATORS_FILENAME
 from .exceptions import (
     FeedParseError,
     MobilityFeedsError,
     SourceAuthenticationError,
     SourceConnectionError,
+    StaticDataInterruptedError,
     StaticDataUnavailableError,
+    WrongFeedTypeError,
 )
-from .geo import Circle, in_circle, polygon_overlaps_circle
+from .geo import (
+    Circle,
+    PointGrid,
+    great_circle_m,
+    in_circle,
+    polygon_overlaps_circle,
+)
 from .models import (
     Agency,
     ArrivalsQuery,
@@ -60,6 +86,7 @@ from .models import (
     FeedInfo,
     FlexLocation,
     LocationGroup,
+    NearbyStation,
     OnDemandService,
     OnDemandWindow,
     PickupDropOffType,
@@ -95,7 +122,6 @@ from .rt import (
     fetch_feed_message,
     gtfs_time,
     indexed_trip_updates,
-    key_applies,
     resolve_trip_predictions,
     stated_copy_calls,
     stops_from_message,
@@ -107,6 +133,7 @@ from .rt import (
 from .static_index import (
     _EARLIEST_INSTANT,
     _LATEST_INSTANT,
+    BuildCancelledError,
     DamagedIndexError,
     DatableCall,
     ScheduledDeparture,
@@ -235,6 +262,422 @@ def _sha256_of_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _feed_dir(root: Path, key: str) -> tuple[Path, Ticket]:
+    """Check a feed key, take a write ticket and make its directory (worker thread).
+
+    The key is catalog or export data (or a generated ``url-`` hash): the
+    check refuses one that escapes ``root`` or names the export's
+    directory, as a data problem (FeedParseError), before anything is made.
+    ``run`` raises ``DirectoryPurgedError`` when a purge comes between the
+    ticket and the ``mkdir``.
+    """
+    if (problem := feed_dir_problem(root, key)) is not None:
+        raise FeedParseError(f"The feed id {problem}")
+    feed_dir = root / key
+    held = ticket(root, feed_dir)
+    run(held, lambda: feed_dir.mkdir(parents=True, exist_ok=True))
+    return feed_dir, held
+
+
+class _Scratch:
+    """A download's temporary directory, removed once nothing reads it.
+
+    The zip's open, its hash and the build each read it on a worker
+    thread (:meth:`reading`), and the acquisition calls :meth:`release`
+    when it ends. Whichever comes last removes the directory: the
+    acquisition when nothing reads it, else the last reader's thread
+    once it is done. Never under a reader, and never left to the loop,
+    which may be shutting down by then.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._readers = 0
+        self._released = False
+
+    def reading[T](self, work: Callable[[], T]) -> Callable[[], T]:
+        """Return ``work`` counted as a reader of the directory (worker thread).
+
+        A reader starting after :meth:`release` reads nothing: the
+        directory is gone or going, and it raises :class:`BuildCancelledError`.
+        """
+
+        def read() -> T:
+            self._enter()
+            try:
+                return work()
+            finally:
+                if self._leave():
+                    self.remove()
+
+        return read
+
+    def _enter(self) -> None:
+        """Count a reader in, unless the acquisition already ended."""
+        with self._lock:
+            if self._released:
+                raise BuildCancelledError
+            self._readers += 1
+
+    def _leave(self) -> bool:
+        """Count a reader out; True when it was the last after the release."""
+        with self._lock:
+            self._readers -= 1
+            return self._released and self._readers == 0
+
+    def release(self) -> bool:
+        """Mark the acquisition ended; True when no reader is left to remove it."""
+        with self._lock:
+            self._released = True
+            return self._readers == 0
+
+    def remove(self) -> None:
+        """Delete the directory and everything in it (worker thread)."""
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+class _Handoff[T]:
+    """A worker's result, for its awaiter or, once the awaiter left, ``discard``.
+
+    The thread and the awaiter both take the lock, so exactly one of them
+    discards an abandoned result: the thread when it lands after the
+    awaiter left, the awaiter when it leaves with the result already
+    there -- on a thread of its own, since the awaiter is on the loop and
+    a discard (closing an index) blocks. That last discard runs outside
+    the purge ticket and scratch reader the work ran under (see
+    :func:`_worker`).
+    """
+
+    def __init__(self, discard: Callable[[T], None]) -> None:
+        self._discard = discard
+        self._lock = threading.Lock()
+        self._left = False
+        self._landed: list[T] = []
+
+    def run(self, work: Callable[[], T]) -> T:
+        """Run ``work`` (worker thread); its result is discarded if nobody waits."""
+        result = work()
+        with self._lock:
+            left = self._left
+            if not left:
+                self._landed.append(result)
+        if left:
+            self._discard(result)
+        return result
+
+    def leave(self) -> None:
+        """Mark the awaiter gone (loop); discard a result already landed.
+
+        The discard runs on a short-lived thread, off the loop, and not a
+        daemon one: interpreter exit waits for the close rather than
+        dropping it. A discard that fails there is reported by
+        ``threading.excepthook``: nobody is left to raise it to.
+        """
+        with self._lock:
+            self._left = True
+            landed, self._landed = self._landed, []
+        for result in landed:
+            threading.Thread(
+                target=self._discard,
+                args=(result,),
+                name="aiomobilitydatabase-discard",
+                daemon=False,
+            ).start()
+
+
+def _once[T](discard: Callable[[T], None]) -> Callable[[T], None]:
+    """Return ``discard`` run at most once, from whichever thread comes first.
+
+    A worker's one result can be abandoned twice -- by its awaiter leaving
+    and by a purge -- and is discarded only once.
+    """
+    lock = threading.Lock()
+    pending = [True]
+
+    def call(result: T) -> None:
+        with lock:
+            if not pending:
+                return
+            pending.clear()
+        discard(result)
+
+    return call
+
+
+async def _worker[T](
+    work: Callable[[], T],
+    discard: Callable[[T], None],
+    scratch: _Scratch | None = None,
+    *,
+    held: Ticket | None = None,
+) -> T:
+    """Run ``work`` on a thread; a result its awaiter abandoned goes to ``discard``.
+
+    Cancelling an ``asyncio.to_thread`` await can't stop the thread, and
+    what the thread returns would be dropped unclosed. The awaiter waits
+    with ``asyncio.wait``, which never cancels the thread's task (and,
+    unlike ``shield``, logs nothing when the thread fails after the
+    awaiter left). An abandoned result is discarded by :class:`_Handoff`:
+    on the worker thread when it lands after the awaiter left, else on a
+    thread the leaving awaiter starts. The loop only starts that thread;
+    nothing it must still do can be lost to a loop shutting down meanwhile.
+
+    With ``held``, the work and a discard made on its thread run as one
+    write under that purge ticket (:func:`run`): a purge deletes only once
+    such a discard is done. With ``scratch``, they run as one reader of
+    that directory, and the thread removes it when it is the last reader
+    (:class:`_Scratch`), after such a discard: a file the work opened there
+    is closed before its directory goes.
+
+    That order holds only for a discard on the worker thread: a result
+    landing after its awaiter left, or one a purge overtook. A result that
+    landed just before its awaiter was cancelled is discarded by
+    :meth:`_Handoff.leave` on a thread of its own, after the work left the
+    ticket and the reader, so a purge or the scratch removal may run before
+    that close (on Windows the purge then raises ``PermissionError``, or
+    the removal leaves the file behind). Keeping both until the awaiter
+    decides would close that window, but would make the worker wait on the
+    loop, which may never decide: a loop stopped, or closed, with the
+    awaiting task still pending.
+    """
+    once = _once(discard)
+    handoff: _Handoff[T] = _Handoff(once)
+    job: Callable[[], T] = partial(handoff.run, work)
+    if held is not None:
+        job = partial(run, held, job, once)
+    if scratch is not None:
+        job = scratch.reading(job)
+    future = asyncio.ensure_future(asyncio.to_thread(job))
+    try:
+        await asyncio.wait((future,))
+    except asyncio.CancelledError as cancelled:
+        future.add_done_callback(_retrieved)
+        try:
+            handoff.leave()
+        finally:
+            # Not a bare raise: in a finally that re-raises what leave()
+            # raised, and the cancellation must propagate whatever it was.
+            raise cancelled
+    return future.result()
+
+
+def _retrieved[T](future: asyncio.Future[T]) -> None:
+    """Mark an abandoned worker's failure seen: nobody was left to raise it to."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _gated(
+    on_progress: Callable[[StaticBuildProgress], None] | None, ended: threading.Event
+) -> Callable[[StaticBuildProgress], None] | None:
+    """Return ``on_progress`` silenced once ``ended`` is set.
+
+    Build progress is marshalled to the loop with ``call_soon_threadsafe``:
+    a call queued just before the acquisition ended would otherwise still
+    reach the caller after the open had failed or been cancelled.
+    """
+    if on_progress is None:
+        return None
+
+    def emit(progress: StaticBuildProgress) -> None:
+        if not ended.is_set():
+            on_progress(progress)
+
+    return emit
+
+
+def _stop_if(stopped: Callable[[], bool]) -> None:
+    """Raise :class:`BuildCancelledError` once ``stopped()`` says so.
+
+    As a build's checkpoint does: one call per checkpoint, so it adds no
+    branches to the steps it guards.
+    """
+    if stopped():
+        raise BuildCancelledError
+
+
+# What sqlite3 raises for a closed connection: a closed handle raises it
+# for every query, whether or not it reads the index.
+_CLOSED_DATABASE = "Cannot operate on a closed database."
+
+
+class _HandleClosedError(Exception):
+    """A realtime fetch found its handle closed before sending its request.
+
+    Raised inside the handle's cache, whoever leads the fetch, so it ends
+    every caller sharing it; :meth:`TransitFeedHandle._fetch_source` turns
+    it into a silent stop for a refresh, and a closed handle's
+    ``sqlite3.ProgrammingError`` for a query.
+    """
+
+
+class _Closing:
+    """A handle's close as its refreshes see it: a flag, and aborts to run.
+
+    A transfer checks the flag before each read, but a read already waiting
+    on a stalled source would wait for data, or for its read timer -- which
+    never fires once the client's session is closed (Home Assistant closes
+    the handle, then the client). So the transfer registers its response's
+    ``close`` (see :meth:`aborting`), which wakes such a read at once.
+
+    :meth:`set` may be called from any thread (``close()`` is synchronous):
+    each abort runs on the loop that registered it, directly when ``set``
+    runs there, else through ``call_soon_threadsafe``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._set = False
+        self._aborts: dict[
+            object, tuple[asyncio.AbstractEventLoop, Callable[[], object]]
+        ] = {}
+
+    def is_set(self) -> bool:
+        """Whether the handle is closing."""
+        return self._set
+
+    def set(self) -> None:
+        """Mark the handle closing and run every registered abort, once."""
+        with self._lock:
+            self._set = True
+            aborts = list(self._aborts.values())
+            self._aborts.clear()
+        try:
+            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, abort in aborts:
+            if loop is running:
+                abort()
+                continue
+            try:
+                loop.call_soon_threadsafe(abort)
+            except RuntimeError:
+                # The registering loop is closed: no read waits on it.
+                continue
+
+    @contextmanager
+    def aborting(self, abort: Callable[[], object]) -> Iterator[None]:
+        """Register ``abort`` (on the running loop) for the block's duration.
+
+        Under the same lock as :meth:`set`, so no close slips between a
+        transfer's check of the flag and its registration: registered after
+        the close, ``abort`` runs at once.
+        """
+        loop = asyncio.get_running_loop()
+        key = object()
+        with self._lock:
+            closing = self._set
+            if not closing:
+                self._aborts[key] = (loop, abort)
+        if closing:
+            abort()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._aborts.pop(key, None)
+
+
+class _Unchanged(Enum):
+    """``keep``'s default: no response was received (see :func:`_open_loaded`)."""
+
+    TOKEN = 0
+
+
+def _sidecar(db_path: Path) -> Path:
+    """Return where the validators of the index at ``db_path`` are kept."""
+    return db_path.with_name(STATIC_VALIDATORS_FILENAME)
+
+
+def _keep_validators(
+    index: StaticIndex, db_path: Path | None, validators: DatasetValidators | None
+) -> None:
+    """Make ``validators`` what ``index``'s dataset revalidates with (worker thread).
+
+    On the index, as the response offered them, and in the sidecar beside
+    ``db_path`` (none for an index in memory), None included: what was
+    kept no longer stands. The write is best effort, under the feed
+    directory's ticket: an index whose sidecar can't be written is still
+    the dataset. A later open then finds what was kept before -- for
+    another dataset, so nothing (see :func:`_kept_for`), or an earlier
+    response's validators for this same one -- or no sidecar at all.
+    """
+    index.validators = validators
+    if db_path is not None:
+        with suppress(OSError):
+            save_validators(_sidecar(db_path), index.dataset_id, validators)
+
+
+def _kept_for(db_path: Path) -> tuple[str, DatasetValidators] | None:
+    """Return the validators kept beside the index at ``db_path``, with its dataset.
+
+    Only those the sidecar keeps for the dataset the index holds: one a
+    crash, a failed write or another writer left beside another dataset's
+    index is none. Worker thread, under the feed directory's ticket.
+    """
+    kept = load_validators(_sidecar(db_path))
+    if kept is None or StaticIndex.stored_dataset(db_path) != kept[0]:
+        return None
+    return kept
+
+
+def _replace_kept(
+    db_path: Path, dataset_id: str, validators: DatasetValidators | None
+) -> None:
+    """Keep ``validators`` beside the index at ``db_path`` if it holds ``dataset_id``.
+
+    An index another acquisition installed meanwhile keeps its own (see
+    :func:`save_validators` for None). Raises ``OSError`` when the sidecar
+    can't be written. Worker thread, under the feed directory's ticket.
+    """
+    if StaticIndex.stored_dataset(db_path) == dataset_id:
+        save_validators(_sidecar(db_path), dataset_id, validators)
+
+
+def _open_loaded(
+    db_path: Path,
+    dataset_id: str,
+    keep: DatasetValidators | _Unchanged | None = _Unchanged.TOKEN,
+) -> _Loaded | None:
+    """Open the cached index and its snapshot (worker thread); None: a miss.
+
+    open_cached's check reads the file's structure, not its cells: a value
+    damaged in a well-formed page -- text no longer UTF-8, a number turned
+    to text -- shows only when read. The snapshot is read here, so such
+    damage in it is a miss like any other and the entry is rebuilt, rather
+    than failing every open. Damage only a later query reads is that
+    query's FeedParseError.
+
+    ``keep``: what a response that matched this index offered to keep
+    (None: nothing), see :func:`_keep_validators`. By default no response
+    was received: the index keeps no validators in memory (a refresh then
+    falls back to the sidecar's, see :meth:`TransitFeedHandle._revalidation`),
+    and the sidecar is left as it is.
+    """
+    index = StaticIndex.open_cached(db_path, dataset_id)
+    if index is None:
+        return None
+    try:
+        snapshot = _Snapshot.of(index)
+        if not isinstance(keep, _Unchanged):
+            _keep_validators(index, db_path, keep)
+    except DamagedIndexError:
+        index.close()
+        return None
+    except BaseException:
+        index.close()
+        raise
+    return _Loaded(index, snapshot)
+
+
+def _close_loaded(loaded: _Loaded | None) -> None:
+    """Close the index an abandoned or purged worker produced."""
+    if loaded is not None:
+        loaded.index.close()
+
+
 # Only these statuses carry a dataset (RFC 9110 section 15.3).
 _DATASET_STATUSES = frozenset({HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMATION})
 
@@ -243,6 +686,148 @@ def _strong_etag(headers: Mapping[str, str]) -> str | None:
     """Return a response's ETag if it is exactly one strong entity-tag."""
     etag = _etag(header_fields(headers))
     return None if etag is None or etag.startswith("W/") else etag
+
+
+@dataclass(frozen=True)
+class _Download:
+    """What one dataset GET brought.
+
+    ``not_modified``: a 304 identifying the validators the request was
+    conditional on; nothing was written, and ``validators`` are those
+    validators as the 304 updates them (see :func:`_revalidated`).
+    Otherwise the zip was: ``etag`` is its strong ETag, if it carried
+    exactly one, and ``validators`` what the response offers to keep (see
+    :func:`_to_keep`).
+    """
+
+    not_modified: bool = False
+    etag: str | None = None
+    validators: DatasetValidators | None = None
+
+
+class _NotModifiedError(Exception):
+    """The dataset the handle serves is current: a 304 to its validators.
+
+    A signal between the acquisition and a refresh, never raised to callers.
+    ``validators``: the served index's, as the 304 updates them.
+    """
+
+    def __init__(self, validators: DatasetValidators | None) -> None:
+        """Carry the updated validators to the refresh."""
+        super().__init__()
+        self.validators = validators
+
+
+class _UnselectedError(Exception):
+    """A 304 that identifies no kept copy: ask again, unconditionally."""
+
+
+def _url_sha256(url: str) -> str:
+    """Return the sha256 hex digest the kept validators name their URL by."""
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _to_keep(
+    headers: Mapping[str, str],
+    received_at: datetime,
+    url: str,
+    predicted: Mapping[str, Sequence[str]] | None,
+) -> DatasetValidators | None:
+    """Return the validators a dataset response at ``url`` offers to keep.
+
+    ``predicted`` are the fields the request carried (see
+    :func:`predicted_fields`): those its Vary names key the validators.
+    None when there is nothing to keep, or a Vary names fields that can't
+    be known.
+    """
+    fields = header_fields(headers)
+    kept = validators_to_keep(fields, received_at)
+    if kept is None:
+        return None
+    vary = vary_of(fields)
+    key = request_sha256(vary, predicted)
+    if key is None:
+        return None
+    return DatasetValidators(kept.etag, kept.last_modified, _url_sha256(url), vary, key)
+
+
+def _predicted(
+    client: MobilityFeedsClient, source: _StaticSource
+) -> dict[str, tuple[str, ...]] | None:
+    """Return the fields a dataset GET for ``source`` carries, as far as known."""
+    return predicted_fields(
+        client._get_session(),  # deliberate friend access
+        source.url,
+        dict(source.headers) if source.headers else {},
+    )
+
+
+def _sendable(
+    kept: DatasetValidators, predicted: Mapping[str, Sequence[str]] | None
+) -> bool:
+    """Whether ``kept`` may make a request with fields ``predicted`` conditional.
+
+    Only when the fields their Vary names are the same as when they were
+    kept (RFC 9111 section 4.1; see :func:`predicted_fields`). Whether they
+    belong to the URL is checked before (see
+    :meth:`TransitFeedHandle._revalidation`).
+    """
+    return kept.request_sha256 == request_sha256(kept.vary, predicted)
+
+
+def _revalidated(
+    kept: DatasetValidators,
+    headers: Mapping[str, str],
+    received_at: datetime,
+    predicted: Mapping[str, Sequence[str]] | None,
+) -> DatasetValidators | None:
+    """Return ``kept`` as a 304 that identified them updates them.
+
+    The 304's fields replace the stored response's (RFC 9111 section
+    4.3.4): an ETag, Last-Modified or Vary it restates replaces the kept
+    one, re-keyed over the fields of the request it answered
+    (``predicted``); what it doesn't restate stays. None when it forbids
+    reuse (``no-store``, ``Vary: *``), or its Vary names fields that
+    can't be known.
+    """
+    fields = header_fields(headers)
+    if reuse_forbidden(fields):
+        return None
+    offered = validators_to_keep(fields, received_at)
+    vary = vary_of(fields) if "vary" in fields else kept.vary
+    key = request_sha256(vary, predicted)
+    if key is None:
+        return None
+    return DatasetValidators(
+        (offered.etag if offered is not None else None) or kept.etag,
+        (offered.last_modified if offered is not None else None) or kept.last_modified,
+        kept.url_sha256,
+        vary,
+        key,
+    )
+
+
+def _as_http(validators: DatasetValidators) -> Validators:
+    """Return kept validators as the freshness module's, for one request."""
+    return Validators(etag=validators.etag, last_modified=validators.last_modified)
+
+
+async def _dataset_id_of(
+    source: _StaticSource, download: _Download, zip_path: Path, scratch: _Scratch
+) -> str:
+    """Return the id of a downloaded dataset.
+
+    A direct URL's dataset is named by its strong ETag, a catalog's by its
+    catalog id; either missing, by the zip's sha256. The hash reads the
+    zip as a reader of ``scratch``: removed only once the hash is done.
+    """
+    if source.direct:
+        if download.etag is not None:
+            return f"etag:{download.etag}"
+    elif source.dataset_id is not None:
+        return source.dataset_id
+    sha = await _worker(partial(_sha256_of_file, zip_path), lambda _sha: None, scratch)
+    return f"sha256:{sha}"
 
 
 @dataclass(frozen=True)
@@ -256,6 +841,13 @@ class _StaticSource:
     downloading -- or leaves it None. Either way a direct dataset is
     identified by the GET that delivered it: that response's own strong
     ETag, else the sha256 of its bytes.
+
+    ``revalidate``, set by a refresh, makes the GET conditional on the
+    served index's validators. An open, or a refresh whose served index
+    has none for this URL, revalidates with those kept beside the cached
+    index instead (see :meth:`TransitFeedHandle._revalidation`). Validators
+    for this URL whose Vary doesn't match the request go unsent: the GET
+    is then unconditional, with no fallback.
     """
 
     url: str
@@ -264,6 +856,13 @@ class _StaticSource:
     timezone_name: str | None
     headers: Mapping[str, str] | None
     direct: bool = False
+    # A refresh's: the served index's validators. A 304 identifying them
+    # means the handle is current (_NotModifiedError); without any for
+    # this URL, those kept beside the cached index are used, as for an open.
+    revalidate: DatasetValidators | None = None
+    # Whether url is the caller's own (its credentials count as sent); a
+    # catalog's or the export's URL is data, credentials included.
+    caller_url: bool = False
 
 
 @dataclass(frozen=True)
@@ -343,6 +942,35 @@ class _Vehicles:
     by_trip_id: Mapping[str, VehiclePosition | None]
 
 
+def _route_facts(
+    routes_by_id: Mapping[str, Route], sole_agency_id: str | None, route_id: str | None
+) -> tuple[str | None, int | None]:
+    """Return a route's agency and route type, as alert matching reads them.
+
+    The agency is the route's ``agency_id``, else the feed's sole agency (a
+    route naming none is that agency's); a route the feed doesn't have, or
+    none, has no type and still the sole agency.
+    """
+    route = routes_by_id.get(route_id) if route_id else None
+    agency_id = (route.agency_id if route is not None else None) or sole_agency_id
+    return agency_id, route.type if route is not None else None
+
+
+def _places(stops_by_id: Mapping[str, Stop], stop_ids: Iterable[str]) -> list[str]:
+    """Return the stops with each one's parent station, for alert matching.
+
+    A station alert reaches its platforms, where a rider "will not be able
+    to board or alight" under one with no service.
+    """
+    places: list[str] = []
+    for stop_id in stop_ids:
+        places.append(stop_id)
+        stop = stops_by_id.get(stop_id)
+        if stop is not None and stop.parent_station:
+            places.append(stop.parent_station)
+    return places
+
+
 @dataclass(frozen=True)
 class _Alerts:
     """The service alerts a query attaches to its rows, and what matching needs.
@@ -386,14 +1014,10 @@ class _Alerts:
         trip_id, start_date, start_secs = run
         if start_secs is None:
             start_secs = self.plain_starts.get(trip_id)
-        route = self.routes_by_id.get(route_id) if route_id else None
-        agency_id = (route.agency_id if route else None) or self.sole_agency_id
-        places: list[str] = []
-        for stop_id in stop_ids:
-            places.append(stop_id)
-            stop = self.stops_by_id.get(stop_id)
-            if stop is not None and stop.parent_station:
-                places.append(stop.parent_station)
+        agency_id, route_type = _route_facts(
+            self.routes_by_id, self.sole_agency_id, route_id
+        )
+        places = _places(self.stops_by_id, stop_ids)
         return tuple(
             alert
             for alert, matched in self.alerts
@@ -401,7 +1025,7 @@ class _Alerts:
                 matched.applies_to(
                     agency_id=agency_id,
                     route_id=route_id,
-                    route_type=route.type if route else None,
+                    route_type=route_type,
                     direction_id=direction_id,
                     stop_id=place,
                     trip_id=trip_id,
@@ -1195,6 +1819,7 @@ def _realtime_rows(
                     stop_headsign=call.stop_headsign,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=_realtime_run(trip)[1],
                     alerts=alerts.for_run(
                         _realtime_run(trip),
                         route_id=trip.route_id,
@@ -1283,6 +1908,7 @@ def _realtime_journeys(
                     is_last=False,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=_realtime_run(trip)[1],
                     alerts=alerts.for_run(
                         _realtime_run(trip),
                         route_id=trip.route_id,
@@ -1301,6 +1927,143 @@ def _effective_trip_departure(trip: UpcomingTrip, fallback: datetime) -> datetim
     builds is (each has an origin time).
     """
     return trip.effective_departure or fallback
+
+
+def _trip_pairs(query: TripQuery) -> list[tuple[str, str]]:
+    """Every origin-destination pair a query asks for, each once, in order."""
+    origins = (
+        (query.origin_stop_id,)
+        if query.origin_stop_id is not None
+        else query.origin_stop_ids or ()
+    )
+    destinations = (
+        (query.destination_stop_id,)
+        if query.destination_stop_id is not None
+        else query.destination_stop_ids or ()
+    )
+    return [
+        (origin, destination)
+        for origin in dict.fromkeys(origins)
+        for destination in dict.fromkeys(destinations)
+    ]
+
+
+def _trip_matches_nothing(query: TripQuery) -> bool:
+    """Whether a trip query's answer is empty whatever the feed holds.
+
+    An empty stop set leaves no origin-destination pair (the filter rule:
+    an empty sequence matches nothing), and ``limit=0`` asks for no row,
+    so such a query needs no fetch or read at all -- as
+    :func:`_matches_nothing` is for a board.
+    """
+    return query.limit == 0 or not _trip_pairs(query)
+
+
+# A journey's boarding: its run (trip_id, service day), then its origin
+# call (stop, scheduled departure; else the call's own predicted departure
+# and arrival).
+_Boarding = tuple[
+    str, date | None, str, datetime | None, datetime | None, datetime | None
+]
+
+
+def _boarding(trip: UpcomingTrip) -> _Boarding:
+    """Return the run and origin call a journey boards at.
+
+    ``UpcomingTrip`` names no stop_sequence, so the call is its stop and
+    scheduled departure, which every scheduled journey has. A realtime-only
+    call without a ``scheduled_time`` has no schedule: its own predicted
+    departure and arrival name it, the same in every pair built from one
+    fetch (each pair reads the same call). A prediction applied to a
+    scheduled call never enters the key.
+    """
+    if trip.scheduled_departure is not None:
+        return (
+            trip.trip_id,
+            trip.service_date,
+            trip.origin_stop_id,
+            trip.scheduled_departure,
+            None,
+            None,
+        )
+    return (
+        trip.trip_id,
+        trip.service_date,
+        trip.origin_stop_id,
+        None,
+        trip.predicted_departure,
+        trip.origin_predicted_arrival,
+    )
+
+
+def _pair_cut(
+    rows: list[UpcomingTrip],
+    limit: int | None,
+    start: datetime,
+    *,
+    keep_ties: bool = False,
+) -> list[UpcomingTrip]:
+    """Cut one pair's sorted journeys to ``limit``.
+
+    ``keep_ties`` (a stop-set query's pair) also keeps every row tied with
+    the ``limit``-th's effective departure: the pair orders a tie by trip,
+    the merge (see :func:`_merged_pairs`) by arrival, so a plain cut could
+    drop the row the merge puts first.
+    """
+    if limit is None or len(rows) <= limit:
+        return rows
+    if not keep_ties or limit == 0:
+        return rows[:limit]
+    last = _effective_trip_departure(rows[limit - 1], start)
+    end = limit
+    while end < len(rows) and _effective_trip_departure(rows[end], start) == last:
+        end += 1
+    return rows[:end]
+
+
+def _merged_pairs(
+    found: Sequence[Sequence[UpcomingTrip]], limit: int | None, start: datetime
+) -> list[UpcomingTrip]:
+    """Merge a stop-set query's per-pair journeys into its one result.
+
+    Nearest effective departure first, then earliest arrival (an unknown
+    arrival last), then the stops' ids; each boarding (see
+    :func:`_boarding`) kept once, at its first journey in that order --
+    one boarding reaching two destination stops is one row, its earliest
+    arrival; cut to ``limit``. Two boardings of one run (a loop trip
+    calling at the origins twice) are two journeys, as in a one-pair
+    query. An undated row (a NEW trip realtime names no day for) is one
+    run with its trip's other undated rows, never with a dated row of its
+    trip_id, so neither hides the other. A row without a trip_id has no
+    identity to merge on (as in ``_extra_trips``): each is kept.
+
+    Each pair's rows were already cut to ``limit``, keeping every row tied
+    with the ``limit``-th's effective departure (see :func:`_pair_cut`),
+    which loses nothing: a pair has one row per boarding (a scheduled
+    trip's first call at the destination after the origin call, a
+    realtime-only trip's next one), so a boarding past one pair's cut
+    departs strictly after ``limit`` other boardings of that pair alone,
+    which come before it here too.
+    """
+
+    def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
+        arrival = trip.predicted_arrival or trip.scheduled_arrival
+        return (
+            _effective_trip_departure(trip, start),
+            arrival is None,
+            arrival or start,
+            trip.origin_stop_id,
+            trip.destination_stop_id,
+        )
+
+    kept: list[UpcomingTrip] = []
+    seen: set[_Boarding] = set()
+    for trip in sorted((trip for rows in found for trip in rows), key=order):
+        boarding = _boarding(trip)
+        if not trip.trip_id or boarding not in seen:
+            seen.add(boarding)
+            kept.append(trip)
+    return kept[:limit]
 
 
 # Open-ended queries read the schedule over a growing horizon: the first
@@ -1423,8 +2186,23 @@ def _filters(
     """One query's stops and filters, as the index's ceiling query takes them."""
     return (
         sorted(set(query.stop_ids)),
-        sorted(set(query.route_ids)) if query.route_ids else None,
-        sorted(set(query.headsigns)) if query.headsigns else None,
+        None if query.route_ids is None else sorted(set(query.route_ids)),
+        None if query.headsigns is None else sorted(set(query.headsigns)),
+    )
+
+
+def _matches_nothing(query: ArrivalsQuery) -> bool:
+    """Whether a query's board is empty whatever the feed holds.
+
+    An empty ``stop_ids``, ``route_ids`` or ``headsigns`` matches no row
+    (a filter's None is no filter; ``stop_ids`` is never None), and
+    ``limit=0`` asks for none, so such a board needs no read at all.
+    """
+    return (
+        query.limit == 0
+        or query.stop_ids == ()
+        or query.route_ids == ()
+        or query.headsigns == ()
     )
 
 
@@ -1443,20 +2221,25 @@ def _pushdown(
 ) -> tuple[list[str], list[str] | None, list[str] | None]:
     """Collect a batch's stops and the route/headsign filters SQL can apply.
 
-    A filter is pushed into the schedule read only when EVERY query has
-    one (their union then covers every row any query could keep); one
+    A query that matches nothing (see :func:`_matches_nothing`) reads
+    nothing, so it neither widens nor narrows the read. Of the rest, a
+    filter is pushed into the schedule read only when EVERY query has one
+    (their union then covers every row any query could keep); one
     unfiltered query needs all rows. Each query still applies its own
     filters afterwards.
     """
+    queries = [query for query in queries if not _matches_nothing(query)]
     stops = sorted({stop_id for query in queries for stop_id in query.stop_ids})
+    route_lists = [query.route_ids for query in queries]
+    headsign_lists = [query.headsigns for query in queries]
     routes = (
-        sorted({route for query in queries for route in query.route_ids or ()})
-        if queries and all(query.route_ids for query in queries)
+        sorted({route for ids in route_lists if ids is not None for route in ids})
+        if queries and None not in route_lists
         else None
     )
     headsigns = (
-        sorted({sign for query in queries for sign in query.headsigns or ()})
-        if queries and all(query.headsigns for query in queries)
+        sorted({sign for ids in headsign_lists if ids is not None for sign in ids})
+        if queries and None not in headsign_lists
         else None
     )
     return stops, routes, headsigns
@@ -1483,8 +2266,10 @@ def _board_settles(
     """Whether one board read over ``[start, horizon]`` is final.
 
     ``times`` are the board's effective departures, sorted and cut to
-    ``limit`` (``None`` = unlimited). Every row realtime can move was read
-    in full before the scan began (see :meth:`TransitFeedHandle.get_arrivals`),
+    ``limit`` (``None`` = unlimited) -- a stop-set trip query's pair keeps
+    the rows tied with the ``limit``-th too (see :func:`_pair_cut`), so it
+    may hold more. Every row realtime can move was read in full before the
+    scan began (see :meth:`TransitFeedHandle.get_arrivals`),
     so a wider horizon only adds rows realtime leaves at their scheduled
     time, after ``horizon``. Such a row changes the board only if the
     board has room for it (an unlimited board always has, so only its
@@ -1543,6 +2328,7 @@ def _scheduled_row(
         stop_headsign=dep.stop_headsign,
         trip_short_name=dep.trip_short_name,
         block_id=dep.block_id,
+        service_date=dep.service_date,
     )
 
 
@@ -1551,8 +2337,8 @@ def _select_arrivals(
 ) -> list[StopArrival]:
     """Apply one query's stop, route, and headsign filters, then its limit."""
     stop_ids = set(query.stop_ids)
-    route_ids = set(query.route_ids) if query.route_ids else None
-    headsigns = set(query.headsigns) if query.headsigns else None
+    route_ids = None if query.route_ids is None else set(query.route_ids)
+    headsigns = None if query.headsigns is None else set(query.headsigns)
     selected = [
         arrival
         for arrival in arrivals
@@ -1567,7 +2353,9 @@ def _select_arrivals(
     return selected[: query.limit]
 
 
-def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
+def group_stations(
+    stops: Sequence[Stop], parents: Mapping[str, Stop] | None = None
+) -> list[StationGroup]:
     """Group boarding stops into logical stations, sorted by name then id.
 
     GTFS models stations as hierarchies: platforms (location_type 0, or
@@ -1577,12 +2365,14 @@ def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
     consumers can offer "Metro Center" instead of every platform; a stop
     without one is a station of its own -- GTFS relates stops only through
     ``parent_station``, so two stops that merely share a name stay apart.
+
+    A group is named after its parent station, looked up in ``parents``
+    (every stop of the dataset, so the name doesn't depend on whether the
+    station's own coordinates fall in a zone, or exist), or among
+    ``stops`` when None; a parent not found there, or not a station, gives
+    the first platform's name, else the parent id.
     """
-    stations = {
-        stop.id: stop
-        for stop in stops
-        if stop.location_type is StopLocationType.STATION
-    }
+    lookup = {stop.id: stop for stop in stops} if parents is None else parents
     names: dict[str, str] = {}
     members: dict[str, list[str]] = {}
     for stop in stops:
@@ -1590,8 +2380,11 @@ def group_stations(stops: Sequence[Stop]) -> list[StationGroup]:
             continue
         if stop.parent_station:
             key = stop.parent_station
-            station = stations.get(stop.parent_station)
-            name = (station.name if station else None) or stop.name or key
+            parent = lookup.get(key)
+            if parent is not None and parent.location_type is StopLocationType.STATION:
+                name = parent.name or stop.name or key
+            else:
+                name = stop.name or key
         else:
             key = stop.id
             name = stop.name or stop.id
@@ -1671,16 +2464,34 @@ class _Snapshot:
     # None when the dataset ships no feed_info.txt (an optional file).
     feed_info: FeedInfo | None
     flex: _FlexRecords
+    stops_by_id: Mapping[str, Stop]
+    routes_by_id: Mapping[str, Route]
+    # Every stop with coordinates, in stops' order, and their grid (the
+    # build refuses a coordinate that isn't finite). The grid is derived
+    # from ``located``, so two snapshots compare by their records alone.
+    located: tuple[tuple[Stop, float, float], ...]
+    grid: PointGrid = field(compare=False)
 
     @classmethod
     def of(cls, index: StaticIndex) -> _Snapshot:
         """Read the snapshot (synchronous: call via ``asyncio.to_thread``)."""
+        stops = tuple(index.stops())
+        routes = tuple(index.routes())
+        located = tuple(
+            (stop, stop.latitude, stop.longitude)
+            for stop in stops
+            if stop.latitude is not None and stop.longitude is not None
+        )
         return cls(
-            tuple(index.stops()),
-            tuple(index.routes()),
+            stops,
+            routes,
             tuple(index.agencies()),
             index.feed_info(),
             _FlexRecords.of(index),
+            MappingProxyType({stop.id: stop for stop in stops}),
+            MappingProxyType({route.id: route for route in routes}),
+            located,
+            PointGrid((lat, lon) for _stop, lat, lon in located),
         )
 
 
@@ -1690,6 +2501,32 @@ class _Loaded:
 
     index: StaticIndex
     snapshot: _Snapshot
+
+
+# One thing a board shows, as ServiceAlert.applies_to describes it:
+# (agency_id, route_id, route_type, direction_id, stop_id), any of them None
+# when unknown or not shown.
+_BoardEntry = tuple[str | None, str | None, int | None, int | None, str | None]
+
+
+@dataclass(frozen=True)
+class _BoardScope:
+    """What a board shows: each entry one call (or place) it shows."""
+
+    entries: frozenset[_BoardEntry]
+
+    def covers(self, alert: ServiceAlert) -> bool:
+        """Whether one of the alert's selectors matches one entry in full."""
+        return any(
+            alert.applies_to(
+                agency_id=agency_id,
+                route_id=route_id,
+                route_type=route_type,
+                direction_id=direction_id,
+                stop_id=place,
+            )
+            for agency_id, route_id, route_type, direction_id, place in self.entries
+        )
 
 
 def _serialized[T](lock: threading.Lock, call: Callable[[], T]) -> T:
@@ -1802,9 +2639,10 @@ class TransitFeedHandle:
     ) -> None:
         """Construct via ``MobilityFeedsClient.get_transit_feed()`` instead.
 
-        ``caller_urls`` says the realtime feeds' URLs are the caller's own
-        (:meth:`create_from_urls`), so credentials in them are the caller's
-        to fix (see :meth:`_raises`); otherwise they are catalog or export
+        ``caller_urls`` says the realtime feeds' and the static dataset's
+        URLs are the caller's own (:meth:`create_from_urls`), so credentials
+        in them are the caller's to fix (see :meth:`_raises`, and a
+        refresh's static download); otherwise they are catalog or export
         data, whatever they hold.
         """
         self._client = client
@@ -1826,8 +2664,23 @@ class TransitFeedHandle:
         self._realtime_errors: dict[EntityType, MobilityFeedsError | None] = {
             entity_type: None
             for feed in self._rt_feeds
-            if feed.source_info is not None and feed.source_info.producer_url
+            if fetched(feed)
             for entity_type in feed.entity_types or ()
+        }
+        # Fixed for the handle's life, like its siblings: where a key would go.
+        self._api_key_layers = frozenset(
+            entity_type
+            for feed in self._rt_feeds
+            if takes_api_key(feed)
+            for entity_type in feed.entity_types or ()
+        )
+        # Each fetched sibling's last fetch error, by its id (None: no
+        # error yet, or its last fetch succeeded): realtime_errors per source.
+        # Its keys never change, like _realtime_errors'.
+        self._source_errors: dict[str, MobilityFeedsError | None] = {
+            feed.id: None
+            for feed in self._rt_feeds
+            if fetched(feed) and feed.id is not None
         }
         self._index = index
         self._api_key = api_key
@@ -1836,6 +2689,10 @@ class TransitFeedHandle:
         # on it (see _index_read), and close() takes its turn too.
         self._read_lock = threading.Lock()
         self._closed = False
+        # Set by close(): a refresh running meanwhile stops -- its build at
+        # its next checkpoint, its transfer's waiting read aborted -- and its
+        # result is never published.
+        self._closing = _Closing()
         self._refresh_lock = asyncio.Lock()
         # Per-url parsed messages, reused only as the producer allows: within
         # its declared freshness (RFC 9111), after a 304, or -- opted into
@@ -1847,11 +2704,22 @@ class TransitFeedHandle:
         )
         if snapshot is None:
             snapshot = _Snapshot.of(index)
+        self._snapshot = snapshot
         self._stops = snapshot.stops
         self._routes = snapshot.routes
         self._agencies = snapshot.agencies
         self._feed_info = snapshot.feed_info
         self._flex = snapshot.flex
+
+    def _require_open(self) -> None:
+        """Raise the closed connection's own error once :meth:`close` was called.
+
+        Every query checks on entry, before any request or read, so one
+        called on a closed handle raises whatever it would fetch or read;
+        each index read checks again (see :meth:`_index_read`).
+        """
+        if self._closed:
+            raise sqlite3.ProgrammingError(_CLOSED_DATABASE)
 
     async def _index_read[T](
         self, fn: Callable[..., T], *args: object, **kwargs: object
@@ -1868,8 +2736,7 @@ class TransitFeedHandle:
         ``sqlite3.ProgrammingError`` at once, whether or not the close has
         yet taken its turn.
         """
-        if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        self._require_open()
         worker = asyncio.ensure_future(
             asyncio.to_thread(
                 _serialized, self._read_lock, partial(fn, *args, **kwargs)
@@ -1904,11 +2771,16 @@ class TransitFeedHandle:
 
     @property
     def rt_feeds(self) -> tuple[GtfsRtFeed, ...]:
-        """GTFS-RT sources this handle fetches.
+        """The live GTFS-RT siblings of this handle's feed.
 
-        Catalog API records, records converted from the public export (whose
-        ``seasonal`` is always False: the export does not carry it), or
-        feeds synthesized from caller URLs.
+        Those with a ``producer_url`` and entity types are fetched (see
+        :attr:`realtime_layers`). Catalog API records, records converted
+        from the public export (whose ``seasonal`` is always False: the
+        export does not carry it), or feeds synthesized from caller URLs.
+
+        Only live siblings: every factory leaves out one the catalog marks
+        deprecated, inactive, in development or future, or redirects to a
+        replacement.
         """
         return self._rt_feeds
 
@@ -1920,8 +2792,11 @@ class TransitFeedHandle:
         source for. A layer with several sources holds the error of the last
         one that failed in its most recent fetch, so a partly working layer
         still shows an error. Each value reflects the most recently
-        completed query that touched that layer; a layer changes only on
-        queries that use it. Updated whether or not
+        completed query that touched that layer -- except that a
+        :meth:`refresh_realtime` a :meth:`close` interrupted rebuilds the
+        layer it stopped in from :attr:`realtime_source_errors` as they
+        stand (see :meth:`refresh_realtime`); a layer changes only on calls
+        that use it. Updated whether or not
         ``skip_failed_realtime`` is set; a read-only copy. Compare polls
         with ``is None``, not by equality: every failure is a new exception
         object. Each layer holds a copy of its own, without the traceback,
@@ -1932,6 +2807,46 @@ class TransitFeedHandle:
         return MappingProxyType(dict(self._realtime_errors))
 
     @property
+    def realtime_layers(self) -> frozenset[EntityType]:
+        """The realtime layers this handle has a source to fetch for.
+
+        The keys of :attr:`realtime_errors`: each entity type a live sibling
+        with a ``producer_url`` declares (for :meth:`create_from_urls`, the
+        layers URLs were given for). A layer outside this set is always
+        schedule only. Fixed for the handle's life.
+        """
+        return frozenset(self._realtime_errors)
+
+    @property
+    def api_key_layers(self) -> frozenset[EntityType]:
+        """The realtime layers with a source whose requests carry the ``api_key``.
+
+        Each layer of a sibling that :func:`takes_api_key`: one the handle
+        fetches whose ``source_info`` places a key (authentication type 1 or
+        2 with an ``api_key_parameter_name`` a key can go under). A layer
+        with several sources is here when any of them takes the key; a
+        subset of :attr:`realtime_layers`. Whether a key was given doesn't
+        matter: this says where one would go, so a caller can ask for it.
+        Empty for :meth:`create_from_urls` handles, which send ``headers``
+        instead. Fixed for the handle's life.
+        """
+        return self._api_key_layers
+
+    @property
+    def realtime_source_errors(self) -> Mapping[str, MobilityFeedsError | None]:
+        """Each fetched realtime source's last fetch error, or None after a success.
+
+        Keyed by the id of every sibling the handle fetches (in
+        :attr:`rt_feeds`; for :meth:`create_from_urls`, the id is the URL),
+        so a failing layer in :attr:`realtime_errors` can be traced to its
+        sources and their URLs. Kept as :attr:`realtime_errors` is: updated
+        by every query that fetches the source, whether or not
+        ``skip_failed_realtime`` is set, each error a copy without its
+        traceback; a read-only copy.
+        """
+        return MappingProxyType(dict(self._source_errors))
+
+    @property
     def stops(self) -> tuple[Stop, ...]:
         """Every stop in the indexed dataset; replaced atomically on refresh."""
         return self._stops
@@ -1940,6 +2855,16 @@ class TransitFeedHandle:
     def routes(self) -> tuple[Route, ...]:
         """Every route in the indexed dataset; replaced atomically on refresh."""
         return self._routes
+
+    @property
+    def stops_by_id(self) -> Mapping[str, Stop]:
+        """Every stop by id, in :attr:`stops`' order (read-only; swaps on refresh)."""
+        return self._snapshot.stops_by_id
+
+    @property
+    def routes_by_id(self) -> Mapping[str, Route]:
+        """Every route by id, in :attr:`routes`' order (read-only; swaps on refresh)."""
+        return self._snapshot.routes_by_id
 
     @property
     def agencies(self) -> tuple[Agency, ...]:
@@ -1996,7 +2921,12 @@ class TransitFeedHandle:
             if rt_self.id not in {rt.id for rt in rt_feeds}:
                 rt_feeds.append(rt_self)
         else:
-            raise ValueError(f"Feed {feed_id} is {feed.data_type}; use get_gbfs_feed()")
+            raise WrongFeedTypeError(
+                f"Feed {feed_id} is {feed.data_type}; use get_gbfs_feed()"
+            )
+        # Only siblings the catalog still maintains (see _realtime_sources):
+        # a realtime id that is itself retired still names its schedule.
+        rt_feeds = [rt for rt in rt_feeds if is_live(rt)]
         loaded = await cls._ensure_index(client, static_feed, on_progress)
         return cls(
             client,
@@ -2067,6 +2997,7 @@ class TransitFeedHandle:
             timezone_name=None,  # always sourced from agency.txt at build
             headers=headers,
             direct=True,
+            caller_url=True,
         )
         loaded = await cls._ensure_index_from_source(client, source, on_progress)
         return cls(
@@ -2101,8 +3032,9 @@ class TransitFeedHandle:
         the feed's latest dataset. The export records no dataset ids, so the
         dataset is identified as for a direct URL (a HEAD's strong ETag,
         else the download's own ETag or sha256), under the catalog feed id
-        as cache key. ``rt_feeds`` are fetched with ``api_key`` placed as
-        each one's ``authentication_type`` says, as for a catalog handle.
+        as cache key. The live ones of ``rt_feeds`` (see :attr:`rt_feeds`)
+        are kept and fetched with ``api_key`` placed as each one's
+        ``authentication_type`` says, as for a catalog handle.
         """
         _require_interval(rt_min_interval)
         _require_http_url(latest_url, "hosted GTFS dataset URL")
@@ -2121,7 +3053,8 @@ class TransitFeedHandle:
         return cls(
             client,
             None,
-            [_public_rt_feed(feed) for feed in rt_feeds],
+            # Only live siblings, as every factory keeps (see _realtime_sources).
+            [_public_rt_feed(feed) for feed in rt_feeds if is_live(feed)],
             loaded.index,
             api_key,
             direct=direct,
@@ -2168,8 +3101,14 @@ class TransitFeedHandle:
         client: MobilityFeedsClient,
         static_feed: GtfsFeed,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        *,
+        closing: _Closing | None = None,
     ) -> _Loaded:
-        """Catalog strategy: translate latest-dataset metadata to a source."""
+        """Catalog strategy: translate latest-dataset metadata to a source.
+
+        ``closing`` is passed on to the acquisition (see
+        :meth:`_ensure_index_from_source`).
+        """
         dataset = static_feed.latest_dataset
         if dataset is None or not dataset.id or not dataset.hosted_url:
             raise StaticDataUnavailableError("The feed has no hosted static dataset")
@@ -2186,11 +3125,13 @@ class TransitFeedHandle:
         # this catalog record describes, and the two travel together. Such
         # a race is passing, so the build is tried once more.
         for _attempt in range(2):
-            loaded = await cls._ensure_index_from_source(client, source, on_progress)
+            loaded = await cls._ensure_index_from_source(
+                client, source, on_progress, closing=closing
+            )
             if loaded.index.dataset_id == dataset.id:
                 return loaded
             await asyncio.to_thread(loaded.index.close)
-        raise StaticDataUnavailableError(
+        raise StaticDataInterruptedError(
             "The feed's index was replaced twice by concurrent builds of "
             "another dataset; try again later"
         )
@@ -2201,6 +3142,8 @@ class TransitFeedHandle:
         client: MobilityFeedsClient,
         source: _StaticSource,
         on_progress: Callable[[StaticBuildProgress], None] | None = None,
+        *,
+        closing: _Closing | None = None,
     ) -> _Loaded:
         """Shared download+build core behind both acquisition strategies.
 
@@ -2209,87 +3152,307 @@ class TransitFeedHandle:
         said -- the download identifies the dataset (its strong ETag, else
         the ``sha256:`` of its bytes) and the cache is retried with that:
         an unchanged dataset still avoids an index rebuild, just not the
-        transfer.
+        transfer. A refresh, and a direct open with a cached index, make
+        that GET conditional on validators kept for the URL (see
+        :meth:`_revalidation`): a 304 identifying them avoids the transfer
+        too.
+
+        Cancel-safe. Each worker step (open the cached index with its
+        snapshot; build with its snapshot) runs once, under the feed
+        directory's purge ticket. Cancelling the awaiting task -- or
+        ``closing`` being set, a handle closed mid-refresh -- stops a
+        running build at its next checkpoint (``closing`` also aborts the
+        transfer's waiting read), and an index a worker hands
+        back after its awaiter left is closed, never dropped. No
+        ``on_progress`` call is made once the acquisition has ended. A
+        purge of the feed's cache meanwhile (from any client in the
+        process), or ``closing``, raises :class:`StaticDataInterruptedError`.
+        """
+        ended = threading.Event()
+        # An open's acquisition: nothing closes it.
+        aborts = closing if closing is not None else _Closing()
+
+        def stopped() -> bool:
+            return ended.is_set() or aborts.is_set()
+
+        try:
+            return await cls._acquire(
+                client, source, _gated(on_progress, ended), stopped, aborts
+            )
+        except (DirectoryPurgedError, BuildCancelledError) as err:
+            # Chained only to what went wrong on the way (an index whose
+            # close failed under the purge); otherwise to nothing.
+            raise StaticDataInterruptedError(
+                "The feed's static index build was interrupted: its cache was "
+                "purged or its handle closed; try again"
+            ) from err.__cause__
+        finally:
+            ended.set()
+
+    @classmethod
+    async def _acquire(
+        cls,
+        client: MobilityFeedsClient,
+        source: _StaticSource,
+        on_progress: Callable[[StaticBuildProgress], None] | None,
+        stopped: Callable[[], bool],
+        closing: _Closing,
+    ) -> _Loaded:
+        """Acquire the index: cached, revalidated, else downloaded and built.
+
+        See :meth:`_ensure_index_from_source`. Raises
+        :class:`_NotModifiedError` when ``source.revalidate`` is confirmed
+        by a 304. ``closing`` aborts the transfer's waiting read (see
+        :class:`_Closing`).
         """
         db_path: Path | None = None
+        held: Ticket | None = None
         if client.cache_dir is not None:
-            feed_dir = client.cache_dir / source.cache_key
-            # The catalog cache_key is catalog DATA (the JSON response
-            # body's feed id), not a caller-supplied parameter -- same
-            # traversal class as purge_cache's feed_id, so it gets the
-            # identical resolve()+is_relative_to() containment check, but
-            # raises FeedParseError (a data problem) rather than ValueError
-            # (a caller problem). Must run BEFORE mkdir: mkdir(parents=True)
-            # would otherwise silently create the directory outside
-            # cache_dir first. (Direct-URL keys are generated fixed-length
-            # hashes and can never escape, but they flow through the same
-            # guard anyway.)
-            if not feed_dir.resolve().is_relative_to(client.cache_dir.resolve()):
-                raise FeedParseError("The feed id escapes the cache directory")
-            await asyncio.to_thread(feed_dir.mkdir, parents=True, exist_ok=True)
+            # The key is catalog DATA for catalog and export feeds: checked
+            # as purge_cache checks its feed_id, before mkdir could make
+            # anything outside cache_dir, all on one worker thread.
+            feed_dir, feed_ticket = await asyncio.to_thread(
+                _feed_dir, client.cache_dir, source.cache_key
+            )
+            held = feed_ticket
             db_path = feed_dir / STATIC_DB_FILENAME
             if source.dataset_id is not None:
-                cached = await cls._open_cached(db_path, source.dataset_id)
+                # The handle closed while its catalog record or HEAD was
+                # read: no cached index is opened only to be closed.
+                _stop_if(stopped)
+                cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        tmp_dir = await asyncio.to_thread(tempfile.mkdtemp)
+        kept_id, validators = await cls._revalidation(source, db_path, held)
+        # The handle closed while its catalog record, HEAD or cache was
+        # read: nothing is downloaded (converted like a stopped build).
+        _stop_if(stopped)
+
+        def halted() -> bool:
+            # What stops a build (see _build_index) stops the transfer too.
+            return stopped() or (held is not None and held.stale())
+
+        # A directory made after a cancel is removed, not left (see _worker).
+        scratch = _Scratch(
+            await _worker(tempfile.mkdtemp, partial(shutil.rmtree, ignore_errors=True))
+        )
         try:
-            zip_path = Path(tmp_dir) / "dataset.zip"
-            etag = await cls._download_zip(client, source, zip_path, on_progress)
-            dataset_id = source.dataset_id
-            if source.direct:
-                dataset_id = None if etag is None else f"etag:{etag}"
-            if dataset_id is None:
-                sha = await asyncio.to_thread(_sha256_of_file, zip_path)
-                dataset_id = f"sha256:{sha}"
-            if dataset_id != source.dataset_id and db_path is not None:
-                cached = await cls._open_cached(db_path, dataset_id)
+            zip_path = Path(scratch.path) / "dataset.zip"
+            download = await cls._download_zip(
+                client,
+                source,
+                zip_path,
+                on_progress,
+                scratch=scratch,
+                stopped=halted,
+                closing=closing,
+                validators=validators,
+            )
+            # Closed during the transfer: no kept index is opened, nor the
+            # dataset identified, only to be closed.
+            _stop_if(stopped)
+            if download.not_modified:
+                if kept_id is None or db_path is None or held is None:
+                    # The served index's own validators.
+                    raise _NotModifiedError(download.validators)
+                cached = await cls._open_cached(
+                    db_path, kept_id, held, keep=download.validators
+                )
                 if cached is not None:
                     return cached
-            index = await cls._build_index(
-                zip_path, db_path, dataset_id, source.timezone_name, on_progress
+                # The kept copy went (purged, damaged, replaced) since its
+                # validators were read: ask again, unconditionally -- unless
+                # the handle closed meanwhile.
+                _stop_if(stopped)
+                download = await cls._download_zip(
+                    client,
+                    source,
+                    zip_path,
+                    on_progress,
+                    scratch=scratch,
+                    stopped=halted,
+                    closing=closing,
+                )
+            dataset_id = await _dataset_id_of(source, download, zip_path, scratch)
+            # Closed during the transfer's end or the hash: no cached index
+            # is opened, nor a build started, only to be closed.
+            _stop_if(stopped)
+            if (
+                dataset_id != source.dataset_id
+                and db_path is not None
+                and held is not None
+            ):
+                # What this response offered replaces what was kept beside
+                # the index, None included: those validators no longer stand.
+                cached = await cls._open_cached(
+                    db_path,
+                    dataset_id,
+                    held,
+                    # Only a direct source keeps any (see _revalidation).
+                    keep=download.validators if source.direct else None,
+                )
+                if cached is not None:
+                    return cached
+            return await cls._build_index(
+                zip_path,
+                db_path,
+                dataset_id,
+                source.timezone_name,
+                on_progress,
+                held=held,
+                stopped=stopped,
+                scratch=scratch,
+                # Only a direct source ever revalidates (see _revalidation).
+                validators=download.validators if source.direct else None,
             )
-            return _Loaded(index, await asyncio.to_thread(_Snapshot.of, index))
         finally:
-            await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+            # An open, hash or build its awaiter left still reads the zip:
+            # its thread removes the directory once done (see _Scratch).
+            if scratch.release():
+                await asyncio.to_thread(scratch.remove)
 
     @staticmethod
-    async def _open_cached(db_path: Path, dataset_id: str) -> _Loaded | None:
+    async def _revalidation(
+        source: _StaticSource, db_path: Path | None, held: Ticket | None
+    ) -> tuple[str | None, DatasetValidators | None]:
+        """Return the validators a dataset GET may be conditional on, and their dataset.
+
+        A refresh's are the served index's (``source.revalidate``; no id:
+        a 304 means the handle is current). When it keeps none for
+        ``source.url``, and for an open, a direct source with a cache uses
+        those kept beside the cached index for the dataset it holds, read
+        under the feed directory's ticket (see :func:`_kept_for`; a 304
+        then opens that index, if it still holds that dataset). Either
+        only when kept for ``source.url`` itself. Whether the request may
+        carry them is decided as it is sent (see :meth:`_get_dataset`).
+        (None, None): ask unconditionally.
+        """
+        url_sha256 = _url_sha256(source.url)
+        if source.revalidate is not None and source.revalidate.url_sha256 == url_sha256:
+            return None, source.revalidate
+        if not source.direct or db_path is None or held is None:
+            return None, None
+        stored = await asyncio.to_thread(run, held, partial(_kept_for, db_path))
+        if stored is None or stored[1].url_sha256 != url_sha256:
+            return None, None
+        return stored
+
+    @staticmethod
+    async def _open_cached(
+        db_path: Path,
+        dataset_id: str,
+        held: Ticket,
+        *,
+        keep: DatasetValidators | _Unchanged | None = _Unchanged.TOKEN,
+    ) -> _Loaded | None:
         """Open the cached index with its snapshot; None for a cache miss.
 
-        open_cached's check reads the file's structure, not its cells: a
-        value damaged in a well-formed page -- text no longer UTF-8, a
-        number turned to text -- shows only when read. The snapshot is read
-        here, so such damage in it is a miss like any other and the entry
-        is rebuilt, rather than failing every open. Damage only a later
-        query reads is that query's FeedParseError.
+        One worker step (see :func:`_open_loaded`) under the feed
+        directory's ticket: an index it opens is closed if its awaiter was
+        cancelled or a purge came meanwhile. ``keep``: validators a
+        matching response offered, None included (default: no response).
         """
-        index = await asyncio.to_thread(StaticIndex.open_cached, db_path, dataset_id)
-        if index is None:
-            return None
-        try:
-            snapshot = await asyncio.to_thread(_Snapshot.of, index)
-        except DamagedIndexError:
-            # Raised by the read itself: its thread is done with the connection.
-            await asyncio.to_thread(index.close)
-            return None
-        return _Loaded(index, snapshot)
+        return await _worker(
+            partial(_open_loaded, db_path, dataset_id, keep), _close_loaded, held=held
+        )
 
-    @staticmethod
+    @classmethod
     async def _download_zip(
+        cls,
         client: MobilityFeedsClient,
         source: _StaticSource,
         zip_path: Path,
         on_progress: Callable[[StaticBuildProgress], None] | None,
-    ) -> str | None:
-        """Stream the dataset zip to disk, emitting download progress.
+        *,
+        scratch: _Scratch,
+        stopped: Callable[[], bool],
+        closing: _Closing,
+        validators: DatasetValidators | None = None,
+    ) -> _Download:
+        """Fetch the dataset zip to ``zip_path``, conditional on ``validators``.
 
-        Returns the response's strong ETag, if it carries one. Only a 200
-        or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
-        left unfollowed raise :class:`SourceConnectionError`.
+        A 304 that doesn't identify them -- or answers after a redirect,
+        where they weren't sent -- says nothing about the kept copy: the
+        GET is repeated unconditionally. ``scratch`` holds ``zip_path``, and
+        ``stopped`` and ``closing`` stop the transfer (see
+        :meth:`_get_dataset`).
         """
+        try:
+            return await cls._get_dataset(
+                client,
+                source,
+                zip_path,
+                on_progress,
+                validators,
+                scratch=scratch,
+                stopped=stopped,
+                closing=closing,
+            )
+        except _UnselectedError:
+            _stop_if(stopped)  # the handle closed while the 304 was read
+            return await cls._get_dataset(
+                client,
+                source,
+                zip_path,
+                on_progress,
+                None,
+                scratch=scratch,
+                stopped=stopped,
+                closing=closing,
+            )
+
+    @staticmethod
+    async def _get_dataset(
+        client: MobilityFeedsClient,
+        source: _StaticSource,
+        zip_path: Path,
+        on_progress: Callable[[StaticBuildProgress], None] | None,
+        validators: DatasetValidators | None,
+        *,
+        scratch: _Scratch,
+        stopped: Callable[[], bool],
+        closing: _Closing,
+    ) -> _Download:
+        """One GET of the dataset zip, streamed to disk with download progress.
+
+        Only a 200 or 203 carries the dataset: a 204, a 206 nobody asked
+        for, a 3xx left unfollowed raise :class:`SourceConnectionError`, as
+        does a 304 to an unconditional request; a 401 or 403 raises
+        :class:`SourceAuthenticationError`, its ``credentials_sent`` counting
+        credentials in ``source.url`` only when ``source.caller_url`` (see
+        :func:`._redirects.refused`). ``validators`` go with the
+        request only when :func:`_sendable` for the fields predicted for it,
+        just before it is sent. A 304 identifying them is ``not_modified``
+        (with them updated by its fields); any other 304 raises
+        :class:`_UnselectedError`. Validators are kept only from a response
+        that came straight from ``source.url``: they belong to the URL that
+        answered (RFC 9111 section 4.3.1); and with the digest of the
+        request fields its Vary names (section 4.1, see :func:`_to_keep`).
+        Once ``stopped()`` says so, the transfer stops before its next read
+        and raises :class:`BuildCancelledError`, as a build's checkpoint
+        does.
+        ``closing`` setting closes the response, so a read already waiting
+        raises :class:`SourceConnectionError` at once. ``scratch`` holds
+        ``zip_path``: a file whose open finishes after a cancel is closed on
+        its thread before the directory is removed. One opened just before
+        the cancel is closed by :meth:`_Handoff.leave`, which may come after
+        the removal (see :func:`_worker`).
+        """
+        # The handle closed since its caller's last check (the scratch
+        # directory's await, a 304 read): no request goes out, nor does a
+        # closed client's owned session reopen for it.
+        _stop_if(stopped)
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
+        # The fields this request carries, before any reply sets a cookie:
+        # the ones a Vary names decide whether ``validators`` may go with
+        # it, and key the validators kept from its answer.
+        predicted = _predicted(client, source)
+        sent = (
+            validators
+            if validators is not None and _sendable(validators, predicted)
+            else None
+        )
         async with get_withholding(
             session,
             source.url,
@@ -2298,7 +3461,33 @@ class TransitFeedHandle:
             total=None,
             secret=None,
             sock_read=client.timeout_seconds,
-        ) as (resp, _history, _carried):
+            conditional=None if sent is None else _as_http(sent).request_headers(),
+        ) as (resp, history, carried):
+            received_at = datetime.now(UTC)
+            if resp.status == HTTPStatus.NOT_MODIFIED:
+                if sent is None:
+                    raise SourceConnectionError(
+                        "Dataset URL answered 304 to an unconditional request",
+                        status=resp.status,
+                        url=shown,
+                    )
+                if history or not revalidates(
+                    _as_http(sent), header_fields(resp.headers), received_at
+                ):
+                    raise _UnselectedError
+                return _Download(
+                    not_modified=True,
+                    validators=_revalidated(sent, resp.headers, received_at, predicted),
+                )
+            refusal = refused(
+                resp.status,
+                carried,
+                source="Dataset URL",
+                url=shown,
+                caller_url=source.caller_url,
+            )
+            if refusal is not None:
+                raise refusal
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -2312,6 +3501,11 @@ class TransitFeedHandle:
                     url=shown,
                 )
             etag = _strong_etag(resp.headers)
+            kept = (
+                None
+                if history
+                else _to_keep(resp.headers, received_at, source.url, predicted)
+            )
             total_bytes = resp.content_length
             done_bytes = 0
             last_emitted = 0
@@ -2321,24 +3515,33 @@ class TransitFeedHandle:
             # means thousands of 64 KiB writes. Only the reads are network
             # steps (the boundary); a write's OSError and a raising
             # on_progress propagate as they are.
-            fp = await asyncio.to_thread(zip_path.open, "wb")
+            fp = await _worker(
+                lambda: zip_path.open("wb"), lambda opened: opened.close(), scratch
+            )
             try:
-                while chunk := await network(resp.content.read(1 << 16), source.url):
-                    await asyncio.to_thread(fp.write, chunk)
-                    done_bytes += len(chunk)
-                    if on_progress is not None and (
-                        first_chunk
-                        or done_bytes - last_emitted >= _PROGRESS_CHUNK_BYTES
-                    ):
-                        on_progress(
-                            StaticBuildProgress(
-                                phase=StaticBuildPhase.DOWNLOAD,
-                                done_bytes=done_bytes,
-                                total_bytes=total_bytes,
+                # A read waiting on a stalled source wakes when the handle
+                # closes (see _Closing).
+                with closing.aborting(resp.close):
+                    while True:
+                        _stop_if(stopped)
+                        chunk = await network(resp.content.read(1 << 16), source.url)
+                        if not chunk:
+                            break
+                        await asyncio.to_thread(fp.write, chunk)
+                        done_bytes += len(chunk)
+                        if on_progress is not None and (
+                            first_chunk
+                            or done_bytes - last_emitted >= _PROGRESS_CHUNK_BYTES
+                        ):
+                            on_progress(
+                                StaticBuildProgress(
+                                    phase=StaticBuildPhase.DOWNLOAD,
+                                    done_bytes=done_bytes,
+                                    total_bytes=total_bytes,
+                                )
                             )
-                        )
-                        last_emitted = done_bytes
-                        first_chunk = False
+                            last_emitted = done_bytes
+                            first_chunk = False
             finally:
                 await asyncio.to_thread(fp.close)
             if on_progress is not None:
@@ -2349,7 +3552,7 @@ class TransitFeedHandle:
                         total_bytes=total_bytes,
                     )
                 )
-        return etag
+        return _Download(etag=etag, validators=kept)
 
     @staticmethod
     async def _build_index(
@@ -2358,8 +3561,23 @@ class TransitFeedHandle:
         dataset_id: str,
         timezone_name: str | None,
         on_progress: Callable[[StaticBuildProgress], None] | None,
-    ) -> StaticIndex:
-        """Build the SQLite index in a worker thread, marshaling progress."""
+        *,
+        held: Ticket | None,
+        stopped: Callable[[], bool],
+        scratch: _Scratch,
+        validators: DatasetValidators | None = None,
+    ) -> _Loaded:
+        """Build the index and read its snapshot in one worker step.
+
+        Progress is marshalled to the loop. The build stops at its next
+        checkpoint once ``stopped()`` says so or a purge invalidated
+        ``held``; an index finished after its awaiter left, or under a
+        purge, is closed. ``scratch`` holds the zip, which the build reads
+        as one of its readers: if the awaiter leaves, the build's thread
+        removes it once done. ``validators``, what the response offered,
+        are kept for the index (see :func:`_keep_validators`) when it holds
+        this dataset -- not when another build installed its own meanwhile.
+        """
         build_progress: Callable[[int, int | None], None] | None = None
         if on_progress is not None:
             loop = asyncio.get_running_loop()
@@ -2372,20 +3590,34 @@ class TransitFeedHandle:
                     ),
                 )
 
-        return await asyncio.to_thread(
-            StaticIndex.build,
-            zip_path,
-            str(db_path) if db_path is not None else ":memory:",
-            dataset_id,
-            timezone_name,
-            build_progress,
-        )
+        def cancelled() -> bool:
+            return stopped() or (held is not None and held.stale())
+
+        def build() -> _Loaded:
+            index = StaticIndex.build(
+                zip_path,
+                str(db_path) if db_path is not None else ":memory:",
+                dataset_id,
+                timezone_name,
+                build_progress,
+                cancelled=cancelled,
+            )
+            try:
+                loaded = _Loaded(index, _Snapshot.of(index))
+                if index.dataset_id == dataset_id:
+                    _keep_validators(index, db_path, validators)
+            except BaseException:
+                index.close()
+                raise
+            return loaded
+
+        return await _worker(build, _close_loaded, scratch, held=held)
 
     def _rt_feeds_for(self, entity_type: EntityType) -> list[GtfsRtFeed]:
         return [
             feed
             for feed in self.rt_feeds
-            if feed.entity_types and entity_type in feed.entity_types
+            if fetched(feed) and entity_type in (feed.entity_types or ())
         ]
 
     def _raises(self, err: MobilityFeedsError) -> bool:
@@ -2409,10 +3641,19 @@ class TransitFeedHandle:
             return True
         return isinstance(err, SourceAuthenticationError) and err.credentials_sent
 
+    def _record_source(
+        self, feed: GtfsRtFeed, error: MobilityFeedsError | None
+    ) -> None:
+        """Record a sibling's fetch outcome in :attr:`realtime_source_errors`."""
+        if feed.id in self._source_errors:
+            self._source_errors[feed.id] = None if error is None else _detached(error)
+
     async def _fetch_entity_messages(
         self,
         entity_type: EntityType,
         memo: _RtMemo | None = None,
+        *,
+        closing: _Closing | None = None,
     ) -> list[gtfs_realtime_pb2.FeedMessage]:
         """Fetch and parse every feed declaring ``entity_type``.
 
@@ -2428,79 +3669,200 @@ class TransitFeedHandle:
         revalidated with its ETag/Last-Modified (an unchanged feed costs a
         304, not a re-download), and concurrent calls share one request.
 
-        A source that fails is recorded in :attr:`realtime_errors`; it then
-        raises, or with ``skip_failed_realtime`` is left out of this call
+        A source that fails is recorded in :attr:`realtime_errors` and
+        :attr:`realtime_source_errors`; it then raises, or with
+        ``skip_failed_realtime`` is left out of this call
         (see :meth:`_raises`), so its layer reads as schedule only. A source
         that failed earlier in the same call, for the same request (the URL, and
         how the key is sent), is not retried for the next entity type.
+
+        Once ``closing`` is set (:meth:`refresh_realtime` passes the
+        handle's), the call stops: no further request goes out, and no
+        source outcome is recorded or raised, a fetch that ends after the
+        close included. The layer's :attr:`realtime_errors` entry is then
+        rebuilt from its sources' :attr:`realtime_source_errors` as they
+        stand -- this call's outcomes before the close, earlier records for
+        the rest -- so the two agree: the last of them that failed, or
+        None.
         """
-        session = self._client._get_session()
-        messages = []
+        messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
+
+        def stopped() -> list[gtfs_realtime_pb2.FeedMessage]:
+            # The layer's record is rebuilt from its sources' as they stand
+            # -- this call's outcomes before the close, earlier records for
+            # the rest -- so the two agree: an error an earlier call left
+            # for the layer doesn't outlive its source's recovery.
+            if entity_type in self._realtime_errors:
+                failed = [
+                    recorded
+                    for feed in self._rt_feeds_for(entity_type)
+                    if feed.id is not None
+                    and (recorded := self._source_errors.get(feed.id)) is not None
+                ]
+                # The last failure, as a completed call records it; each
+                # layer its own copy (see _detached).
+                self._realtime_errors[entity_type] = (
+                    _detached(failed[-1]) if failed else None
+                )
+            return messages
+
         for feed in self._rt_feeds_for(entity_type):
+            if closing is not None and closing.is_set():
+                return stopped()
             source = feed.source_info
-            if source is None or not source.producer_url:
-                continue
+            # _rt_feeds_for yields only fetched siblings: each has a URL.
+            assert source is not None and source.producer_url
             url = source.producer_url
             # A memo hit means THIS call already downloaded this url, so
             # even a conditional request would spend a round trip to learn
-            # nothing. A memoed failure counts as this source failing again
-            # for this layer, without another request (and its timeout),
-            # but only for a request sent the same way.
-            failure: MobilityFeedsError
-            failed_as = _failure_key(source, url, self._api_key)
+            # nothing.
             if memo is not None and (memoed := memo.messages.get(url)) is not None:
+                self._record_source(feed, None)
                 messages.append(memoed)
                 continue
-            if (
-                memo is not None
-                and (remembered := memo.failures.get(failed_as)) is not None
-            ):
-                failure = remembered
-            else:
-                try:
-                    message = await self._rt_cache.get(
-                        url,
-                        partial(
-                            fetch_feed_message,
-                            session,
-                            url,
-                            auth_type=source.authentication_type,
-                            api_key_name=source.api_key_parameter_name,
-                            api_key=self._api_key,
-                            headers=self._headers,
-                            timeout_seconds=self._client.timeout_seconds,
-                            caller_url=self._caller_urls,
-                        ),
-                        request_fields=feed_request_fields(
-                            session,
-                            url,
-                            auth_type=source.authentication_type,
-                            api_key_name=source.api_key_parameter_name,
-                            api_key=self._api_key,
-                            headers=self._headers,
-                        ),
-                    )
-                except MobilityFeedsError as err:
-                    if memo is not None:
-                        memo.failures[failed_as] = err
-                    failure = err
-                else:
-                    if memo is not None:
-                        memo.messages[url] = message
-                    messages.append(message)
-                    continue
-            if self._raises(failure):
+            outcome = await self._fetch_source(source, url, memo, closing)
+            if outcome is None or (closing is not None and closing.is_set()):
+                # Closed while the request was out: whatever it brought
+                # (a failure because the client closed after the handle,
+                # say) is no longer the caller's concern.
+                return stopped()
+            if not isinstance(outcome, MobilityFeedsError):
+                self._record_source(feed, None)
+                messages.append(outcome)
+                continue
+            self._record_source(feed, outcome)
+            if self._raises(outcome):
                 if entity_type in self._realtime_errors:
-                    self._realtime_errors[entity_type] = _detached(failure)
-                raise failure
+                    self._realtime_errors[entity_type] = _detached(outcome)
+                raise outcome
             # Each layer its own copy, without the traceback (see
             # _detached): a failure replayed from the memo for another
             # layer is the same object.
-            error = _detached(failure)
+            error = _detached(outcome)
         if entity_type in self._realtime_errors:
             self._realtime_errors[entity_type] = error
         return messages
+
+    async def _fetch_source(
+        self,
+        source: SourceInfo,
+        url: str,
+        memo: _RtMemo | None,
+        closing: _Closing | None = None,
+    ) -> gtfs_realtime_pb2.FeedMessage | MobilityFeedsError | None:
+        """Fetch one source through the handle's cache: its parse or its failure.
+
+        A failure ``memo`` holds counts as this source failing again,
+        without another request (and its timeout), but only for a request
+        sent the same way; a new outcome is added to ``memo``.
+
+        Once the handle is closed, the request is not sent -- checked as it
+        would be, after any wait for another fetch of ``url`` (the cache
+        runs one at a time), whoever leads the fetch -- and every caller
+        sharing that fetch stops: a refresh (``closing`` given) gets None,
+        and a query (no ``closing``) raises ``sqlite3.ProgrammingError``, as
+        a query called on the closed handle does.
+        """
+        failed_as = _failure_key(source, url, self._api_key)
+        if (
+            memo is not None
+            and (remembered := memo.failures.get(failed_as)) is not None
+        ):
+            return remembered
+
+        def predict() -> Fields | None:
+            # Before each request, once any fetch of ``url`` it waited for
+            # has ended: that fetch's answer may have set a cookie.
+            if self._closing.is_set():
+                # Closed meanwhile, whoever leads this fetch: a closed
+                # client's owned session doesn't reopen for a request that
+                # won't go out.
+                raise _HandleClosedError
+            return feed_request_fields(
+                self._client._get_session(),
+                url,
+                auth_type=source.authentication_type,
+                api_key_name=source.api_key_parameter_name,
+                api_key=self._api_key,
+                headers=self._headers,
+            )
+
+        async def fetch(
+            *, validators: Validators | None
+        ) -> Response[gtfs_realtime_pb2.FeedMessage]:
+            if self._closing.is_set():
+                # Closed while this fetch waited, whoever leads it: no
+                # request goes out, nor does a closed client's owned
+                # session reopen for it.
+                raise _HandleClosedError
+            return await fetch_feed_message(
+                self._client._get_session(),
+                url,
+                auth_type=source.authentication_type,
+                api_key_name=source.api_key_parameter_name,
+                api_key=self._api_key,
+                headers=self._headers,
+                timeout_seconds=self._client.timeout_seconds,
+                validators=validators,
+                caller_url=self._caller_urls,
+            )
+
+        try:
+            message = await self._rt_cache.get(url, fetch, predict=predict)
+        except _HandleClosedError:
+            if closing is None:
+                # A query whose fetch the close stopped: it raises as one
+                # called on the closed handle does (see close()) -- not
+                # schedule-only data.
+                raise sqlite3.ProgrammingError(_CLOSED_DATABASE) from None
+            return None
+        except MobilityFeedsError as err:
+            if memo is not None:
+                memo.failures[failed_as] = err
+            return err
+        if memo is not None:
+            memo.messages[url] = message
+        return message
+
+    async def _realtime_overlay(
+        self,
+        tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage],
+        vp_messages: Sequence[gtfs_realtime_pb2.FeedMessage],
+        start: datetime,
+        *,
+        wanted_stops: Collection[str] | None,
+        window: tuple[datetime, datetime | None] | None,
+    ) -> tuple[dict[str, Stop], TripUpdates, _Vehicles]:
+        """Read realtime as every query does: its stops, matched runs and vehicles.
+
+        The stops TripUpdates define (inheriting what they leave unset, see
+        :func:`_inherited_rt_stops`) and their TripModifications' detours,
+        then :meth:`_matched_realtime` over the handle's snapshot. One
+        path for boards, journeys and a board's alerts, so they agree.
+        Caller holds the reader guard.
+        """
+        rt_stops: dict[str, Stop] = {}
+        modifications: list[TripModifications] = []
+        for message in tu_messages:
+            rt_stops.update(stops_from_message(message))
+            modifications.extend(trip_modifications_from_message(message))
+        snapshot = self._snapshot
+        rt_stops = _inherited_rt_stops(
+            rt_stops, snapshot.stops_by_id, self._index.timezone_name
+        )
+        updates, vehicles = await self._matched_realtime(
+            tu_messages,
+            vp_messages,
+            start,
+            snapshot.stops_by_id,
+            snapshot.routes_by_id,
+            modifications=modifications,
+            rt_stops=rt_stops,
+            wanted_stops=wanted_stops,
+            window=window,
+        )
+        return rt_stops, updates, vehicles
 
     async def _matched_realtime(
         self,
@@ -2982,10 +4344,18 @@ class TransitFeedHandle:
         route, direction and stop. Off by default for the same reason: the
         alerts are another fetch, shared with any url that serves them too.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
+        # A board that matches nothing is empty without a read; with only
+        # such boards, nothing is fetched or read at all.
         all_stop_ids = sorted(
-            {stop_id for query in queries for stop_id in query.stop_ids}
+            {
+                stop_id
+                for query in queries
+                if not _matches_nothing(query)
+                for stop_id in query.stop_ids
+            }
         )
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
@@ -3011,25 +4381,13 @@ class TransitFeedHandle:
             if with_alerts
             else []
         )
-        rt_stops: dict[str, Stop] = {}
-        modifications: list[TripModifications] = []
-        for message in tu_messages:
-            rt_stops.update(stops_from_message(message))
-            modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
-            stops_by_id = await self._index_read(self._index.stops_by_id)
-            rt_stops = _inherited_rt_stops(
-                rt_stops, stops_by_id, self._index.timezone_name
-            )
-            routes_by_id = await self._index_read(self._index.routes_by_id)
-            updates, vehicles = await self._matched_realtime(
+            stops_by_id = self._snapshot.stops_by_id
+            routes_by_id = self._snapshot.routes_by_id
+            rt_stops, updates, vehicles = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
-                stops_by_id,
-                routes_by_id,
-                modifications=modifications,
-                rt_stops=rt_stops,
                 wanted_stops=all_stop_ids,
                 window=(start - grace, end),
             )
@@ -3059,7 +4417,11 @@ class TransitFeedHandle:
             # Per query, the last instant a matching scheduled departure can
             # occur (None: never) bounds how far the scan reads.
             ceilings = [
-                await self._index_read(self._index.departures_ceiling, *_filters(q))
+                None
+                if _matches_nothing(q)
+                else await self._index_read(
+                    self._index.departures_ceiling, *_filters(q)
+                )
                 for q in queries
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
@@ -3239,6 +4601,7 @@ class TransitFeedHandle:
                     stop_headsign=dep.stop_headsign,
                     trip_short_name=dep.trip_short_name,
                     block_id=dep.block_id,
+                    service_date=dep.service_date,
                     alerts=alerts.for_run(
                         _run_key(
                             (dep.source_trip_id, dep.start_secs), dep.service_date
@@ -3338,6 +4701,14 @@ class TransitFeedHandle:
         copy's original allows no pickup or alights where it allows no
         drop-off. A replaced run's static schedule is not offered.
 
+        A query with stop sets reads each origin-destination pair and
+        merges them (see :class:`TripQuery`); ``is_first``/``is_last`` stay
+        those of each journey's own pair. A query that matches nothing --
+        an empty stop set, or ``limit=0`` -- is ``[]`` with no read, and
+        leaves the rest of the batch as it was; with only such queries,
+        nothing is fetched or read at all, as for a board in
+        :meth:`get_arrivals`.
+
         Delay propagation follows :meth:`get_arrivals` exactly: an end with
         its own StopTimeUpdate is predicted at the events that update gives;
         an end without one takes the propagated or trip-level delay -- so
@@ -3370,9 +4741,13 @@ class TransitFeedHandle:
         attaches the alerts that apply to each journey's run at its origin
         or destination, as :meth:`get_arrivals` does at a stop.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
-        if not queries or (end is not None and end < start):
+        # A query that matches nothing is empty without a read; with only
+        # such queries, nothing is fetched or read at all.
+        asked = [not _trip_matches_nothing(query) for query in queries]
+        if not any(asked) or (end is not None and end < start):
             return [[] for _ in queries]
         rt_memo = _RtMemo()
         tu_messages = await self._fetch_entity_messages(
@@ -3390,29 +4765,19 @@ class TransitFeedHandle:
         )
         # Detours apply to journeys as to boards: "the consumer should behave
         # as if the static GTFS would have been modified".
-        rt_stops: dict[str, Stop] = {}
-        modifications: list[TripModifications] = []
-        for message in tu_messages:
-            rt_stops.update(stops_from_message(message))
-            modifications.extend(trip_modifications_from_message(message))
         async with self._guard.reader():
-            routes_by_id = await self._index_read(self._index.routes_by_id)
-            stops_by_id = await self._index_read(self._index.stops_by_id)
-            rt_stops = _inherited_rt_stops(
-                rt_stops, stops_by_id, self._index.timezone_name
-            )
-            updates, vehicles = await self._matched_realtime(
+            routes_by_id = self._snapshot.routes_by_id
+            stops_by_id = self._snapshot.stops_by_id
+            rt_stops, updates, vehicles = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
-                stops_by_id,
-                routes_by_id,
-                modifications=modifications,
-                rt_stops=rt_stops,
                 wanted_stops={
                     stop_id
-                    for query in queries
-                    for stop_id in (query.origin_stop_id, query.destination_stop_id)
+                    for query, wanted in zip(queries, asked, strict=True)
+                    if wanted
+                    for pair in _trip_pairs(query)
+                    for stop_id in pair
                 },
                 window=(start - grace, end),
             )
@@ -3425,66 +4790,123 @@ class TransitFeedHandle:
             addressed = await self._addressed_runs(updates)
             memo = _PredictionMemo()
             results: list[list[UpcomingTrip]] = []
-            for query in queries:
-                rows: list[UpcomingTrip] = []
-                # The last origin departure any scheduled journey between the
-                # pair can have; None means none can ever occur, leaving one
-                # pass for journeys on realtime-only trips.
-                ceiling = await self._index_read(
-                    self._index.journeys_ceiling,
-                    query.origin_stop_id,
-                    query.destination_stop_id,
-                )
-                scheduled: dict[_RowKey, ScheduledTrip] = {
-                    _journey_key(trip): trip
-                    for trip in await self._index_read(
-                        self._index.instance_trips,
-                        addressed,
-                        query.origin_stop_id,
-                        query.destination_stop_id,
-                    )
-                    if trip.departure >= start - grace
-                    and (end is None or trip.departure <= end)
-                }
-                read_from = start - grace
-                for horizon, final in _horizons(start, end, ceiling):
-                    # Read only the new slice of origin departures.
-                    if horizon >= read_from:
-                        for trip in await self._index_read(
-                            self._index.upcoming_trips,
-                            query.origin_stop_id,
-                            query.destination_stop_id,
-                            read_from,
-                            horizon - read_from,
-                            None,
-                        ):
-                            scheduled.setdefault(_journey_key(trip), trip)
-                    read_from = horizon
-                    rows = (
-                        await self._merged_trips(
-                            # Canonical order, as in get_arrivals.
-                            [scheduled[key] for key in sorted(scheduled)],
-                            query.origin_stop_id,
-                            query.destination_stop_id,
-                            start=start,
-                            end=end,
-                            updates=updates,
-                            stops_by_id=stops_by_id,
-                            rt_stops=rt_stops,
-                            routes_by_id=routes_by_id,
-                            vehicles=vehicles,
-                            alerts=alerts,
-                            memo=memo,
-                        )
-                    )[: query.limit]
-                    if final or _board_settles(
-                        [_effective_trip_departure(row, start) for row in rows],
+            for query, wanted in zip(queries, asked, strict=True):
+                if not wanted:
+                    results.append([])
+                    continue
+                pairs = _trip_pairs(query)
+                found = [
+                    await self._pair_trips(
+                        origin,
+                        destination,
                         query.limit,
-                        horizon,
-                    ):
-                        break
-                results.append(rows)
+                        start=start,
+                        end=end,
+                        grace=grace,
+                        addressed=addressed,
+                        updates=updates,
+                        stops_by_id=stops_by_id,
+                        rt_stops=rt_stops,
+                        routes_by_id=routes_by_id,
+                        vehicles=vehicles,
+                        alerts=alerts,
+                        memo=memo,
+                        keep_ties=len(pairs) > 1,
+                    )
+                    for origin, destination in pairs
+                ]
+                if len(found) == 1:
+                    results.append(found[0])
+                else:
+                    results.append(_merged_pairs(found, query.limit, start))
             return results
+
+    async def _pair_trips(
+        self,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        limit: int | None,
+        *,
+        start: datetime,
+        end: datetime | None,
+        grace: timedelta,
+        addressed: list[_TripInstance],
+        updates: TripUpdates,
+        stops_by_id: Mapping[str, Stop],
+        rt_stops: Mapping[str, Stop],
+        routes_by_id: Mapping[str, Route],
+        vehicles: _Vehicles,
+        alerts: _Alerts,
+        memo: _PredictionMemo,
+        keep_ties: bool = False,
+    ) -> list[UpcomingTrip]:
+        """One origin-destination pair's journeys, cut to ``limit``.
+
+        The body of one :class:`TripQuery`'s read (see
+        :meth:`get_upcoming_trips`); the caller holds the reader guard.
+        ``keep_ties`` (a stop-set query's pair): the cut also keeps every
+        row tied with the ``limit``-th's effective departure (see
+        :func:`_pair_cut`).
+        """
+        rows: list[UpcomingTrip] = []
+        # The last origin departure any scheduled journey between the pair
+        # can have; None means none can ever occur, leaving one pass for
+        # journeys on realtime-only trips.
+        ceiling = await self._index_read(
+            self._index.journeys_ceiling, origin_stop_id, destination_stop_id
+        )
+        scheduled: dict[_RowKey, ScheduledTrip] = {
+            _journey_key(trip): trip
+            for trip in await self._index_read(
+                self._index.instance_trips,
+                addressed,
+                origin_stop_id,
+                destination_stop_id,
+            )
+            if trip.departure >= start - grace
+            and (end is None or trip.departure <= end)
+        }
+        read_from = start - grace
+        for horizon, final in _horizons(start, end, ceiling):
+            # Read only the new slice of origin departures.
+            if horizon >= read_from:
+                for trip in await self._index_read(
+                    self._index.upcoming_trips,
+                    origin_stop_id,
+                    destination_stop_id,
+                    read_from,
+                    horizon - read_from,
+                    None,
+                ):
+                    scheduled.setdefault(_journey_key(trip), trip)
+            read_from = horizon
+            rows = _pair_cut(
+                await self._merged_trips(
+                    # Canonical order, as in get_arrivals.
+                    [scheduled[key] for key in sorted(scheduled)],
+                    origin_stop_id,
+                    destination_stop_id,
+                    start=start,
+                    end=end,
+                    updates=updates,
+                    stops_by_id=stops_by_id,
+                    rt_stops=rt_stops,
+                    routes_by_id=routes_by_id,
+                    vehicles=vehicles,
+                    alerts=alerts,
+                    memo=memo,
+                ),
+                limit,
+                start,
+                keep_ties=keep_ties,
+            )
+            if final or _board_settles(
+                [_effective_trip_departure(row, start) for row in rows],
+                limit,
+                horizon,
+            ):
+                break
+        return rows
 
     async def _merged_trips(
         self,
@@ -3615,6 +5037,7 @@ class TransitFeedHandle:
                     is_last=trip.is_last,
                     trip_short_name=trip.trip_short_name,
                     block_id=trip.block_id,
+                    service_date=trip.service_date,
                     alerts=alerts.for_run(
                         key,
                         route_id=trip.route_id,
@@ -3650,10 +5073,11 @@ class TransitFeedHandle:
         With ``zone``, only vehicles inside the circle are returned, as in
         :meth:`GbfsFeedHandle.get_vehicles`.
         """
+        self._require_open()
         messages = await self._fetch_entity_messages(EntityType.VEHICLE_POSITIONS)
         async with self._guard.reader():
-            routes_by_id = await self._index_read(self._index.routes_by_id)
-            stops_by_id = await self._index_read(self._index.stops_by_id)
+            routes_by_id = self._snapshot.routes_by_id
+            stops_by_id = self._snapshot.stops_by_id
             vehicles = [
                 vehicle
                 for feed in await self._vehicles_from(
@@ -3911,18 +5335,30 @@ class TransitFeedHandle:
         schedule order is final, so an open-ended board settles as soon as
         it is full inside the slice read so far.
         """
+        self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end)
+        # A board that matches nothing is empty without a read; with only
+        # such boards, nothing is fetched or read at all.
         all_stop_ids = sorted(
-            {stop_id for query in queries for stop_id in query.stop_ids}
+            {
+                stop_id
+                for query in queries
+                if not _matches_nothing(query)
+                for stop_id in query.stop_ids
+            }
         )
         if not all_stop_ids or (end is not None and end < start):
             return [[] for _ in queries]
         async with self._guard.reader():
-            stops_by_id = await self._index_read(self._index.stops_by_id)
-            routes_by_id = await self._index_read(self._index.routes_by_id)
+            stops_by_id = self._snapshot.stops_by_id
+            routes_by_id = self._snapshot.routes_by_id
             ceilings = [
-                await self._index_read(self._index.departures_ceiling, *_filters(q))
+                None
+                if _matches_nothing(q)
+                else await self._index_read(
+                    self._index.departures_ceiling, *_filters(q)
+                )
                 for q in queries
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
@@ -3986,33 +5422,202 @@ class TransitFeedHandle:
         departure is the day the service STARTED, not the clock day it
         lands on.
         """
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(self._index.active_service_ids, service_date)
 
-    async def get_alerts(self) -> list[ServiceAlert]:
+    async def get_alerts(
+        self,
+        *,
+        stop_ids: Sequence[str] | None = None,
+        route_ids: Sequence[str] | None = None,
+    ) -> list[ServiceAlert]:
         """Service alerts across the feed's SA-capable RT sources.
 
         Each alert keeps its selectors as sent (see
         :class:`~.models.ServiceAlert`): :meth:`ServiceAlert.applies_to`
         says what it applies to, trip ids being the producer's plain ones.
+
+        With ``stop_ids`` or ``route_ids``, only the alerts for a board
+        showing them, as an :class:`~.models.ArrivalsQuery` board would.
+        The board shows each call at its stops (of the given routes, when
+        there are any): every scheduled one, and, from the handle's
+        TripUpdates, every call of a trip realtime adds or rebuilds (NEW,
+        ADDED and REPLACEMENT trips, DUPLICATED copies, runs a
+        TripModifications detour rebuilds), read as :meth:`get_arrivals`
+        reads them. Each is a route -- its type, its agency (its
+        ``agency_id``, else the feed's sole agency) and the call's
+        direction -- at the stop, and at the stop's parent station (a stop
+        only realtime defines included). An alert applies when one of its
+        selectors matches one such call in full: a route, direction and
+        stop it names together must meet in one call the board shows.
+        Without ``route_ids``, an alert naming only a stop, only the
+        agency, or both, applies at each given stop, one no route serves
+        too. With ``route_ids``, an alert naming only a given stop
+        applies, and a given route with no call at the stops keeps its
+        route-wide alerts (naming its route, type or agency, no direction)
+        but none naming a stop. Without ``stop_ids`` no stop is shown: the
+        routes' calls anywhere, so an alert naming a stop doesn't apply;
+        give the board's stops to see those. A trip selector never applies
+        to a board; row alerts carry those. An empty ``stop_ids`` or
+        ``route_ids`` asks for nothing, as an empty filter does in
+        :class:`~.models.ArrivalsQuery`: ``[]``, whatever the other is,
+        with no request.
+
+        Alerts are fetched first, and a board's TripUpdates only when an
+        alert is held: with none, the answer is ``[]`` and TripUpdates
+        cost no request. A TripUpdates source that fails is recorded and
+        raises, or with ``skip_failed_realtime`` is left out (see
+        :attr:`realtime_errors`), as in a query: the board is then what the
+        rest shows.
         """
-        messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS)
+        self._require_open()
+        for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
+            if isinstance(ids, str):
+                raise TypeError(f"{name} must be a sequence of ids, not a str")
+        if EntityType.SERVICE_ALERTS not in self._realtime_errors:
+            # No source of alerts: no board's scope is worth reading.
+            return []
+        stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
+        routes = None if route_ids is None else tuple(dict.fromkeys(route_ids))
+        if stops == () or routes == ():
+            return []  # an empty board shows nothing
+        board = stops is not None or routes is not None
+        # One memo for the call, as a board's: a feed bundling TripUpdates
+        # and alerts is fetched once.
+        rt_memo = _RtMemo()
+        messages = await self._fetch_entity_messages(EntityType.SERVICE_ALERTS, rt_memo)
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
-        return alerts
+        if not board or not alerts:
+            # No alert to filter: the board's scope (TripUpdates, a realtime
+            # overlay and an index read) is not worth building.
+            return alerts
+        tu_messages = await self._fetch_entity_messages(
+            EntityType.TRIP_UPDATES, rt_memo
+        )
+        scope = await self._board_scope(stops, routes, tu_messages)
+        return [alert for alert in alerts if scope.covers(alert)]
+
+    async def _board_scope(
+        self,
+        stop_ids: tuple[str, ...] | None,
+        route_ids: tuple[str, ...] | None,
+        tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage] = (),
+    ) -> _BoardScope:
+        """Describe what a board shows, call by call, for :meth:`get_alerts`.
+
+        ``stop_ids`` is None or names a stop; ``route_ids`` is None or
+        names a route. Each call at the stops (of the given routes) is an
+        entry at its stop and one at the stop's parent station, with the
+        call's route facts and direction: the schedule's calls, and those
+        of the trips ``tu_messages`` add or rebuild, read as a board reads
+        them (see :meth:`_realtime_overlay`; their stops' parents through
+        the stops realtime defines too, as row alerts are matched).
+        Without ``route_ids``, each place (each stop and its parent) has
+        an entry with the sole agency and no route, for stop and agency
+        alerts. With ``route_ids``, each place has an entry with nothing
+        but the place, for an alert naming only it, and a given route with
+        no call is an entry with no direction and no place. Without
+        ``stop_ids`` the routes' calls run anywhere, at place None.
+
+        The board read is one starting now: a feed with no header timestamp
+        has its date-less trip references (a REPLACEMENT without a
+        ``start_date``, say) resolved as of now (see :func:`_realtime_now`),
+        where a :meth:`get_arrivals` board starting earlier resolves them as
+        of its start, so such a board may show a run, and the alerts its
+        rows carry, that this scope doesn't.
+        """
+        calls: set[tuple[str | None, str | None, int | None]] = set()
+        async with self._guard.reader():
+            snapshot = self._snapshot
+            calls.update(
+                await self._index_read(
+                    self._index.route_calls, stop_ids=stop_ids, route_ids=route_ids
+                )
+            )
+            rt_stops: Mapping[str, Stop] = {}
+            if tu_messages:
+                # As an open-ended board reads realtime from now, but every
+                # run a detour rebuilds: the schedule's calls are read for
+                # every day too.
+                rt_stops, updates, _vehicles = await self._realtime_overlay(
+                    tu_messages,
+                    (),
+                    datetime.now(UTC),
+                    wanted_stops=stop_ids,
+                    window=None,
+                )
+                wanted = None if stop_ids is None else set(stop_ids)
+                for trip in updates.realtime_trips:
+                    if route_ids is not None and trip.route_id not in route_ids:
+                        continue
+                    calls.update(
+                        (
+                            None if wanted is None else call.stop_id,
+                            trip.route_id,
+                            trip.direction_id,
+                        )
+                        for call in trip.calls
+                        if wanted is None or call.stop_id in wanted
+                    )
+        # A stop only realtime defines has its parent station from there.
+        stops_by_id = {**snapshot.stops_by_id, **rt_stops}
+        agencies = snapshot.agencies
+        sole = agencies[0].id if len(agencies) == 1 else None
+        entries: set[_BoardEntry] = set()
+        for stop_id, route_id, direction_id in calls:
+            agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
+            at = [None] if stop_id is None else _places(stops_by_id, [stop_id])
+            entries.update(
+                (agency_id, route_id, route_type, direction_id, place) for place in at
+            )
+        places: list[str | None] = [None]
+        if stop_ids is not None:
+            places = list(_places(stops_by_id, stop_ids))
+        if route_ids is None:
+            entries.update((sole, None, None, None, place) for place in places)
+            return _BoardScope(frozenset(entries))
+        if stop_ids is not None:
+            entries.update((None, None, None, None, place) for place in places)
+        called = {route_id for _, route_id, _ in calls}
+        for route_id in route_ids:
+            if route_id not in called:
+                agency_id, route_type = _route_facts(
+                    snapshot.routes_by_id, sole, route_id
+                )
+                entries.add((agency_id, route_id, route_type, None, None))
+        return _BoardScope(frozenset(entries))
 
     async def refresh_static(self) -> bool:
         """Re-check the dataset's identity; rebuild the index only on change.
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
-        handles re-probe the URL's HTTP validators (falling back to
-        re-downloading and hashing when the server offers none);
-        public-catalog handles re-probe ``urls.latest`` the way direct
-        handles do. No handle re-reads its realtime siblings: create a new
-        handle to pick up added or removed realtime feeds. Returns
-        True if the index was rebuilt. Stale-while-revalidate: the old
-        index keeps serving until the new one is ready, then swaps.
+        handles re-probe the URL for a strong ETag, then revalidate with a
+        conditional GET (re-downloading and hashing only when the server
+        offers no validators or the dataset changed); public-catalog
+        handles do the same with ``urls.latest``. No handle re-reads its
+        realtime siblings: create a new handle to pick up added or removed
+        realtime feeds. Returns True if the index was rebuilt.
+        Stale-while-revalidate: the old index keeps serving until the new
+        one is ready, then swaps.
+
+        A :meth:`close` before the new index is published makes the
+        refresh return False, publishing nothing: it stops before any
+        request when the handle is already closed, else at once in a body
+        read waiting on the source (the close aborts it, from any thread),
+        before the transfer's next read, or at the build's next checkpoint,
+        and no library error after the close (a source's answer, the client
+        closed after the handle) is raised. A request still waiting for its
+        response ends with the answer or the request timeout, then returns
+        False. A close landing after the publish leaves the result
+        standing: the refresh returns True, and the new index is the one
+        the close released. A purge of the feed's cache meanwhile, on an
+        open handle, raises :class:`StaticDataInterruptedError` at the
+        transfer's next read or the build's next checkpoint (a read waiting
+        on a stalled source first ends with data, or raises
+        :class:`SourceConnectionError` at the client's read timeout).
 
         Safe to call concurrently with queries and with itself. Queries
         keep running against the old index while a new dataset downloads
@@ -4021,10 +5626,52 @@ class TransitFeedHandle:
         refresh calls run back to back; the second re-checks the catalog
         and finds nothing new.
         """
+        if self._closed:
+            return False
         async with self._refresh_lock:
-            if self._direct is not None:
-                return await self._refresh_static_direct(self._direct)
-            return await self._refresh_static_catalog()
+            if self._closing.is_set():
+                # Closed while an earlier refresh held the lock: no request
+                # goes out for a handle (and perhaps a client) now closed.
+                return False
+            try:
+                if self._direct is not None:
+                    return await self._refresh_static_direct(self._direct)
+                return await self._refresh_static_catalog()
+            except MobilityDatabaseError:
+                # Closed meanwhile: whatever failed since (the stopped
+                # build, a source's answer, the client closed after the
+                # handle) is no longer the caller's concern. A purge or an
+                # outage on an open handle still raises.
+                if self._closing.is_set():
+                    return False
+                raise
+
+    async def refresh_realtime(self) -> Mapping[EntityType, MobilityFeedsError | None]:
+        """Fetch every realtime layer now; return :attr:`realtime_errors`.
+
+        Each layer in :attr:`realtime_layers` is fetched as a query would
+        fetch it, through the handle's cache: a source still fresh costs no
+        request, an expired one is revalidated, and a feed serving several
+        layers is fetched once. Failures are handled as a query handles
+        them (see ``skip_failed_realtime``): one that raises is recorded
+        first and ends the refresh; any other is recorded and the rest are
+        still fetched. For a connection check
+        or a first refresh; :attr:`realtime_source_errors` maps a failure
+        back to its source.
+
+        A :meth:`close` stops it: no request goes out once the handle is
+        closed, a request already out ends with its answer or the client's
+        timeout (it is not aborted) and is then neither recorded nor
+        raised. :attr:`realtime_source_errors` stays as it stood at the
+        close, and the interrupted layer's :attr:`realtime_errors` entry is
+        rebuilt from its sources' records so the two agree; that mapping is
+        returned. Like :meth:`refresh_static`, no library error after the
+        close reaches the caller.
+        """
+        memo = _RtMemo()
+        for entity_type in list(self._realtime_errors):
+            await self._fetch_entity_messages(entity_type, memo, closing=self._closing)
+        return self.realtime_errors
 
     async def _refresh_static_catalog(self) -> bool:
         """Catalog strategy: compare the latest dataset ID against ours."""
@@ -4032,9 +5679,8 @@ class TransitFeedHandle:
         dataset = fresh.latest_dataset
         if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
             return False
-        loaded = await self._ensure_index(self._client, fresh)
-        await self._swap_index(loaded, fresh)
-        return True
+        loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
+        return await self._swap_index(loaded, fresh)
 
     async def _refresh_static_direct(self, direct: _DirectUrls) -> bool:
         """Direct strategy: a strong ETag stands in for the catalog compare.
@@ -4045,6 +5691,13 @@ class TransitFeedHandle:
         in which case the freshly acquired candidate is discarded and False
         is returned (the transfer was the unavoidable cost of
         identification).
+
+        The GET is conditional on the served index's validators: a 304
+        identifying them returns False with nothing downloaded. Only when
+        the served index keeps none for this URL are those kept beside the
+        cached index used (a 304 opens it, and its dataset is compared as
+        above); ones for this URL that the request's Vary fields rule out
+        make the GET unconditional.
         """
         probed = await self._probe_direct_dataset_id(self._client, direct)
         if probed is not None and probed == self._index.dataset_id:
@@ -4056,17 +5709,57 @@ class TransitFeedHandle:
             timezone_name=None,
             headers=direct.headers,
             direct=True,
+            revalidate=self._index.validators,
+            caller_url=self._caller_urls,
         )
-        loaded = await self._ensure_index_from_source(self._client, source)
+        try:
+            loaded = await self._ensure_index_from_source(
+                self._client, source, closing=self._closing
+            )
+        except _NotModifiedError as current:
+            await self._keep_served_validators(current.validators)
+            return False
         if loaded.index.dataset_id == self._index.dataset_id:
+            # The same dataset again: what this response offered is what
+            # the next refresh revalidates with.
+            self._index.validators = loaded.index.validators
             await asyncio.to_thread(loaded.index.close)
             return False
-        await self._swap_index(loaded)
-        return True
+        return await self._swap_index(loaded)
+
+    async def _keep_served_validators(
+        self, validators: DatasetValidators | None
+    ) -> None:
+        """Keep what a 304 made of the served index's validators.
+
+        On the handle, as the 304 left them, and beside its cached index
+        when that still holds the served dataset (see :func:`_replace_kept`):
+        best effort, under the feed directory's ticket, as a cached open
+        keeps them (see :func:`_keep_validators`). A purge meanwhile leaves
+        nothing to keep them in; a cache that can't be reached or written
+        leaves them on the handle only.
+        """
+        self._index.validators = validators
+        root = self._client.cache_dir
+        if root is None:
+            return
+        feed_dir = root / self._feed_key
+        with suppress(DirectoryPurgedError, OSError):
+            held = await asyncio.to_thread(ticket, root, feed_dir)
+            await asyncio.to_thread(
+                run,
+                held,
+                partial(
+                    _replace_kept,
+                    feed_dir / STATIC_DB_FILENAME,
+                    self._index.dataset_id,
+                    validators,
+                ),
+            )
 
     async def _swap_index(
         self, loaded: _Loaded, static_feed: GtfsFeed | None = None
-    ) -> None:
+    ) -> bool:
         """Publish the new index atomically, then close the old one.
 
         The new index's own reads need no exclusion, and the publish is a
@@ -4075,38 +5768,77 @@ class TransitFeedHandle:
         record travels with the index so a failure after this point can
         never leave ``static_dataset`` describing a dataset that is no
         longer the one being served.
+
+        Returns False, closing the new index, when the handle was closed
+        meanwhile; a cancel while waiting for the swap closes it too.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
-        async with self._guard.writer():
-            old_index = self._index
-            if static_feed is not None:
-                self._static_feed = static_feed
-            (
-                self._index,
-                self._stops,
-                self._routes,
-                self._agencies,
-                self._feed_info,
-                self._flex,
-            ) = (
-                new_index,
-                snapshot.stops,
-                snapshot.routes,
-                snapshot.agencies,
-                snapshot.feed_info,
-                snapshot.flex,
-            )
-            await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+        published = False
+        try:
+            async with self._guard.writer():
+                if self._closed:
+                    # Closed on the loop: a fresh connection no query has
+                    # used closes at once.
+                    new_index.close()
+                    return False
+                old_index = self._index
+                if static_feed is not None:
+                    self._static_feed = static_feed
+                (
+                    self._index,
+                    self._snapshot,
+                    self._stops,
+                    self._routes,
+                    self._agencies,
+                    self._feed_info,
+                    self._flex,
+                ) = (
+                    new_index,
+                    snapshot,
+                    snapshot.stops,
+                    snapshot.routes,
+                    snapshot.agencies,
+                    snapshot.feed_info,
+                    snapshot.flex,
+                )
+                published = True
+                if self._closing.is_set():
+                    # An off-loop close() (which sets this before reading
+                    # the index) read the old index between the check
+                    # above and the publish, and closed that one: the new
+                    # one is closed as close() would, before any await, so
+                    # a cancel at the await below can't leak it (closing an
+                    # index twice is harmless). A close() setting this from
+                    # here on reads, and closes, the new index itself.
+                    self._close_on_read_lock(new_index)
+                await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
+                if self._closing.is_set():
+                    return False
+        except asyncio.CancelledError:
+            if not published:
+                # Closed on the loop, as a cancel can't await: a fresh
+                # connection no query has used closes at once.
+                new_index.close()
+            raise
+        return True
 
     def stops_in(self, zone: Circle) -> list[Stop]:
-        """Return stops within a circular zone (config-flow stop picker)."""
-        return [
-            stop
-            for stop in self.stops
-            if stop.latitude is not None
-            and stop.longitude is not None
-            and in_circle(zone, stop.latitude, stop.longitude)
-        ]
+        """Return stops within a circular zone (config-flow stop picker).
+
+        In :attr:`stops`' order, each one :func:`in_circle` holds. Only the
+        stops in the grid cells around the zone are measured (the grid is
+        built with the snapshot, off the event loop); a zone holding a
+        pole, or larger than the occupied cells, measures every stop.
+        """
+        return [stop for stop, _lat, _lon in self._located_in(zone)]
+
+    def _located_in(self, zone: Circle) -> list[tuple[Stop, float, float]]:
+        """Return the located stops in ``zone``, with their coordinates, in order."""
+        snapshot = self._snapshot
+        located = snapshot.located
+        candidates = snapshot.grid.candidates(zone)
+        pool = located if candidates is None else [located[i] for i in candidates]
+        return [entry for entry in pool if in_circle(zone, entry[1], entry[2])]
 
     def locations_in(self, zone: Circle) -> list[FlexLocation]:
         """Return the GTFS-Flex zones overlapping a circular zone (a picker).
@@ -4131,12 +5863,15 @@ class TransitFeedHandle:
         or a stop in it served within a pickup/drop-off window. One entry
         per call, whatever days its trip runs (``service_id`` says which;
         :meth:`get_services_on` resolves a date), narrowed to ``route_ids``
-        when given (None or empty: every route; a bare string is a
-        ``TypeError``, as in :class:`ArrivalsQuery`). Sorted by route, trip
-        and stop_sequence.
+        when given (None: every route; empty: none, ``[]``; a bare string
+        is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
+        route, trip and stop_sequence.
         """
+        self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        if route_ids is not None and not route_ids:
+            return []  # no route asked for: no call, and no read
         async with self._guard.reader():
             return await self._on_demand_services(zone, route_ids)
 
@@ -4158,9 +5893,9 @@ class TransitFeedHandle:
             [group.id for group in groups],
             sorted(near),
         )
-        routes = {route.id: route for route in self._routes}
-        stops = {stop.id: stop for stop in self._stops}
-        wanted = set(route_ids) if route_ids else None
+        routes = self._snapshot.routes_by_id
+        stops = self._snapshot.stops_by_id
+        wanted = None if route_ids is None else set(route_ids)
         # Each place the row names, whichever one matched.
         by_location = {location.id: location for location in flex.locations}
         by_group = {group.id: group for group in flex.location_groups}
@@ -4223,8 +5958,8 @@ class TransitFeedHandle:
         now, open-ended by default, ``ValueError`` for ``end=None`` without
         a ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
         ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01
-        00:00 UTC; ``end < start`` or
-        ``limit=0`` gives no windows). A call whose window is unknown (see
+        00:00 UTC; ``end < start``, ``limit=0`` or an empty ``route_ids``
+        gives no windows). A call whose window is unknown (see
         :class:`OnDemandService`), ends before it starts, or ends past year
         9999 once placed on a date (garbage) has no dated window, and is
         listed by :meth:`get_on_demand_services` alone; like
@@ -4233,13 +5968,18 @@ class TransitFeedHandle:
 
         Sorted by window start, trip and stop_sequence, cut to ``limit``.
         """
+        self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
         _require_bound(end, [limit])
         start, end = _utc_window(start, end)
-        if limit == 0 or (end is not None and end < start):
+        if (
+            limit == 0
+            or (end is not None and end < start)
+            or (route_ids is not None and not route_ids)
+        ):
             return []
         async with self._guard.reader():
             services = [
@@ -4278,19 +6018,76 @@ class TransitFeedHandle:
 
         The presentation-ready companion to :meth:`stops_in`: station
         hierarchies collapse to one entry per station and entrances or
-        pathway nodes never appear.
+        pathway nodes never appear. A station is listed when one of its
+        boarding stops is inside the zone, and named after its parent
+        station wherever that station's own coordinates are (or without
+        any).
         """
-        return group_stations(self.stops_in(zone))
+        return group_stations(self.stops_in(zone), self._snapshot.stops_by_id)
+
+    def stations_near(
+        self, zone: Circle, *, limit: int | None = None
+    ) -> list[NearbyStation]:
+        """Return the stations within a zone, nearest first (nearby stations).
+
+        Membership as :meth:`stations_in`: boarding stops inside the zone,
+        grouped. Each station comes with its boarding stop nearest the
+        zone's centre and that stop's great-circle distance (ties by stop
+        id); stations are ordered by that distance, then by station id, and
+        cut to ``limit`` (None: all). Synchronous and cheap: it reads the
+        snapshot's grid, like :meth:`stops_in`.
+        """
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        inside = self._located_in(zone)
+        distances = {
+            stop.id: great_circle_m(zone.latitude, zone.longitude, lat, lon)
+            for stop, lat, lon in inside
+        }
+        near: list[NearbyStation] = []
+        stations = group_stations(
+            [stop for stop, _lat, _lon in inside], self._snapshot.stops_by_id
+        )
+        for station in stations:
+            stop_id = min(station.stop_ids, key=lambda sid: (distances[sid], sid))
+            near.append(NearbyStation(station, stop_id, distances[stop_id]))
+        near.sort(key=lambda item: (item.distance_m, item.station.id))
+        return near[:limit]
 
     async def get_routes_serving(self, stop_id: str) -> list[Route]:
         """Routes with scheduled service at the stop (route-filter picker)."""
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(self._index.routes_serving, stop_id)
+
+    async def get_routes_serving_stops(self, stop_ids: Sequence[str]) -> list[Route]:
+        """Routes with scheduled service at any of the stops, each once, by id.
+
+        One query for a board's whole stop set (a station's platforms, a
+        nearby-stations list) where :meth:`get_routes_serving` takes one
+        stop. An id no stop has adds nothing. An empty ``stop_ids`` matches
+        nothing (the filter rule): ``[]``, with no read.
+        """
+        self._require_open()
+        if isinstance(stop_ids, str):
+            raise TypeError("stop_ids must be a sequence of ids, not a str")
+        if stop_ids is None:
+            raise TypeError("stop_ids must be a sequence of ids, not None")
+        wanted = tuple(dict.fromkeys(stop_ids))
+        if not wanted:
+            return []
+        async with self._guard.reader():
+            snapshot = self._snapshot
+            route_ids = await self._index_read(
+                self._index.route_ids_serving_stops, wanted
+            )
+        return [snapshot.routes_by_id[route_id] for route_id in route_ids]
 
     async def get_headsigns_serving(
         self, stop_id: str, route_id: str | None = None
     ) -> list[str]:
         """Distinct headsigns at the stop (direction-filter picker options)."""
+        self._require_open()
         async with self._guard.reader():
             return await self._index_read(
                 self._index.headsigns_serving, stop_id, route_id
@@ -4299,15 +6096,43 @@ class TransitFeedHandle:
     def close(self) -> None:
         """Release the SQLite connection.
 
+        One rule after the close: every query (each ``get_*`` method)
+        raises ``sqlite3.ProgrammingError``, while :meth:`refresh_static`
+        and :meth:`refresh_realtime` return quietly -- False, and
+        :attr:`realtime_errors`. A query called on the closed handle raises
+        on entry, before any request or read; one already running raises
+        at its next index read or realtime request, whoever's fetch that
+        request shares. The in-memory attributes and pickers (:attr:`stops`,
+        :meth:`stops_in` and the like) read no connection and keep
+        answering.
+
         Safe with queries in flight, a cancelled one's included: cancelling
         an await of an offloaded read can't stop its worker thread, so the
         connection closes in its turn on the read lock -- at once if no read
         holds it, else on a thread of its own once the running read ends --
-        and never under a read. Any read asked for afterwards, by a query
-        already running or a new one, raises ``sqlite3.ProgrammingError``.
+        and never under a read.
+
+        A :meth:`refresh_static` running meanwhile stops and publishes
+        nothing: a body read in progress is aborted, from any thread, and
+        its transfer or build stops at its next read or checkpoint. A
+        :meth:`refresh_realtime` sends no further request and records
+        nothing more. No realtime request goes out once the handle is
+        closed, whether a query or a refresh leads its fetch; one already
+        out (shared with concurrent calls through the handle's cache) isn't
+        aborted.
         """
+        self._closing.set()
         self._closed = True
-        index = self._index
+        self._close_on_read_lock(self._index)
+
+    def _close_on_read_lock(self, index: StaticIndex) -> None:
+        """Close ``index`` in its turn on the read lock, without waiting.
+
+        At once if no read holds the lock, else on a thread of its own once
+        the running read ends -- never under a read. Never blocks the loop,
+        nor awaits, so a cancel can't come between the decision and the
+        close.
+        """
         if self._read_lock.acquire(blocking=False):
             try:
                 index.close()

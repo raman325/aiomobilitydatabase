@@ -25,6 +25,12 @@ def _freeze_mappings(model: object, *names: str) -> None:
             object.__setattr__(model, name, FrozenDict(value))
 
 
+def _require_aware(at: datetime) -> None:
+    """Refuse a naive ``at``: it names no instant to compare with."""
+    if at.utcoffset() is None:
+        raise ValueError(f"at must be timezone-aware, got {at!r}")
+
+
 def _effective_departure(
     predicted_departure: datetime | None,
     scheduled_departure: datetime | None,
@@ -316,6 +322,22 @@ class StationGroup:
 
 
 @dataclass(frozen=True)
+class NearbyStation:
+    """A station near a point: its nearest boarding stop and how far it is.
+
+    ``station`` is the group :meth:`TransitFeedHandle.stations_in` returns
+    for the same zone (its ``stop_ids`` are the boarding stops inside it).
+    ``stop_id`` is the one of them nearest the zone's centre (ties by stop
+    id); ``distance_m`` its great-circle distance from the centre, in
+    meters, as :func:`great_circle_m` measures it (never past the radius).
+    """
+
+    station: StationGroup
+    stop_id: str
+    distance_m: float
+
+
+@dataclass(frozen=True)
 class Route:
     """A transit route from the static GTFS index.
 
@@ -355,8 +377,14 @@ class ArrivalsQuery:
     """One stop-board request inside a :meth:`TransitFeedHandle.get_arrivals` batch.
 
     ``stop_ids`` is the set of GTFS stops the board covers (a station's
-    platforms, a direction pair). ``route_ids`` and ``headsigns`` narrow
-    the rows; ``None`` or an empty list means no narrowing. ``headsigns``
+    platforms, a direction pair); it is required (None is a ``TypeError``).
+    ``route_ids`` and ``headsigns`` narrow the rows; ``None``, their
+    default, is no filter. An empty sequence, in any of the three, matches
+    nothing: the board is empty, answered
+    without a read, and leaves the other boards of its batch as they
+    would be without it. That is the library's one rule for id/name
+    filters, the catalog clients' list filters included (see
+    ``docs/behavior.md``). ``headsigns``
     matches the headsign shown at the stop -- the stop_time's
     ``stop_headsign`` where set, else the trip's headsign; the same values
     :meth:`TransitFeedHandle.get_headsigns_serving` offers -- so a realtime-only
@@ -366,8 +394,9 @@ class ArrivalsQuery:
     stop headsigns.
     ``limit``
     caps the merged, filtered result for this query as a whole,
-    nearest effective departure first; zero asks for an empty board and
-    ``None`` means unlimited (only allowed with an explicit ``end``).
+    nearest effective departure first; zero asks for an empty board
+    (answered without a read, as an empty filter is) and ``None`` means
+    unlimited (only allowed with an explicit ``end``).
     """
 
     stop_ids: Sequence[str]
@@ -388,6 +417,10 @@ class ArrivalsQuery:
                 raise TypeError(f"{name} must be a sequence of ids, not a str")
             if value is not None:
                 object.__setattr__(self, name, tuple(value))
+            elif name == "stop_ids":
+                # Required: None is no board, unlike the optional filters'
+                # None (no filter).
+                raise TypeError("stop_ids must be a sequence of ids, not None")
         # A negative limit would slice rows off the END of the board.
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit must be non-negative, got {self.limit}")
@@ -397,17 +430,53 @@ class ArrivalsQuery:
 class TripQuery:
     """One origin->destination request in a ``get_upcoming_trips`` batch.
 
+    Each end is one stop (``origin_stop_id``, ``destination_stop_id``) or a
+    set of stops (``origin_stop_ids``, ``destination_stop_ids``: a
+    station's platforms, say), exactly one form per end. With sets, every
+    origin-destination pair is queried and the journeys merged: nearest
+    effective origin departure first, then earliest arrival. One boarding
+    (a run -- ``trip_id`` and ``service_date`` -- at one origin call) that
+    reaches several destination stops is one row, its earliest arrival;
+    two boardings of one run (a loop trip calling at the origins twice)
+    are two rows, as in a single-id query. The origin call is the origin
+    stop and scheduled departure; a realtime-only call without a
+    scheduled time is named by its own predicted times. A row with no
+    ``service_date`` (a NEW trip realtime names no day for) merges only
+    with the other undated rows of its trip, never with a dated one; a
+    row with no ``trip_id`` has no identity and is never merged. An empty
+    set asks for nothing: ``[]``, adding no read and no request of its own
+    to the batch (the filter rule). A query whose sets give one pair
+    answers exactly as the single-id query.
+
     ``limit`` caps this query's result, nearest effective origin departure
     first; ``None`` means unlimited (only allowed with an explicit ``end``)
-    and zero asks for an empty result.
+    and zero asks for an empty result, answered as an empty set is.
     """
 
-    origin_stop_id: str
-    destination_stop_id: str
+    origin_stop_id: str | None = None
+    destination_stop_id: str | None = None
     limit: int | None = 10
+    origin_stop_ids: Sequence[str] | None = None
+    destination_stop_ids: Sequence[str] | None = None
 
     def __post_init__(self) -> None:
-        """Reject a negative limit, which would slice rows off the end."""
+        """Check each end's form and the limit; copy the stop sets to tuples.
+
+        The copy is what makes the frozen query actually immutable, as in
+        :class:`ArrivalsQuery`.
+        """
+        for end in ("origin", "destination"):
+            one = getattr(self, f"{end}_stop_id")
+            many = getattr(self, f"{end}_stop_ids")
+            if isinstance(many, str):
+                raise TypeError(f"{end}_stop_ids must be a sequence of ids, not a str")
+            if (one is None) == (many is None):
+                raise ValueError(
+                    f"give exactly one of {end}_stop_id and {end}_stop_ids"
+                )
+            if many is not None:
+                object.__setattr__(self, f"{end}_stop_ids", tuple(many))
+        # A negative limit would slice rows off the end.
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit must be non-negative, got {self.limit}")
 
@@ -507,6 +576,13 @@ class StopArrival:
     its route, direction and start resolve to; a plain trip without a
     date, the run its trip_id names at the alert feed's time. Every period
     is kept: :meth:`ServiceAlert.is_active` says which apply now.
+
+    ``service_date`` is the GTFS service day of the run the row belongs
+    to: past midnight a trip runs on the previous day's service (a 25:31
+    departure is the next clock day at 01:31), so it tells two runs of one
+    trip apart. A realtime-only trip's is the day of the run it is (the
+    run it replaces, a detoured or headway-based run's, or its own
+    TripDescriptor ``start_date``); None when realtime names no day.
     """
 
     stop_id: str
@@ -535,6 +611,7 @@ class StopArrival:
     trip_short_name: str | None
     block_id: str | None
     alerts: tuple[ServiceAlert, ...] = ()
+    service_date: date | None = None
 
     @property
     def effective_departure(self) -> datetime | None:
@@ -614,6 +691,13 @@ class UpcomingTrip:
     ``canceled`` marks a run realtime says will not operate, kept and
     ordered at its scheduled departure with no prediction and no vehicle,
     as on :class:`StopArrival`; it counts toward a query's ``limit``.
+
+    ``service_date`` is the GTFS service day of the run the journey
+    rides: past midnight a trip runs on the previous day's service (a 25:31
+    departure is the next clock day at 01:31), so it tells two runs of one
+    trip apart. A realtime-only trip's is the day of the run it is (the
+    run it replaces, a detoured or headway-based run's, or its own
+    TripDescriptor ``start_date``); None when realtime names no day.
     """
 
     trip_id: str
@@ -651,6 +735,7 @@ class UpcomingTrip:
     trip_short_name: str | None
     block_id: str | None
     alerts: tuple[ServiceAlert, ...] = ()
+    service_date: date | None = None
 
     @property
     def effective_departure(self) -> datetime | None:
@@ -958,8 +1043,9 @@ class ServiceAlert:
         An alert with no active periods is always active. A period "is
         considered active at time t if t is greater than or equal to the
         start time and less than the end time"; an absent bound is
-        unbounded on that side.
+        unbounded on that side. A naive ``at`` raises ``ValueError``.
         """
+        _require_aware(at)
         if not self.active_periods:
             return True
         return any(
@@ -1033,6 +1119,13 @@ class GbfsVehicle:
     ``rental_uris`` passes through the vehicle's deep-link table as
     provided (keys ``android``/``ios``/``web`` per the spec, any string
     key kept); None when the document omits it.
+
+    ``available_until`` (GBFS 2.3+) is when any rental of the vehicle must
+    be over; None when the document omits it or leaves it empty, which
+    GBFS reads as "available indefinitely". A value stated but unreadable
+    (no offset, so no instant; not a Datetime string at all) is None too,
+    and is then named in ``unreadable_fields``, so None alone keeps its
+    spec meaning.
     """
 
     id: str
@@ -1048,10 +1141,43 @@ class GbfsVehicle:
     home_station_id: str | None
     pricing_plan_id: str | None
     rental_uris: Mapping[str, str] | None
+    available_until: datetime | None = None
+    unreadable_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze the mapping field when given as a plain dict."""
         _freeze_mappings(self, "rental_uris")
+
+    def is_available(self, at: datetime) -> bool | None:
+        """Return whether GBFS lists the vehicle as rentable at the given instant.
+
+        False when it is reserved or disabled, or when its
+        ``available_until`` is at or before ``at`` (a rental would have to
+        be over before it began). Otherwise None when a flag is unknown
+        (GBFS requires both, but a feed can leave one out or send a value
+        this library can't read) or ``available_until`` is stated but
+        unreadable (it may have passed). True otherwise: neither flag set
+        and no deadline reached. Docked or free-floating is
+        ``station_id``'s to say.
+
+        This reads the vehicle's own fields only. GBFS 3.0 keeps
+        ``is_disabled`` False for a vehicle that is rentable but for the
+        system being closed, and a docked vehicle is also subject to its
+        station's ``is_renting``; neither is weighed here. A naive ``at``
+        raises ``ValueError``.
+        """
+        _require_aware(at)
+        if self.is_reserved or self.is_disabled:
+            return False
+        if self.available_until is not None and self.available_until <= at:
+            return False
+        if (
+            self.is_reserved is None
+            or self.is_disabled is None
+            or "available_until" in self.unreadable_fields
+        ):
+            return None
+        return True
 
 
 @dataclass(frozen=True)
@@ -1382,8 +1508,10 @@ class GbfsAlert:
         An alert with no times is in effect while it is in the feed (GBFS's
         times are optional). A period is in effect from its start, up to
         but not including its end -- as :meth:`ServiceAlert.is_active`
-        reads GTFS-RT's -- and with no end, from its start on.
+        reads GTFS-RT's -- and with no end, from its start on. A naive
+        ``at`` raises ``ValueError``.
         """
+        _require_aware(at)
         if not self.active_periods:
             return True
         return any(
@@ -1440,6 +1568,13 @@ class PublicGtfsFeed:
     ``locations``). A field the export leaves empty is None, and
     ``source_info``'s fields the export lacks (the license's id, SPDX flag,
     notes and tags, ``is_producer_url_unstable``) are None.
+
+    One exception: ``latest_url`` (the export's ``urls.latest``) is the
+    catalog's hosted copy of the feed's latest dataset, at a URL that stays
+    the same across datasets. The API has no field that means this (its
+    ``hosted_url`` names one dataset), so it is the export's own column,
+    kept because it tells whether the feed has a hosted schedule at all.
+    None when the export gives none.
     """
 
     id: str
@@ -1452,6 +1587,7 @@ class PublicGtfsFeed:
     source_info: SourceInfo
     redirects: tuple[Redirect, ...]
     bounding_box: BoundingBox | None
+    latest_url: str | None = None
 
 
 @dataclass(frozen=True)

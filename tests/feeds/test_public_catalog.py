@@ -23,6 +23,7 @@ from aiomobilitydatabase.feeds import (
     FeedParseError,
     MobilityFeedsClient,
     PublicCatalog,
+    SourceAuthenticationError,
     SourceConnectionError,
     public_catalog,
 )
@@ -138,11 +139,23 @@ async def test_parsing_runs_off_the_event_loop(
     assert threads[0] is not threading.main_thread()
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 204, 302])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_refused_export_raises_source_authentication_error(
+    mock_api: MockApi, public: PublicCatalog, status: int
+) -> None:
+    mock_api.get(PATH, status=status, body=b"nope", content_type="text/plain")
+    with pytest.raises(SourceAuthenticationError) as caught:
+        await public.get_gtfs_feed("mdb-10")
+    assert caught.value.status == status
+    assert caught.value.url == mock_api.url(PATH)
+    assert caught.value.credentials_sent is False
+
+
+@pytest.mark.parametrize("status", [404, 429, 500, 204, 302])
 async def test_a_status_without_an_export_raises_source_connection_error(
     mock_api: MockApi, public: PublicCatalog, status: int
 ) -> None:
-    # As a GBFS document's: any error status (401/403 too), or no document.
+    # As a GBFS document's: any other error status, or no document.
     mock_api.get(PATH, status=status, body=b"nope", content_type="text/plain")
     with pytest.raises(SourceConnectionError) as caught:
         await public.get_gtfs_feed("mdb-10")
@@ -770,6 +783,32 @@ async def test_entity_types_match_any(filtered: PublicCatalog) -> None:
     ) == ["mdb-5", "mdb-6"]
 
 
+async def test_an_empty_entity_types_lists_nothing_without_reading_the_export(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    """As the catalog client: an empty filter matches nothing, and the
+    answer needs no export (as the client's needs no request)."""
+    serve(mock_api, body=FILTER_BODY, headers={"Cache-Control": "max-age=3600"})
+    assert await public.get_gtfs_rt_feeds(entity_types=[]) == []
+    assert await public.get_gtfs_rt_feeds(entity_types=[], provider="x") == []
+    assert mock_api.requests == []
+
+
+async def test_an_empty_entity_types_still_checks_the_other_arguments(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    with pytest.raises(ValueError, match="limit"):
+        await public.get_gtfs_rt_feeds(entity_types=[], limit=-1)
+    assert mock_api.requests == []
+
+
+async def test_a_none_entity_types_is_no_filter(filtered: PublicCatalog) -> None:
+    assert await ids(filtered.get_gtfs_rt_feeds(entity_types=None)) == [
+        "mdb-5",
+        "mdb-6",
+    ]
+
+
 async def test_bounding_filters_default_to_completely_enclosed(
     filtered: PublicCatalog,
 ) -> None:
@@ -912,3 +951,25 @@ async def test_a_text_filter_that_is_no_text_raises_before_any_request(
     with pytest.raises(ValueError, match="lone surrogate"):
         await getattr(public, method)(**{name: "bike\ud800"})
     assert mock_api.requests == []
+
+
+async def test_get_gtfs_feed_gtfs_rt_feeds_lists_every_referencing_feed(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    retired = {**GTFS_RT_ROW, "id": "mdb-21", "status": "deprecated"}
+    serve(mock_api, body=export(GTFS_ROW, GTFS_RT_ROW, retired, GBFS_ROW))
+    feeds = await public.get_gtfs_feed_gtfs_rt_feeds("mdb-10")
+    # Unfiltered, as the API's: a retired feed is listed too.
+    assert [feed.id for feed in feeds] == ["mdb-20", "mdb-21"]
+
+
+async def test_get_gtfs_feed_gtfs_rt_feeds_needs_a_gtfs_feed(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    serve(mock_api)
+    with pytest.raises(MobilityDatabaseNotFoundError):
+        await public.get_gtfs_feed_gtfs_rt_feeds("mdb-20")
+    with pytest.raises(MobilityDatabaseNotFoundError):
+        await public.get_gtfs_feed_gtfs_rt_feeds("mdb-404")
+    with pytest.raises(TypeError):
+        await public.get_gtfs_feed_gtfs_rt_feeds(10)  # type: ignore[arg-type]

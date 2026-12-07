@@ -72,6 +72,10 @@ def _run_with[T](
             return []
 
         handle._fetch_entity_messages = fetch  # type: ignore[method-assign,assignment]
+        # The layers a handle with these sources would have.
+        handle._realtime_errors[EntityType.SERVICE_ALERTS] = None
+        if trip_updates:
+            handle._realtime_errors[EntityType.TRIP_UPDATES] = None
         return await body(handle)
 
     return _run(index, scenario)

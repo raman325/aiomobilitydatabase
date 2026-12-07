@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import inspect
 import ipaddress
@@ -10,18 +11,19 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http import HTTPStatus
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, Final, Self, cast
 from urllib.parse import quote
 
 import aiohttp
 from mashumaro import DataClassDictMixin
 from yarl import URL
 
+from ._geo import Circle, feeds_in
 from ._http import URL_ERRORS, require_session, require_text
 from ._json import loads as json_loads
 from ._payload import mismatch
@@ -41,6 +43,8 @@ from .exceptions import (
 )
 from .models import (
     AccessToken,
+    BasicFeed,
+    BoundingBox,
     BoundingFilterMethod,
     DataType,
     EntityType,
@@ -48,6 +52,8 @@ from .models import (
     FeedReliabilityReport,
     FeedStatus,
     GbfsFeed,
+    GbfsVersion,
+    GbfsVersionSource,
     GtfsDataset,
     GtfsFeed,
     GtfsFeedAvailability,
@@ -64,6 +70,16 @@ from .models import (
     SearchResults,
     SortOrder,
 )
+
+# The API's paging bounds (mobility-feed-api's OpenAPI spec,
+# docs/DatabaseCatalogAPI.yaml: each list's ``limit`` has ``minimum: 0``,
+# ``maximum: N`` and ``default: N``, ``offset`` ``minimum: 0``; the server
+# generated from it, feeds_api.py, takes ``limit`` as ``Query(N, ge=0,
+# le=N)``): each endpoint's default limit is also its largest.
+_GTFS_FEEDS_MAX_LIMIT = 2500
+_GTFS_RT_FEEDS_MAX_LIMIT = 1000
+_GBFS_FEEDS_MAX_LIMIT = 500
+_SEARCH_MAX_LIMIT = 3500
 
 
 def _require_catalog_session(session: aiohttp.ClientSession) -> None:
@@ -413,15 +429,187 @@ def encode_params(params: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
     Booleans become "true"/"false", enums use their value, datetimes use ISO
     format, and lists/tuples are comma-joined (the API's convention for
     multi-value filters) -- except a :class:`_Repeated` one, encoded item by
-    item for the request to send repeated. An empty list or tuple means "no
-    filter" and is dropped just like None, rather than encoding to an
-    empty-string param.
+    item for the request to send repeated. An empty list or tuple has no
+    wire form (it would encode to an empty-string param) and is dropped just
+    like None; a method answers an empty list filter itself before encoding
+    (see :func:`_asks_nothing`), so none reaches this as a filter.
     """
     return {
         key: _encode_value(value)
         for key, value in params.items()
         if value is not None and not (isinstance(value, list | tuple) and not value)
     }
+
+
+def _asks_nothing(
+    params: dict[str, Any], *filters: Sequence[Any] | None, max_limit: int
+) -> bool:
+    """Whether one of a call's list filters is empty, so it matches nothing.
+
+    The library's filter rule (see ``docs/behavior.md``): a filter's None is
+    no filter, and an empty sequence matches nothing -- where the API reads
+    an empty list as no filter. A method answers such a call empty, with no
+    request. A bad value beside the empty filter is still the caller's
+    error: ``params``' ``limit`` and ``offset`` are checked against the
+    endpoint's bounds (``max_limit`` its largest ``limit``) as
+    :func:`_check_paging` checks them, raising the ``ValueError`` the public
+    catalog raises where the API would answer 422, and ``params`` are
+    encoded all the same.
+    """
+    if all(given is None or given for given in filters):
+        return False
+    _check_paging(params["limit"], params["offset"], max_limit)
+    encode_params(params)
+    return True
+
+
+def _check_paging(limit: int | None, offset: int | None, max_limit: int) -> None:
+    """Raise ValueError for a ``limit`` or ``offset`` out of the API's bounds.
+
+    As the API's OpenAPI spec bounds a list: ``limit`` from 0 to
+    ``max_limit`` (None: its default), ``offset`` at least 0 (None: 0).
+    For a call answered without asking the API, which would answer 422.
+    """
+    if limit is not None and not 0 <= limit <= max_limit:
+        raise ValueError(f"limit must be from 0 to {max_limit}")
+    if offset is not None and offset < 0:
+        raise ValueError("offset must not be negative")
+
+
+def _ranges(box: BoundingBox) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return a box's latitude and longitude ranges, for the catalog's filters.
+
+    For a box :meth:`Circle.bounding_boxes` returned: every bound is set.
+    """
+    bounds = (
+        box.minimum_latitude,
+        box.maximum_latitude,
+        box.minimum_longitude,
+        box.maximum_longitude,
+    )
+    south, north, west, east = cast("tuple[float, float, float, float]", bounds)
+    return (south, north), (west, east)
+
+
+def _key(feed: BasicFeed) -> object:
+    """Return what identifies ``feed`` across pages: its id, else its value.
+
+    A GBFS system without an id is its value without its versions, which an
+    older deployment splits across pages.
+    """
+    if feed.id is not None:
+        return feed.id
+    if isinstance(feed, GbfsFeed):
+        return dataclasses.replace(feed, versions=None)
+    return feed
+
+
+def _version_key(version: GbfsVersion) -> tuple[str | None, GbfsVersionSource | None]:
+    """Return what identifies a GBFS system's version: its name and source.
+
+    As upstream's own id for the row does (the system, the version, where
+    it was read from): its timestamps, endpoints and validation report
+    describe it, and may change between two requests.
+    """
+    return version.version, version.source
+
+
+def _rows(feed: BasicFeed) -> set[object]:
+    """Return the catalog rows ``feed`` stands for on a page, to tell progress.
+
+    One, or a GBFS system's one per version (see :func:`_version_key`): an
+    older deployment applies ``limit`` to systems joined with their
+    versions. A feed without an id stands for none: nothing tells it from a
+    feed read before once a field of it changes (a timestamp, a list's
+    order), so it can't show a page is new.
+    """
+    if feed.id is None:
+        return set()
+    if isinstance(feed, GbfsFeed) and feed.versions:
+        return {(feed.id, _version_key(version)) for version in feed.versions}
+    return {feed.id}
+
+
+def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> None:
+    """Add the page's feeds to ``found``, keyed by :func:`_key`.
+
+    The same feed found twice is one. A GBFS system found again gains the
+    versions it didn't have: an older deployment splits a system across
+    two pages, the second holding its later versions. A version it had
+    (see :func:`_version_key`) takes the later page's value, in its place:
+    the catalog may have updated it between the two requests.
+    """
+    for feed in page:
+        key = _key(feed)
+        kept = found.get(key)
+        if kept is None:
+            found[key] = feed
+        elif isinstance(kept, GbfsFeed) and isinstance(feed, GbfsFeed):
+            merged = {_version_key(v): v for v in kept.versions or ()}
+            merged.update((_version_key(v), v) for v in feed.versions or ())
+            versions = tuple(merged.values())
+            if versions != (kept.versions or ()):
+                replaced = dataclasses.replace(kept, versions=versions)
+                found[key] = cast("FeedT", replaced)
+
+
+def _without_notices(reports: GtfsFeedValidationReports) -> GtfsFeedValidationReports:
+    """Return the reports with every notice dropped, for an empty ``severities``.
+
+    The counts, and every other field, are left as the API gave them.
+    """
+    return dataclasses.replace(
+        reports,
+        items=tuple(dataclasses.replace(item, notices=()) for item in reports.items),
+        latest=None
+        if reports.latest is None
+        else dataclasses.replace(reports.latest, notices=()),
+    )
+
+
+# An offset far past the end of any catalog: a server honouring ``offset``
+# answers it with no feed (see _Paging).
+_PROBE_OFFSET = 1_000_000_000
+
+
+class _Paging:
+    """One paging run's rows (see :func:`_rows`), to tell progress from a loop.
+
+    A page adding a row is progress. One adding none is not proof of a loop:
+    an older deployment applies ``limit`` to GBFS systems joined with their
+    versions but loads each system's versions in full, so a split system's
+    tail page repeats it; a feed added to the catalog between two requests
+    shifts the next page back over feeds already read; and nothing tells a
+    feed without an id from one read before. So each such page asks the
+    server directly, with ``probe`` (one feed at :data:`_PROBE_OFFSET`): a
+    server honouring ``offset`` answers no feed, and its paging ends at its
+    catalog's end; a server ignoring ``offset`` answers its first page
+    every time, in whatever order, and reading on would never end, so the
+    run raises :class:`MobilityDatabaseConnectionError`. Asking costs at
+    most one request per page read (a catalog of feeds without ids asks at
+    every page; a real one, rarely), and a server that stops honouring
+    ``offset`` mid-run is caught at its next such page.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        probe: Callable[[], Coroutine[Any, Any, Sequence[BasicFeed]]],
+    ) -> None:
+        self._kind = kind
+        self._probe = probe
+        self._seen: set[object] = set()
+
+    async def note(self, page: Iterable[BasicFeed]) -> None:
+        """Note a continuing page's rows; raise if it shows ``offset`` ignored."""
+        rows = set().union(*(_rows(feed) for feed in page))
+        if not rows <= self._seen:
+            self._seen |= rows
+            return
+        if await self._probe():
+            raise MobilityDatabaseConnectionError(
+                f"API repeated a page of {self._kind} feeds"
+            )
 
 
 class MobilityDatabaseClient:
@@ -702,6 +890,66 @@ class MobilityDatabaseClient:
         return _one(GtfsFeed, data)
 
     @_typed
+    async def get_gtfs_feeds_in(self, zone: Circle) -> list[GtfsFeed]:
+        """Get the GTFS schedule feeds whose bounding box meets the zone.
+
+        Exactly: a box that comes within ``zone.radius_m`` of the centre,
+        not one that only meets the circle's bounding boxes. Nearest first,
+        by the great-circle distance from the centre to the box (0 when the
+        centre is inside it), then by id. A feed with no bounding box (or
+        an incomplete one) is in no zone, and a zone that holds no point
+        (see :meth:`Circle.bounding_boxes`) gives ``[]`` with no request.
+
+        Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
+        with both ``partially_enclosed`` and ``completely_enclosed`` (each
+        alone misses some feeds), reading every page of each in turn, one
+        request at a time; a feed found more than once is one feed. At a
+        full page adding no feed id to those its query has given, the query
+        is asked for one feed far past any catalog's end: a server
+        answering with feeds ignores ``offset`` (it repeats its first page,
+        in any order), and reading on would never end, so
+        :class:`MobilityDatabaseConnectionError` is raised; one answering
+        none is read on (a feed added between two requests shifts a page
+        back; feeds without an id, which are kept, show no progress). An
+        error from a page or that request is raised as
+        :meth:`get_gtfs_feeds` raises it.
+        """
+        found: dict[object, GtfsFeed] = {}
+        for box in zone.bounding_boxes():
+            latitudes, longitudes = _ranges(box)
+            for method in (
+                BoundingFilterMethod.PARTIALLY_ENCLOSED,
+                BoundingFilterMethod.COMPLETELY_ENCLOSED,
+            ):
+                offset = 0
+                paging = _Paging(
+                    "GTFS",
+                    functools.partial(
+                        self.get_gtfs_feeds,
+                        limit=1,
+                        offset=_PROBE_OFFSET,
+                        dataset_latitudes=latitudes,
+                        dataset_longitudes=longitudes,
+                        bounding_filter_method=method,
+                    ),
+                )
+                while True:
+                    page = await self.get_gtfs_feeds(
+                        limit=_GTFS_FEEDS_MAX_LIMIT,
+                        offset=offset,
+                        dataset_latitudes=latitudes,
+                        dataset_longitudes=longitudes,
+                        bounding_filter_method=method,
+                    )
+                    _gather(found, page)
+                    # The GTFS list counts feeds: a short page is the last.
+                    if len(page) < _GTFS_FEEDS_MAX_LIMIT:
+                        break
+                    await paging.note(page)
+                    offset += _GTFS_FEEDS_MAX_LIMIT
+        return feeds_in(zone, found.values())
+
+    @_typed
     async def get_gtfs_rt_feeds(
         self,
         *,
@@ -715,22 +963,28 @@ class MobilityDatabaseClient:
         municipality: str | None = None,
         is_official: bool | None = None,
     ) -> list[GtfsRtFeed]:
-        """Get GTFS Realtime feeds."""
-        data = await self._request(
-            "GET",
-            "/v1/gtfs_rt_feeds",
-            params={
-                "limit": limit,
-                "offset": offset,
-                "provider": provider,
-                "producer_url": producer_url,
-                "entity_types": entity_types,
-                "country_code": country_code,
-                "subdivision_name": subdivision_name,
-                "municipality": municipality,
-                "is_official": is_official,
-            },
-        )
+        """Get GTFS Realtime feeds.
+
+        An empty ``entity_types`` matches no feed: ``[]``, with no request
+        (the filter rule; the API would read it as no filter). The other
+        arguments are still checked: beside it, a ``limit`` outside 0 to
+        1000 or a negative ``offset`` (the API's bounds, where it answers
+        422) raises ``ValueError``, as the public catalog's does.
+        """
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "provider": provider,
+            "producer_url": producer_url,
+            "entity_types": entity_types,
+            "country_code": country_code,
+            "subdivision_name": subdivision_name,
+            "municipality": municipality,
+            "is_official": is_official,
+        }
+        if _asks_nothing(params, entity_types, max_limit=_GTFS_RT_FEEDS_MAX_LIMIT):
+            return []
+        data = await self._request("GET", "/v1/gtfs_rt_feeds", params=params)
         return _many(GtfsRtFeed, data)
 
     @_typed
@@ -778,6 +1032,48 @@ class MobilityDatabaseClient:
         """Get a single GBFS feed by ID."""
         data = await self._request("GET", f"/v1/gbfs_feeds/{_quote_segment(feed_id)}")
         return _one(GbfsFeed, data)
+
+    @_typed
+    async def get_gbfs_feeds_in(self, zone: Circle) -> list[GbfsFeed]:
+        """Get the GBFS feeds whose bounding box meets the zone.
+
+        As :meth:`get_gtfs_feeds_in`: exact, nearest first, then by id; a
+        feed without a bounding box is in no zone.
+
+        The GBFS list has no bounding filter, so this reads every system,
+        page by page (one request at a time), and tests each box here.
+        Upstream counts feeds per page as of mobility-feed-api v1.16.16 (one
+        row per feed, by provider then id); this still reads on to an empty
+        page, a hedge for older deployments, which applied ``limit`` to
+        rows joined with each system's versions, so a short page need not
+        be the last and a system split across two pages is one system, with
+        the versions of both (a version is its name and source; one on both
+        pages is as the later page has it). At a page adding no system id
+        or version of one to those read, the list is asked for one system
+        far past any catalog's end: a server answering with systems ignores
+        ``offset`` (it repeats its first page, in any order, whatever
+        timestamps change), and reading on would never end, so
+        :class:`MobilityDatabaseConnectionError` is raised; one answering
+        none is read on (a split system's tail page repeats its versions;
+        systems without an id, which are kept, show no progress). An error
+        from a page or that request is raised as :meth:`get_gbfs_feeds`
+        raises it.
+        """
+        if not zone.bounding_boxes():
+            return []
+        found: dict[object, GbfsFeed] = {}
+        offset = 0
+        paging = _Paging(
+            "GBFS",
+            functools.partial(self.get_gbfs_feeds, limit=1, offset=_PROBE_OFFSET),
+        )
+        while page := await self.get_gbfs_feeds(
+            limit=_GBFS_FEEDS_MAX_LIMIT, offset=offset
+        ):
+            await paging.note(page)
+            _gather(found, page)
+            offset += _GBFS_FEEDS_MAX_LIMIT
+        return feeds_in(zone, found.values())
 
     @_typed
     async def get_gtfs_feed_datasets(
@@ -884,7 +1180,10 @@ class MobilityDatabaseClient:
         """Get a GTFS feed's validation report history, newest first.
 
         ``severities`` limits each report's ``notices`` to those severities;
-        the counts are unaffected.
+        the counts are unaffected. It narrows the notices, not the reports:
+        an empty one matches no notice (the filter rule), so the reports
+        are still asked for, with no severity filter, and come back with
+        no notices and the API's counts.
         """
         data = await self._request(
             "GET",
@@ -899,7 +1198,10 @@ class MobilityDatabaseClient:
                 "offset": offset,
             },
         )
-        return _one(GtfsFeedValidationReports, data)
+        reports = _one(GtfsFeedValidationReports, data)
+        if severities is not None and not severities:
+            return _without_notices(reports)
+        return reports
 
     @_typed
     async def get_dataset_gtfs(self, dataset_id: str) -> GtfsDataset:
@@ -927,26 +1229,41 @@ class MobilityDatabaseClient:
         license_is_spdx: bool | None = None,
         license_tags: list[str] | None = None,
     ) -> SearchResults:
-        """Full-text search for feeds by name, location, and provider."""
-        data = await self._request(
-            "GET",
-            "/v1/search",
-            params={
-                "search_query": search_query,
-                "limit": limit,
-                "offset": offset,
-                "status": statuses,
-                "feed_id": feed_id,
-                "data_type": data_types,
-                "is_official": is_official,
-                "has_seal": has_seal,
-                "version": version,
-                "feature": features,
-                "license_ids": license_ids,
-                "license_is_spdx": license_is_spdx,
-                "license_tags": license_tags,
-            },
-        )
+        """Full-text search for feeds by name, location, and provider.
+
+        An empty ``statuses``, ``data_types``, ``features``,
+        ``license_ids`` or ``license_tags`` matches no feed: a total of 0
+        and no results, with no request (the filter rule; the API would
+        read it as no filter). The other arguments are still checked:
+        beside it, a ``limit`` outside 0 to 3500 or a negative ``offset``
+        (the API's bounds, where it answers 422) raises ``ValueError``.
+        """
+        params: dict[str, Any] = {
+            "search_query": search_query,
+            "limit": limit,
+            "offset": offset,
+            "status": statuses,
+            "feed_id": feed_id,
+            "data_type": data_types,
+            "is_official": is_official,
+            "has_seal": has_seal,
+            "version": version,
+            "feature": features,
+            "license_ids": license_ids,
+            "license_is_spdx": license_is_spdx,
+            "license_tags": license_tags,
+        }
+        if _asks_nothing(
+            params,
+            statuses,
+            data_types,
+            features,
+            license_ids,
+            license_tags,
+            max_limit=_SEARCH_MAX_LIMIT,
+        ):
+            return SearchResults(total=0, results=())
+        data = await self._request("GET", "/v1/search", params=params)
         return _one(SearchResults, data)
 
     @_typed
