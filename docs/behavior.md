@@ -639,11 +639,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's
   `dataset_latitudes`/`dataset_longitudes` filters. To find every feed
-  whose box meets a zone, query each box with both
-  `bounding_filter_method` values, `partially_enclosed` and
-  `completely_enclosed`, and merge the results: upstream,
-  `partially_enclosed` leaves out a feed whose box lies inside the query
-  box, and `completely_enclosed` one crossing its edge.
+  whose box meets a zone, use `get_gtfs_feeds_in(zone)` or
+  `get_gbfs_feeds_in(zone)` on the catalog client or the public catalog
+  (see [Catalog client](catalog.md)): they query each box with both
+  `bounding_filter_method` values (upstream, `partially_enclosed` leaves
+  out a feed whose box lies inside the query box, and
+  `completely_enclosed` one crossing its edge), merge the results, and
+  test each feed's box against the circle itself.
 - **Timestamps are tz-aware UTC** throughout the feeds layer.
 
 ## What this does not expose

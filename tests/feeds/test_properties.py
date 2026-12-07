@@ -623,7 +623,7 @@ def _point_at(
     -179.6, so the naive linear bbox comparison happened to still "work" by
     accident.
     """
-    radius = 6_371_000.0  # must match geo._EARTH_RADIUS_M
+    radius = 6_371_000.0  # must match _geo._EARTH_RADIUS_M
     delta = distance_m / radius
     theta = math.radians(bearing_deg)
     phi1 = math.radians(lat)

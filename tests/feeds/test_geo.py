@@ -15,9 +15,9 @@ import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
+from aiomobilitydatabase._geo import _EARTH_RADIUS_M
 from aiomobilitydatabase.feeds import geo
 from aiomobilitydatabase.feeds.geo import (
-    _EARTH_RADIUS_M,
     Circle,
     _candidate_pairs,
     _exact_rings,
@@ -1418,7 +1418,7 @@ def _destination(
 ) -> tuple[float, float]:
     """The point ``distance_m`` from (lat, lon) along ``bearing`` (radians)
     on the same sphere great_circle_m measures."""
-    delta = distance_m / geo._EARTH_RADIUS_M
+    delta = distance_m / _EARTH_RADIUS_M
     phi1, lambda1 = math.radians(lat), math.radians(lon)
     phi2 = math.asin(
         math.sin(phi1) * math.cos(delta)

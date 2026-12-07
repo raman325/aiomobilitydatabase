@@ -1,4 +1,4 @@
-"""Zone geometry: circles (bbox prefilter + great-circle distance), polygons."""
+"""Zone geometry: circles (from :mod:`.._geo`), point grids, polygons."""
 
 from __future__ import annotations
 
@@ -7,163 +7,31 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
 from fractions import Fraction
 from typing import NamedTuple
 
-from ..models import BoundingBox
+# Defined beside the catalog client (see .._geo), and public here.
+from .._geo import (
+    _BBOX_PAD_M,
+    _BBOX_SAFETY,
+    _FULL_TURN_DEG,
+    _HALF_TURN_DEG,
+    _M_PER_DEG_LAT,
+    Circle,
+    _longitude_half_width,
+    great_circle_m,
+    in_circle,
+)
 from .models import FlexPolygon
 
-_EARTH_RADIUS_M = 6_371_000.0
-# Derived from _EARTH_RADIUS_M so it stays consistent with great_circle_m forever.
-_M_PER_DEG_LAT = _EARTH_RADIUS_M * math.pi / 180.0
-# The bbox prefilter must strictly enclose the circle. A slightly generous box
-# only costs a few extra distance calls; a tight box wrongly rejects boundary
-# points (e.g. the cos(lat) linearization under-sizes the box at high latitude).
-_BBOX_SAFETY = 1.01
-# ... and by a metre more, for great_circle_m's own rounding: a zero radius
-# scaled by any factor is still zero, but the distance to a point a few ulps
-# from the centre can round to 0.0.
-_BBOX_PAD_M = 1.0
-_HALF_TURN_DEG = 180.0
-_FULL_TURN_DEG = 360.0
-
-
-@dataclass(frozen=True)
-class Circle:
-    """A circular geographic zone (matches HA zone entities)."""
-
-    latitude: float
-    longitude: float
-    radius_m: float
-
-    def bounding_boxes(self) -> list[BoundingBox]:
-        """Return latitude/longitude boxes that together cover the circle.
-
-        For the catalog's ``dataset_latitudes``/``dataset_longitudes``
-        filters, one query per box. A feed's box meets the circle only if it
-        passes ``partially_enclosed`` or ``completely_enclosed`` (the API's
-        default) for a box: the first leaves out a feed box the query box
-        covers, the second one that crosses its edge. So query both and
-        merge; a feed found more than once is one feed.
-
-        Padded as :func:`in_circle`'s prefilter, so every point the circle
-        holds is in a box: one box, or two split at the antimeridian,
-        longitudes within [-180, 180]; latitudes clamped to [-90, 90], and
-        every longitude once the circle holds a pole. A circle that holds no
-        point has no box: a centre that isn't finite, a radius that is no
-        number or negative, a centre off the globe by more than the radius.
-        """
-        if not (
-            math.isfinite(self.latitude)
-            and math.isfinite(self.longitude)
-            and self.radius_m >= 0
-        ):
-            return []
-        padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
-        dlat_deg = padded_m / _M_PER_DEG_LAT
-        south = max(-90.0, self.latitude - dlat_deg)
-        north = min(90.0, self.latitude + dlat_deg)
-        if south > north:
-            return []
-
-        def box(west: float, east: float) -> BoundingBox:
-            return BoundingBox(
-                minimum_latitude=south,
-                maximum_latitude=north,
-                minimum_longitude=west,
-                maximum_longitude=east,
-            )
-
-        dlon_deg = _longitude_half_width(self.latitude, padded_m)
-        if dlon_deg is None:
-            return [box(-_HALF_TURN_DEG, _HALF_TURN_DEG)]
-        # A modulo that rounds up to 360 puts the centre at +180: still the
-        # antimeridian, and split below like any other.
-        centre = (self.longitude + _HALF_TURN_DEG) % _FULL_TURN_DEG - _HALF_TURN_DEG
-        west, east = centre - dlon_deg, centre + dlon_deg
-        if west < -_HALF_TURN_DEG:
-            return [
-                box(west + _FULL_TURN_DEG, _HALF_TURN_DEG),
-                box(-_HALF_TURN_DEG, east),
-            ]
-        if east > _HALF_TURN_DEG:
-            return [
-                box(west, _HALF_TURN_DEG),
-                box(-_HALF_TURN_DEG, east - _FULL_TURN_DEG),
-            ]
-        return [box(west, east)]
-
-
-def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in meters.
-
-    The atan2 (Vincenty-sphere) form rather than haversine. Haversine
-    computes ``asin(sqrt(a))``, and asin's derivative diverges as a -> 1,
-    so near-antipodal pairs lose all precision: a and (0, 0) to
-    (1e-06, 180) saturates at exactly half the circumference, reporting
-    the two points 0.111 m further apart than they are and VIOLATING the
-    triangle inequality. The atan2 form is conditioned well at both ends
-    of the range, costs the same, and agrees with haversine to float
-    precision over the short distances this library actually queries.
-    """
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dlambda = math.radians(lon2 - lon1)
-    sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
-    cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
-    cos_phi2, sin_phi2 = math.cos(phi2), math.sin(phi2)
-    numerator = math.hypot(
-        cos_phi2 * sin_dlambda,
-        cos_phi1 * sin_phi2 - sin_phi1 * cos_phi2 * cos_dlambda,
-    )
-    denominator = sin_phi1 * sin_phi2 + cos_phi1 * cos_phi2 * cos_dlambda
-    return _EARTH_RADIUS_M * math.atan2(numerator, denominator)
-
-
-def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
-    """Return True if the point lies within the zone.
-
-    That is, within ``radius_m`` of its centre by :func:`great_circle_m`. A
-    cheap bounding-box prefilter rejects most points before the
-    trigonometry runs; the box is padded (``_BBOX_SAFETY``, ``_BBOX_PAD_M``)
-    so it strictly encloses the circle. Its latitude half-height is the radius along a
-    meridian. Its longitude half-width is the spherical cap's own,
-    ``asin(sin r / cos lat)`` for an angular radius ``r``: wider than the
-    radius over the centre's parallel (``r / cos lat``, which leaves out
-    the cap's poleward bulge) for a large or high-latitude circle, and
-    every longitude once the circle reaches a pole. The longitude
-    comparison wraps around the antimeridian: a naive linear delta treats a
-    zone near +180 and a point near -180 (or vice versa) as ~360 degrees
-    apart, when the true angular separation may be a fraction of a degree.
-    """
-    padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
-    dlat_deg = padded_m / _M_PER_DEG_LAT
-    if latitude < zone.latitude - dlat_deg or latitude > zone.latitude + dlat_deg:
-        return False
-    dlon_deg = _longitude_half_width(zone.latitude, padded_m)
-    if dlon_deg is not None:
-        dlon = abs(longitude - zone.longitude)
-        if dlon > _HALF_TURN_DEG:
-            dlon = _FULL_TURN_DEG - dlon
-        if dlon > dlon_deg:
-            return False
-    distance = great_circle_m(zone.latitude, zone.longitude, latitude, longitude)
-    return distance <= zone.radius_m
-
-
-def _longitude_half_width(latitude_deg: float, radius_m: float) -> float | None:
-    """Return a circle's longitude half-width in degrees.
-
-    None when it holds a pole (and so every longitude): its angular radius
-    reaches past the centre's colatitude.
-    """
-    angular = radius_m / _EARTH_RADIUS_M
-    latitude = math.radians(latitude_deg)
-    if angular >= math.pi / 2 - abs(latitude):
-        return None
-    ratio = math.sin(angular) / math.cos(latitude)
-    return None if ratio >= 1 else math.degrees(math.asin(ratio))
-
+__all__ = [
+    "Circle",
+    "PointGrid",
+    "great_circle_m",
+    "in_circle",
+    "polygon_is_valid",
+    "polygon_overlaps_circle",
+]
 
 # PointGrid's cells: 0.05 degrees (about 5.5 km of latitude) on a side.
 _GRID_CELL_DEG = 0.05

@@ -16,11 +16,18 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .._geo import Circle, feeds_in
 from .._http import require_text
 
-# Deliberate friend access: the argument checks are shared with the API
-# client so both answer a bad argument alike.
-from ..client import _require_id, _typed
+# Deliberate friend access: the argument checks and paging bounds are
+# shared with the API client so both answer a bad argument alike.
+from ..client import (
+    _GBFS_FEEDS_MAX_LIMIT,
+    _GTFS_FEEDS_MAX_LIMIT,
+    _GTFS_RT_FEEDS_MAX_LIMIT,
+    _require_id,
+    _typed,
+)
 from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
@@ -60,12 +67,6 @@ if TYPE_CHECKING:
     from .client import MobilityFeedsClient
     from .transit import TransitFeedHandle
 
-# The API's paging bounds (mobility-feed-api, feeds_api.py: ``limit`` is
-# ``Query(N, ge=0, le=N)``, ``offset`` ``ge=0``): each endpoint's default
-# limit is also its largest.
-_GTFS_FEEDS_MAX_LIMIT = 2500
-_GTFS_RT_FEEDS_MAX_LIMIT = 1000
-_GBFS_FEEDS_MAX_LIMIT = 500
 _HEURISTIC_LIFETIME = 3600.0  # seconds
 
 
@@ -665,6 +666,21 @@ class PublicCatalog:
         return query.select(rows.gtfs)
 
     @_typed
+    async def get_gtfs_feeds_in(self, zone: Circle) -> list[PublicGtfsFeed]:
+        """Get the GTFS schedule feeds whose bounding box meets the zone.
+
+        As :meth:`MobilityDatabaseClient.get_gtfs_feeds_in`, from the
+        export's rows (the same test on the same boxes, so the same answer
+        for the same data): exact, nearest first, then by id; a feed with no
+        bounding box is in no zone, and a zone that holds no point gives
+        ``[]`` without reading the export.
+        """
+        if not zone.bounding_boxes():
+            return []
+        rows = await self._rows()
+        return feeds_in(zone, rows.gtfs)
+
+    @_typed
     async def get_gtfs_rt_feeds(
         self,
         *,
@@ -723,6 +739,21 @@ class PublicCatalog:
         if not feeds:
             raise _no_gbfs(self._url)
         return query.select(feeds)
+
+    @_typed
+    async def get_gbfs_feeds_in(self, zone: Circle) -> list[PublicGbfsFeed]:
+        """Get the GBFS feeds whose bounding box meets the zone.
+
+        As :meth:`get_gtfs_feeds_in`, on the system's box. As
+        :meth:`get_gbfs_feeds`, :class:`FeedParseError` when the export
+        carries no GBFS feeds at all: it can't say none is in the zone.
+        """
+        if not zone.bounding_boxes():
+            return []
+        feeds = (await self._rows()).gbfs
+        if not feeds:
+            raise _no_gbfs(self._url)
+        return feeds_in(zone, feeds)
 
 
 async def _read(raw: bytes, shown: str | None) -> _Export:

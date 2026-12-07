@@ -34,6 +34,14 @@ dataset ids, so the dataset is identified as for a direct URL (a strong
 ETag, else a sha256), cached under the catalog feed id, and
 `static_dataset` is `None`.
 
+`get_gtfs_feeds_in(zone)` and `get_gbfs_feeds_in(zone)` return the feeds
+whose bounding box meets a `Circle`, nearest first, then by id: the catalog
+client's methods of the same names (see [Catalog client](catalog.md)),
+testing the export's boxes the same way, so both give the same answer for
+the same data. A feed without a bounding box is in no zone. As
+`get_gbfs_feeds`, `get_gbfs_feeds_in` raises `FeedParseError` when the
+export carries no GBFS feeds at all.
+
 `get_gtfs_feed_gtfs_rt_feeds(feed_id)` lists the realtime feeds whose
 `feed_references` name a GTFS feed, in the export's row order, each once:
 the API method of the same name, and like it unfiltered (deprecated and

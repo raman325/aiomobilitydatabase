@@ -15,13 +15,14 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http import HTTPStatus
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, Final, Self, cast
 from urllib.parse import quote
 
 import aiohttp
 from mashumaro import DataClassDictMixin
 from yarl import URL
 
+from ._geo import Circle, feeds_in
 from ._http import URL_ERRORS, require_session, require_text
 from ._json import loads as json_loads
 from ._payload import mismatch
@@ -41,6 +42,8 @@ from .exceptions import (
 )
 from .models import (
     AccessToken,
+    BasicFeed,
+    BoundingBox,
     BoundingFilterMethod,
     DataType,
     EntityType,
@@ -64,6 +67,13 @@ from .models import (
     SearchResults,
     SortOrder,
 )
+
+# The API's paging bounds (mobility-feed-api, feeds_api.py: ``limit`` is
+# ``Query(N, ge=0, le=N)``, ``offset`` ``ge=0``): each endpoint's default
+# limit is also its largest.
+_GTFS_FEEDS_MAX_LIMIT = 2500
+_GTFS_RT_FEEDS_MAX_LIMIT = 1000
+_GBFS_FEEDS_MAX_LIMIT = 500
 
 
 def _require_catalog_session(session: aiohttp.ClientSession) -> None:
@@ -424,6 +434,31 @@ def encode_params(params: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
     }
 
 
+def _ranges(box: BoundingBox) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return a box's latitude and longitude ranges, for the catalog's filters.
+
+    For a box :meth:`Circle.bounding_boxes` returned: every bound is set.
+    """
+    bounds = (
+        box.minimum_latitude,
+        box.maximum_latitude,
+        box.minimum_longitude,
+        box.maximum_longitude,
+    )
+    south, north, west, east = cast("tuple[float, float, float, float]", bounds)
+    return (south, north), (west, east)
+
+
+def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> None:
+    """Add the page's feeds not found yet, keyed by id.
+
+    A feed without an id is keyed by its value: the same feed found twice
+    is one, two different feeds stay two.
+    """
+    for feed in page:
+        found.setdefault(feed if feed.id is None else feed.id, feed)
+
+
 class MobilityDatabaseClient:
     """Async client for the Mobility Database catalog API.
 
@@ -702,6 +737,45 @@ class MobilityDatabaseClient:
         return _one(GtfsFeed, data)
 
     @_typed
+    async def get_gtfs_feeds_in(self, zone: Circle) -> list[GtfsFeed]:
+        """Get the GTFS schedule feeds whose bounding box meets the zone.
+
+        Exactly: a box that comes within ``zone.radius_m`` of the centre,
+        not one that only meets the circle's bounding boxes. Nearest first,
+        by the great-circle distance from the centre to the box (0 when the
+        centre is inside it), then by id. A feed with no bounding box (or
+        an incomplete one) is in no zone, and a zone that holds no point
+        (see :meth:`Circle.bounding_boxes`) gives ``[]`` with no request.
+
+        Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
+        with both ``partially_enclosed`` and ``completely_enclosed`` (each
+        alone misses some feeds), reading every page of each in turn, one
+        request at a time; a feed found more than once is one feed.
+        """
+        found: dict[object, GtfsFeed] = {}
+        for box in zone.bounding_boxes():
+            latitudes, longitudes = _ranges(box)
+            for method in (
+                BoundingFilterMethod.PARTIALLY_ENCLOSED,
+                BoundingFilterMethod.COMPLETELY_ENCLOSED,
+            ):
+                offset = 0
+                while True:
+                    page = await self.get_gtfs_feeds(
+                        limit=_GTFS_FEEDS_MAX_LIMIT,
+                        offset=offset,
+                        dataset_latitudes=latitudes,
+                        dataset_longitudes=longitudes,
+                        bounding_filter_method=method,
+                    )
+                    _gather(found, page)
+                    # The GTFS list counts feeds: a short page is the last.
+                    if len(page) < _GTFS_FEEDS_MAX_LIMIT:
+                        break
+                    offset += _GTFS_FEEDS_MAX_LIMIT
+        return feeds_in(zone, found.values())
+
+    @_typed
     async def get_gtfs_rt_feeds(
         self,
         *,
@@ -778,6 +852,30 @@ class MobilityDatabaseClient:
         """Get a single GBFS feed by ID."""
         data = await self._request("GET", f"/v1/gbfs_feeds/{_quote_segment(feed_id)}")
         return _one(GbfsFeed, data)
+
+    @_typed
+    async def get_gbfs_feeds_in(self, zone: Circle) -> list[GbfsFeed]:
+        """Get the GBFS feeds whose bounding box meets the zone.
+
+        As :meth:`get_gtfs_feeds_in`: exact, nearest first, then by id; a
+        feed without a bounding box is in no zone.
+
+        The GBFS list has no bounding filter, so this reads every system,
+        page by page (one request at a time), and tests each box here. It
+        reads on to an empty page: the list may apply ``limit`` to its rows
+        joined with each system's versions, so a short page need not be
+        the last, and a system split across two pages is one system.
+        """
+        if not zone.bounding_boxes():
+            return []
+        found: dict[object, GbfsFeed] = {}
+        offset = 0
+        while page := await self.get_gbfs_feeds(
+            limit=_GBFS_FEEDS_MAX_LIMIT, offset=offset
+        ):
+            _gather(found, page)
+            offset += _GBFS_FEEDS_MAX_LIMIT
+        return feeds_in(zone, found.values())
 
     @_typed
     async def get_gtfs_feed_datasets(

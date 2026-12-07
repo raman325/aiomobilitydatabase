@@ -1,0 +1,315 @@
+"""Circle geometry: the zone type, great-circle distance, membership.
+
+Here, beside the catalog client, so the client can take a :class:`Circle`
+without importing the feeds layer (which imports the client). The feeds
+layer re-exports every public name from :mod:`aiomobilitydatabase.feeds.geo`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import NamedTuple, Protocol
+
+from .models import BoundingBox
+
+_EARTH_RADIUS_M = 6_371_000.0
+# Derived from _EARTH_RADIUS_M so it stays consistent with great_circle_m forever.
+_M_PER_DEG_LAT = _EARTH_RADIUS_M * math.pi / 180.0
+# The bbox prefilter must strictly enclose the circle. A slightly generous box
+# only costs a few extra distance calls; a tight box wrongly rejects boundary
+# points (e.g. the cos(lat) linearization under-sizes the box at high latitude).
+_BBOX_SAFETY = 1.01
+# ... and by a metre more, for great_circle_m's own rounding: a zero radius
+# scaled by any factor is still zero, but the distance to a point a few ulps
+# from the centre can round to 0.0.
+_BBOX_PAD_M = 1.0
+_QUARTER_TURN_DEG = 90.0
+_HALF_TURN_DEG = 180.0
+_FULL_TURN_DEG = 360.0
+
+
+@dataclass(frozen=True)
+class Circle:
+    """A circular geographic zone (matches HA zone entities)."""
+
+    latitude: float
+    longitude: float
+    radius_m: float
+
+    def bounding_boxes(self) -> list[BoundingBox]:
+        """Return latitude/longitude boxes that together cover the circle.
+
+        For the catalog's ``dataset_latitudes``/``dataset_longitudes``
+        filters, one query per box. A feed's box meets the circle only if it
+        passes ``partially_enclosed`` or ``completely_enclosed`` (the API's
+        default) for a box: the first leaves out a feed box the query box
+        covers, the second one that crosses its edge. So query both and
+        merge; a feed found more than once is one feed. The catalog
+        clients' ``get_gtfs_feeds_in`` and ``get_gbfs_feeds_in`` do this,
+        and test each feed's box against the circle itself.
+
+        Padded as :func:`in_circle`'s prefilter, so every point the circle
+        holds is in a box: one box, or two split at the antimeridian,
+        longitudes within [-180, 180]; latitudes clamped to [-90, 90], and
+        every longitude once the circle holds a pole. A circle that holds no
+        point has no box: a centre that isn't finite, a radius that is no
+        number or negative, a centre off the globe by more than the radius.
+        """
+        if not (
+            math.isfinite(self.latitude)
+            and math.isfinite(self.longitude)
+            and self.radius_m >= 0
+        ):
+            return []
+        padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
+        dlat_deg = padded_m / _M_PER_DEG_LAT
+        south = max(-90.0, self.latitude - dlat_deg)
+        north = min(90.0, self.latitude + dlat_deg)
+        if south > north:
+            return []
+
+        def box(west: float, east: float) -> BoundingBox:
+            return BoundingBox(
+                minimum_latitude=south,
+                maximum_latitude=north,
+                minimum_longitude=west,
+                maximum_longitude=east,
+            )
+
+        dlon_deg = _longitude_half_width(self.latitude, padded_m)
+        if dlon_deg is None:
+            return [box(-_HALF_TURN_DEG, _HALF_TURN_DEG)]
+        # A modulo that rounds up to 360 puts the centre at +180: still the
+        # antimeridian, and split below like any other.
+        centre = (self.longitude + _HALF_TURN_DEG) % _FULL_TURN_DEG - _HALF_TURN_DEG
+        west, east = centre - dlon_deg, centre + dlon_deg
+        if west < -_HALF_TURN_DEG:
+            return [
+                box(west + _FULL_TURN_DEG, _HALF_TURN_DEG),
+                box(-_HALF_TURN_DEG, east),
+            ]
+        if east > _HALF_TURN_DEG:
+            return [
+                box(west, _HALF_TURN_DEG),
+                box(-_HALF_TURN_DEG, east - _FULL_TURN_DEG),
+            ]
+        return [box(west, east)]
+
+
+def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in meters.
+
+    The atan2 (Vincenty-sphere) form rather than haversine. Haversine
+    computes ``asin(sqrt(a))``, and asin's derivative diverges as a -> 1,
+    so near-antipodal pairs lose all precision: a and (0, 0) to
+    (1e-06, 180) saturates at exactly half the circumference, reporting
+    the two points 0.111 m further apart than they are and VIOLATING the
+    triangle inequality. The atan2 form is conditioned well at both ends
+    of the range, costs the same, and agrees with haversine to float
+    precision over the short distances this library actually queries.
+    """
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
+    cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
+    cos_phi2, sin_phi2 = math.cos(phi2), math.sin(phi2)
+    numerator = math.hypot(
+        cos_phi2 * sin_dlambda,
+        cos_phi1 * sin_phi2 - sin_phi1 * cos_phi2 * cos_dlambda,
+    )
+    denominator = sin_phi1 * sin_phi2 + cos_phi1 * cos_phi2 * cos_dlambda
+    return _EARTH_RADIUS_M * math.atan2(numerator, denominator)
+
+
+def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
+    """Return True if the point lies within the zone.
+
+    That is, within ``radius_m`` of its centre by :func:`great_circle_m`. A
+    cheap bounding-box prefilter rejects most points before the
+    trigonometry runs; the box is padded (``_BBOX_SAFETY``, ``_BBOX_PAD_M``)
+    so it strictly encloses the circle. Its latitude half-height is the radius along a
+    meridian. Its longitude half-width is the spherical cap's own,
+    ``asin(sin r / cos lat)`` for an angular radius ``r``: wider than the
+    radius over the centre's parallel (``r / cos lat``, which leaves out
+    the cap's poleward bulge) for a large or high-latitude circle, and
+    every longitude once the circle reaches a pole. The longitude
+    comparison wraps around the antimeridian: a naive linear delta treats a
+    zone near +180 and a point near -180 (or vice versa) as ~360 degrees
+    apart, when the true angular separation may be a fraction of a degree.
+    """
+    padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
+    dlat_deg = padded_m / _M_PER_DEG_LAT
+    if latitude < zone.latitude - dlat_deg or latitude > zone.latitude + dlat_deg:
+        return False
+    dlon_deg = _longitude_half_width(zone.latitude, padded_m)
+    if dlon_deg is not None:
+        dlon = abs(longitude - zone.longitude)
+        if dlon > _HALF_TURN_DEG:
+            dlon = _FULL_TURN_DEG - dlon
+        if dlon > dlon_deg:
+            return False
+    distance = great_circle_m(zone.latitude, zone.longitude, latitude, longitude)
+    return distance <= zone.radius_m
+
+
+def _longitude_half_width(latitude_deg: float, radius_m: float) -> float | None:
+    """Return a circle's longitude half-width in degrees.
+
+    None when it holds a pole (and so every longitude): its angular radius
+    reaches past the centre's colatitude.
+    """
+    angular = radius_m / _EARTH_RADIUS_M
+    latitude = math.radians(latitude_deg)
+    if angular >= math.pi / 2 - abs(latitude):
+        return None
+    ratio = math.sin(angular) / math.cos(latitude)
+    return None if ratio >= 1 else math.degrees(math.asin(ratio))
+
+
+# -- A catalog feed's bounding box against a circle -----------------------------
+
+
+class _Box(NamedTuple):
+    """A bounding box's four bounds, all finite, each minimum at most its maximum."""
+
+    south: float
+    north: float
+    west: float
+    east: float
+
+
+def _box_of(box: BoundingBox | None) -> _Box | None:
+    """Return the box's bounds; None for no box.
+
+    None as well for a box with a bound missing or not finite, or a minimum
+    above its maximum: the export's reader keeps no such box (see
+    ``feeds._catalog_csv``), so the API's is dropped alike.
+    """
+    if box is None:
+        return None
+    south, north = box.minimum_latitude, box.maximum_latitude
+    west, east = box.minimum_longitude, box.maximum_longitude
+    if south is None or north is None or west is None or east is None:
+        return None
+    if not all(map(math.isfinite, (south, north, west, east))):
+        return None
+    if south > north or west > east:
+        return None
+    return _Box(south, north, west, east)
+
+
+def _meridian_m(latitude: float, longitude: float, box: _Box, edge: float) -> float:
+    """Return the distance to the box's side along the meridian ``edge``.
+
+    Along a great circle the distance from a point falls to the foot of
+    the perpendicular from it and rises past it, so a stretch of the
+    meridian is nearest at the foot, clamped to the stretch's latitudes,
+    or at an end. The foot is ``atan2(sin lat, cos lat cos dlon)``; one on
+    the meridian's other half (``cos dlon < 0``) clamps to an end. Both
+    ends are measured as well.
+    """
+    phi = math.radians(latitude)
+    dlon = math.radians(edge - longitude)
+    foot = math.degrees(math.atan2(math.sin(phi), math.cos(phi) * math.cos(dlon)))
+    nearest = min(max(foot, box.south), box.north)
+    return min(
+        great_circle_m(latitude, longitude, candidate, edge)
+        for candidate in (box.south, box.north, nearest)
+    )
+
+
+def _distance_m(latitude: float, longitude: float, box: _Box) -> float:
+    """Return the great-circle distance from a point to the box's nearest point.
+
+    The box is the catalog's: latitudes from ``south`` to ``north``, and
+    longitudes from ``west`` east to ``east`` (a feed across the
+    antimeridian is stored spanning nearly every longitude), any longitude
+    read modulo 360, so -180 and 180 are one meridian.
+
+    For a point whose meridian crosses the box, the nearest point is on
+    that meridian: at any latitude, a smaller longitude difference is
+    nearer. So it is 0 inside the box, else the way to the nearer parallel.
+    A pole is on every meridian (measured from it, the trigonometry would
+    leave a box reaching the pole a rounding residue away).
+    Otherwise the nearest point is on a meridian side, the one nearer in
+    longitude by the same argument (both are measured).
+    """
+    if (
+        abs(latitude) == _QUARTER_TURN_DEG  # a pole: on every meridian
+        or (longitude - box.west) % _FULL_TURN_DEG <= box.east - box.west
+    ):
+        if latitude < box.south:
+            return great_circle_m(latitude, longitude, box.south, longitude)
+        if latitude > box.north:
+            return great_circle_m(latitude, longitude, box.north, longitude)
+        return 0.0
+    return min(
+        _meridian_m(latitude, longitude, box, box.west),
+        _meridian_m(latitude, longitude, box, box.east),
+    )
+
+
+def distance_to_box_m(zone: Circle, box: BoundingBox | None) -> float | None:
+    """Return the distance from the zone's centre to the box, in meters.
+
+    The great-circle distance (:func:`great_circle_m`) to the box's nearest
+    point: 0 when the centre is inside it or on its edge. None for no box:
+    none at all, a bound missing or not finite, or a minimum above its
+    maximum.
+    """
+    found = _box_of(box)
+    return None if found is None else _distance_m(zone.latitude, zone.longitude, found)
+
+
+def _meet(a: _Box, b: _Box) -> bool:
+    """Whether two boxes share a point, read in the plane as the catalog does."""
+    return (
+        a.south <= b.north
+        and b.south <= a.north
+        and a.west <= b.east
+        and b.west <= a.east
+    )
+
+
+class _Boxed(Protocol):
+    """A catalog feed with a bounding box: the API's or the export's."""
+
+    @property
+    def id(self) -> str | None:
+        """The feed's id."""
+
+    @property
+    def bounding_box(self) -> BoundingBox | None:
+        """The feed's bounding box."""
+
+
+def feeds_in[FeedT: _Boxed](zone: Circle, feeds: Iterable[FeedT]) -> list[FeedT]:
+    """Return the feeds whose bounding box meets the zone, nearest first.
+
+    A feed is in the zone when its box comes within ``radius_m`` of the
+    centre (:func:`distance_to_box_m`), so a box reaching into the circle,
+    or holding all of it, is in, and one that only meets the circle's
+    bounding boxes is not. Its box must also meet one of
+    :meth:`Circle.bounding_boxes` (the boxes the catalog API is asked
+    about), as the API's filter has it, in the plane: true of every box in
+    [-180, 180] the circle reaches, so this only leaves out what the API
+    can't return, a box past 180 degrees of longitude or one near a centre
+    off the globe. A feed with no box is in no zone, and a zone holding no
+    point (no bounding box) holds no feed.
+
+    Ordered by that distance, then by id (code point order; a feed without
+    one after those with one, in the order given).
+    """
+    queried = [box for box in map(_box_of, zone.bounding_boxes()) if box is not None]
+    found: list[tuple[float, FeedT]] = []
+    for feed in feeds:
+        box = _box_of(feed.bounding_box)
+        if box is None or not any(_meet(box, query) for query in queried):
+            continue
+        distance = _distance_m(zone.latitude, zone.longitude, box)
+        if distance <= zone.radius_m:
+            found.append((distance, feed))
+    found.sort(key=lambda pair: (pair[0], pair[1].id is None, pair[1].id or ""))
+    return [feed for _distance, feed in found]
