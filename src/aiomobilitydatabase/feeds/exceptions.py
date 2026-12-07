@@ -95,9 +95,11 @@ class StaticDataUnavailableError(MobilityFeedsError):
 class StaticDataInterruptedError(StaticDataUnavailableError):
     """The static index couldn't be opened this time; a later attempt can succeed.
 
-    Concurrent builds of another dataset kept replacing this one's, a purge
-    of the feed's cache ran meanwhile (from any client in the process), or
-    the handle was closed during a refresh. Nothing about the feed is wrong.
+    Concurrent builds of another dataset kept replacing this one's, or a
+    purge of the feed's cache ran meanwhile (from any client in the
+    process). Nothing about the feed is wrong. (A handle closed during a
+    refresh raises nothing: ``TransitFeedHandle.refresh_static()`` returns
+    False.)
     """
 
 

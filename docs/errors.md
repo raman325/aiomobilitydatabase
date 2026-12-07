@@ -18,14 +18,20 @@ each define their own subtree beneath it, so you can catch broadly
 | `SourceAuthenticationError` | feeds | A producer, GBFS endpoint or the public catalog export's host answered 401/403 -- to a realtime fetch, a static download (open or `refresh_static()`), a GBFS document or the export (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or credentials in a URL you passed). Not a `SourceConnectionError` |
 | `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
-| `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process, or its handle closed), or concurrent builds of another dataset kept replacing its index. Retry |
+| `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process), or concurrent builds of another dataset kept replacing its index. Retry |
 | `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
 
 **Lasting or passing.** From the catalog and the public catalog,
 `MobilityDatabaseNotFoundError` and `StaticDataUnavailableError` last until
 the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
-`StaticDataUnavailableError`), `SourceConnectionError` and
-`MobilityDatabaseRateLimitError` pass.
+`StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass. A
+`SourceConnectionError` for an unreachable or failing source passes; one
+refusing a URL before any request -- a malformed `urls.latest`,
+`hosted_url` or producer URL, or an `api_key_parameter_name` no key can go
+under -- lasts until the catalog changes. A `SourceAuthenticationError`
+with `credentials_sent` True lasts until your credentials change; with
+`credentials_sent` False, until the source changes its access rule (or you
+give credentials it accepts).
 
 **Cache I/O is raised as it is.** With a `cache_dir`, a filesystem or SQLite
 failure the library can't treat as a cache miss -- a directory it can't
