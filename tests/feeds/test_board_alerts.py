@@ -7,6 +7,8 @@ from datetime import timedelta
 
 import pytest
 from google.transit import gtfs_realtime_pb2
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from aiomobilitydatabase import EntityType
 from aiomobilitydatabase.feeds import (
@@ -540,3 +542,238 @@ async def test_a_failing_trip_updates_source_is_handled_as_a_query_handles_it(
             assert isinstance(error, SourceConnectionError)
         finally:
             handle.close()
+
+
+# --- The board-alerts guarantee, randomized ----------------------------------
+#
+# get_alerts(stop_ids=q.stop_ids, route_ids=q.route_ids) holds every alert a
+# row of get_arrivals([q], with_alerts=True) carries for its route,
+# direction and stop -- for the same handle state, with realtime adding,
+# replacing, duplicating, detouring and cancelling trips. The alerts name no
+# trip (a trip selector never reaches a board), so every alert a row
+# carries is one of those. One agency, A, so agency alerts apply through it.
+_GUARANTEE_FEED = _feed(
+    stops=(
+        "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
+        "ST,Station,0,0,1,\nS0,A,0,0,0,ST\nS1,B,0,0,0,\nS2,C,0,0,0,\n"
+        "S3,D,0,0,0,\n"
+    ),
+    routes="route_id,route_short_name,route_type\nR,R,3\nR2,R2,0\nQ,Q,3\n",
+    trips=(
+        "route_id,service_id,trip_id,trip_headsign,direction_id\n"
+        "R,S,T,Out,0\nR,S,U,Back,1\nR,S,X,Out,0\nQ,S,V,Up,0\n"
+    ),
+    stop_times=(
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        "T,08:00:00,08:00:00,S0,1\nT,08:10:00,08:10:00,S1,2\n"
+        "T,08:20:00,08:20:00,S2,3\n"
+        "U,08:05:00,08:05:00,S2,1\nU,08:15:00,08:15:00,S1,2\n"
+        "X,09:00:00,09:00:00,S0,1\nX,09:10:00,09:10:00,S1,2\n"
+        "X,09:20:00,09:20:00,S2,3\n"
+        "V,08:30:00,08:30:00,S1,1\nV,08:40:00,08:40:00,S3,2\n"
+    ),
+)
+_DESCRIPTOR = gtfs_realtime_pb2.TripDescriptor
+# Each a TripUpdate _descriptor_message builds, but "detour": X's call at S1
+# rebuilt through POP, a stop only realtime defines, under ST.
+_GUARANTEE_UPDATES: dict[str, dict[str, object]] = {
+    "new": {
+        "trip_id": "N",
+        "route_id": "R2",
+        "direction_id": 1,
+        "start_date": "20260730",
+        "relationship": _DESCRIPTOR.NEW,
+        "calls": [
+            ("S1", None, _EIGHT + timedelta(minutes=20), False),
+            ("S3", _EIGHT + timedelta(minutes=30), None, False),
+        ],
+    },
+    "added": {
+        "trip_id": "AD",
+        "route_id": "Q",
+        "direction_id": 1,
+        "start_date": "20260730",
+        "relationship": _DESCRIPTOR.ADDED,
+        "calls": [("S2", None, _EIGHT + timedelta(minutes=45), False)],
+    },
+    "replacement": {
+        "trip_id": "U",
+        "start_date": "20260730",
+        "relationship": _DESCRIPTOR.REPLACEMENT,
+        "calls": [
+            ("S2", None, _EIGHT + timedelta(minutes=5), False),
+            ("S0", _EIGHT + timedelta(minutes=25), None, False),
+        ],
+    },
+    "duplicated": {
+        "trip_id": "T",
+        "relationship": _DESCRIPTOR.DUPLICATED,
+        "copy": ("T-2", "20260730", "09:30:00"),
+    },
+    "canceled": {
+        "trip_id": "V",
+        "start_date": "20260730",
+        "relationship": _DESCRIPTOR.CANCELED,
+    },
+}
+_GUARANTEE_REALTIME = [*_GUARANTEE_UPDATES, "detour"]
+_GUARANTEE_STOPS = ["S0", "S1", "S2", "S3", "ST", "POP"]
+_GUARANTEE_ROUTES = ["R", "R2", "Q"]
+_GUARANTEE_START = _EIGHT - timedelta(minutes=30)
+
+
+def _guarantee_updates(included: set[str]) -> list[gtfs_realtime_pb2.FeedMessage]:
+    """One TripUpdates message with the realtime pieces ``included``, dated
+    by its header (the board and its alerts resolve references alike)."""
+    if not included:
+        return []
+    message = _descriptor_message(
+        *(fields for name, fields in _GUARANTEE_UPDATES.items() if name in included),
+        timestamp=_EIGHT - timedelta(minutes=15),
+    )
+    if "detour" in included:
+        stop = message.entity.add()
+        stop.id = "pop"
+        stop.stop.stop_id = "POP"
+        stop.stop.parent_station = "ST"
+        detour = message.entity.add()
+        detour.id = "detour"
+        modification = detour.trip_modifications.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.stop_sequence = 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = "POP"
+        replacement.travel_time_to_stop = 600
+        detour.trip_modifications.selected_trips.add().trip_ids.append("X")
+        detour.trip_modifications.service_dates.append("20260730")
+    return [message]
+
+
+@st.composite
+def _place_selector(draw: st.DrawFn) -> dict[str, object]:
+    """An informed entity naming no trip: any of stop, route (with or without
+    a direction), agency and route type."""
+    selector: dict[str, object] = {}
+    if draw(st.booleans()):
+        selector["stop_id"] = draw(st.sampled_from([*_GUARANTEE_STOPS, "NOPE"]))
+    if draw(st.booleans()):
+        selector["route_id"] = draw(st.sampled_from([*_GUARANTEE_ROUTES, "NOPE"]))
+        if draw(st.booleans()):
+            selector["direction_id"] = draw(st.sampled_from([0, 1]))
+    if draw(st.booleans()):
+        selector["agency_id"] = draw(st.sampled_from(["A", "B9"]))
+    if draw(st.booleans()):
+        selector["route_type"] = draw(st.sampled_from([0, 3]))
+    if not selector:
+        selector["agency_id"] = "A"  # an alert names something
+    return selector
+
+
+def _board_against_rows(
+    query: ArrivalsQuery,
+) -> Callable[
+    [TransitFeedHandle], Awaitable[tuple[set[str], list[set[str]], set[str]]]
+]:
+    """The board's alert ids, each row's alert ids, and the rows' trip ids."""
+
+    async def body(
+        handle: TransitFeedHandle,
+    ) -> tuple[set[str], list[set[str]], set[str]]:
+        board = await handle.get_alerts(
+            stop_ids=query.stop_ids, route_ids=query.route_ids
+        )
+        [rows] = await handle.get_arrivals(
+            [query],
+            start=_GUARANTEE_START,
+            end=_GUARANTEE_START + timedelta(hours=3),
+            with_alerts=True,
+        )
+        return (
+            {alert.id for alert in board},
+            [{alert.id for alert in row.alerts} for row in rows],
+            {row.trip_id for row in rows if row.trip_id},
+        )
+
+    return body
+
+
+# Every realtime piece (and every stop) as often as a drawn subset of them,
+# and many alerts: an alert only one realtime call brings to the board is
+# then often drawn.
+_GUARANTEE_DRAWS: dict[str, st.SearchStrategy[object]] = {
+    "included": st.just(set(_GUARANTEE_REALTIME))
+    | st.sets(st.sampled_from(_GUARANTEE_REALTIME)),
+    "selectors": st.lists(
+        st.lists(_place_selector(), min_size=1, max_size=2), min_size=1, max_size=12
+    ),
+    "stop_ids": st.just(list(_GUARANTEE_STOPS))
+    | st.lists(st.sampled_from([*_GUARANTEE_STOPS, "NOPE"]), max_size=3, unique=True),
+    "route_ids": st.none()
+    | st.lists(st.sampled_from([*_GUARANTEE_ROUTES, "NOPE"]), max_size=2, unique=True),
+}
+
+
+@settings(max_examples=100, deadline=None)
+@given(**_GUARANTEE_DRAWS)
+def test_board_alerts_hold_every_alert_its_rows_carry(
+    included: set[str],
+    selectors: list[list[dict[str, object]]],
+    stop_ids: list[str],
+    route_ids: list[str] | None,
+) -> None:
+    query = ArrivalsQuery(stop_ids, route_ids=route_ids, limit=None)
+    alerts = _alerts(*((f"a{n}", chosen) for n, chosen in enumerate(selectors)))
+    board, rows, _trips = _run_with(
+        _GUARANTEE_FEED,
+        _board_against_rows(query),
+        alerts=[alerts],
+        trip_updates=_guarantee_updates(included),
+    )
+    for carried in rows:
+        assert carried <= board
+
+
+_GUARANTEE_SELECTORS: list[list[dict[str, object]]] = [
+    [{"stop_id": "POP"}],  # a0
+    [{"stop_id": "ST"}],  # a1
+    [{"route_id": "R2", "direction_id": 1}],  # a2
+    [{"route_id": "Q", "stop_id": "S2"}],  # a3
+    [{"route_id": "R", "direction_id": 1, "stop_id": "S0"}],  # a4
+    [{"agency_id": "A"}],  # a5
+    [{"route_type": 0}],  # a6
+]
+
+
+@pytest.mark.parametrize(
+    ("stop_ids", "route_ids", "carried"),
+    [
+        pytest.param(_GUARANTEE_STOPS, None, set(range(7)), id="every-stop"),
+        # The detour's realtime stop, and its station through it.
+        pytest.param(["POP"], None, {0, 1, 5}, id="detour-stop"),
+        pytest.param(["S1"], ["R2"], {2, 5, 6}, id="new-trip"),
+        pytest.param(["S2"], ["Q"], {3, 5}, id="added-trip"),
+        pytest.param(["S0"], ["R"], {1, 4, 5}, id="replacement"),
+    ],
+)
+def test_the_randomized_guarantee_s_fixtures_reach_the_board(
+    stop_ids: list[str], route_ids: list[str] | None, carried: set[int]
+) -> None:
+    """Non-vacuity for the property above: with every realtime piece, its
+    rows carry alerts only a realtime call brings, and the board holds
+    them."""
+    alerts = _alerts(
+        *((f"a{n}", chosen) for n, chosen in enumerate(_GUARANTEE_SELECTORS))
+    )
+    board, rows, trips = _run_with(
+        _GUARANTEE_FEED,
+        _board_against_rows(ArrivalsQuery(stop_ids, route_ids=route_ids, limit=None)),
+        alerts=[alerts],
+        trip_updates=_guarantee_updates(set(_GUARANTEE_REALTIME)),
+    )
+    if route_ids is None and stop_ids == _GUARANTEE_STOPS:
+        # NEW, ADDED, the replacement, the copy, the detoured run, the
+        # cancelled one.
+        assert {"N", "AD", "U", "T-2", "X", "V"} <= trips
+    assert set().union(*rows) == {f"a{n}" for n in carried}
+    for row in rows:
+        assert row <= board
