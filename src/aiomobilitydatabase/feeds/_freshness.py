@@ -651,11 +651,20 @@ def validators_to_keep(fields: Fields, received_at: datetime) -> Validators | No
     :func:`request_sha256` of the fields it names, and send them only with
     a request whose fields give the same.
     """
-    if "no-store" in _directives(fields.get("cache-control", ()))[0]:
-        return None
-    if _varies_by_everything(fields):
+    if reuse_forbidden(fields):
         return None
     return Validators.from_fields(_received(fields, received_at))
+
+
+def reuse_forbidden(fields: Fields) -> bool:
+    """Whether nothing of a response may be kept to reuse (see above).
+
+    ``no-store`` (RFC 9111 section 5.2.2.5), or a Vary of ``*`` (section
+    4.1). A 304's fields update the stored response's (section 4.3.4), so
+    a 304 saying so ends the reuse of what was kept too.
+    """
+    directives, _invalid = _directives(fields.get("cache-control", ()))
+    return "no-store" in directives or _varies_by_everything(fields)
 
 
 def vary_of(fields: Fields) -> tuple[str, ...]:
@@ -672,18 +681,26 @@ def predicted_fields(
     Accept-Encoding and User-Agent as this process's aiohttp sends them
     (each unless set, or skipped by the session): a prediction kept on
     disk outlives the process, and another aiohttp or Python may send
-    others. Host is left out: the URL names it. None (unknown) when
-    :func:`request_fields` can't tell, or the session builds its requests
-    with a class of its own.
+    others. A Host set here is included; the URL's own is left out (the
+    URL names it). None (unknown) when :func:`request_fields` can't tell,
+    the session builds its requests with a class of its own, this aiohttp
+    doesn't name its defaults where they are read, or the session trusts
+    the environment and nothing sets an Authorization (aiohttp then sends
+    one from ``.netrc``).
     """
     fields = request_fields(session, url, headers)
-    request_class = getattr(session, "_request_class", aiohttp.ClientRequest)
-    if fields is None or request_class is not aiohttp.ClientRequest:
+    request_class = getattr(session, "_request_class", None)
+    defaults = getattr(request_class, "DEFAULT_HEADERS", None)
+    if (
+        fields is None
+        or request_class is not aiohttp.ClientRequest
+        or not isinstance(defaults, Mapping)
+    ):
+        return None
+    if getattr(session, "trust_env", True) and "authorization" not in fields:
         return None
     automatic = {
-        **{
-            name.lower(): value for name, value in request_class.DEFAULT_HEADERS.items()
-        },
+        **{name.lower(): value for name, value in defaults.items()},
         "user-agent": aiohttp.http.SERVER_SOFTWARE,
     }
     skipped = {name.lower() for name in getattr(session, "skip_auto_headers", ())}
@@ -700,11 +717,11 @@ def request_sha256(names: Iterable[str], predicted: Fields | None) -> str | None
     them (:func:`predicted_fields`): a later request may reuse what was
     kept from that response -- revalidate it -- only when its own fields
     give the same digest (RFC 9111 section 4.1). A named field absent from
-    the request is part of the digest as absent. Host is left out, since
-    the URL naming it is kept alongside. None when the fields are unknown
-    and a Vary names any: nothing can be keyed.
+    the request is part of the digest as absent; so is a Host taken from
+    the URL, which is kept alongside. None when the fields are unknown and
+    a Vary names any: nothing can be keyed.
     """
-    named = sorted({name.lower() for name in names} - {"host"})
+    named = sorted({name.lower() for name in names})
     if named and predicted is None:
         return None
     present = predicted or {}

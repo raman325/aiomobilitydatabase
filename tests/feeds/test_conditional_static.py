@@ -412,8 +412,10 @@ def test_what_a_request_key_covers() -> None:
     assert request_sha256(("x-other",), sent) != request_sha256(
         ("x-other",), {"x-other": ("",)}
     )
-    # Host is named by the URL, which is kept beside the key.
-    assert request_sha256(("host",), sent) == nothing
+    # Host from the URL is absent from a prediction (the URL is kept beside
+    # the key); one set explicitly is keyed like any other field.
+    assert request_sha256(("host",), {}) != nothing
+    assert request_sha256(("host",), sent) != request_sha256(("host",), {})
     # Unknown fields (middlewares, trace configs) key nothing a Vary names.
     assert request_sha256(("accept",), None) is None
 
@@ -615,14 +617,11 @@ async def test_session_headers_a_vary_names_are_part_of_the_key(
     assert ("If-Modified-Since" in again.headers) is conditional
 
 
-@pytest.mark.parametrize(
-    "session_options",
-    [{"trace_configs": [aiohttp.TraceConfig()]}, {"middlewares": (_passthrough,)}],
-)
+@pytest.mark.parametrize("unpredictable", ["trace_configs", "middlewares"])
 @pytest.mark.parametrize(("vary", "kept"), [("Accept-Encoding", False), (None, True)])
 async def test_a_session_that_changes_requests_keys_no_vary(
     mock_api: MockApi,
-    session_options: dict[str, Any],
+    unpredictable: str,
     vary: str | None,
     kept: bool,
 ) -> None:
@@ -631,9 +630,17 @@ async def test_a_session_that_changes_requests_keys_no_vary(
     served = {"Last-Modified": MODIFIED} | ({"Vary": vary} if vary else {})
     _serve_zip(mock_api, served)
     async with (
-        aiohttp.ClientSession(**session_options) as session,
+        aiohttp.ClientSession(
+            trace_configs=[aiohttp.TraceConfig()]
+            if unpredictable == "trace_configs"
+            else None
+        ) as session,
         MobilityFeedsClient(session=session) as client,
     ):
+        if unpredictable == "middlewares":
+            # Set as aiohttp 3.12+ keeps them: the floor, 3.10, takes no
+            # middlewares= argument.
+            session._middlewares = (_passthrough,)  # type: ignore[attr-defined]
         handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
         try:
             _serve_zip(mock_api)
@@ -973,3 +980,288 @@ def test_validators_kept_without_a_request_key_are_none(tmp_path: Path) -> None:
         conn.execute("DELETE FROM meta WHERE key = 'http_request_sha256'")
     conn.close()
     assert StaticIndex.stored_dataset(db) is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_a_close_before_the_transfer_opens_no_session(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    client = MobilityFeedsClient(cache_dir=str(tmp_path) if cached else None)
+    try:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+
+        async def closed_while_probing(*_args: Any) -> None:
+            handle.close()
+            await client.close()  # the client owns its session: it is gone
+            # no strong ETag named
+
+        monkeypatch.setattr(
+            TransitFeedHandle,
+            "_probe_direct_dataset_id",
+            staticmethod(closed_while_probing),
+        )
+        assert await handle.refresh_static() is False
+        assert client._session is None  # no session opened after the close
+    finally:
+        await client.close()
+    assert len(_gets(mock_api)) == 1
+
+
+async def test_a_session_trusting_the_environment_predicts_nothing_unset() -> None:
+    url = "http://example.test/gtfs.zip"
+    # aiohttp then sends an Authorization from .netrc unless one is set.
+    async with aiohttp.ClientSession(trust_env=True) as session:
+        assert predicted_fields(session, url, {}) is None
+        set_here = predicted_fields(session, url, {"Authorization": "Bearer t"})
+        assert set_here is not None
+        assert set_here["authorization"] == ("Bearer t",)
+    async with aiohttp.ClientSession() as session:
+        assert predicted_fields(session, url, {}) is not None
+
+
+async def test_a_session_trusting_the_environment_keys_no_vary(
+    mock_api: MockApi,
+) -> None:
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED, "Vary": "Authorization"})
+    async with (
+        aiohttp.ClientSession(trust_env=True) as session,
+        MobilityFeedsClient(session=session) as client,
+    ):
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        try:
+            _serve_zip(mock_api)
+            assert await handle.refresh_static() is False
+        finally:
+            handle.close()
+    _first, again = _gets(mock_api)
+    assert "If-Modified-Since" not in again.headers
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "conditional"),
+    [
+        (None, None, True),
+        ({"Host": "a.example"}, {"Host": "a.example"}, True),
+        ({"Host": "a.example"}, {"Host": "b.example"}, False),
+        (None, {"Host": "b.example"}, False),
+    ],
+)
+async def test_a_host_the_caller_sets_is_part_of_the_key(
+    mock_api: MockApi,
+    tmp_path: Path,
+    first: dict[str, str] | None,
+    second: dict[str, str] | None,
+    conditional: bool,
+) -> None:
+    # aiohttp sends an explicit Host instead of the URL's, so the URL kept
+    # beside the key doesn't name it then.
+    url = mock_api.url(STATIC_PATH)
+    varying = {"Last-Modified": MODIFIED, "Vary": "Host"}
+    _serve_zip(mock_api, varying)
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url, headers=first)).close()
+    if conditional:
+        mock_api.get(STATIC_PATH, status=304, headers={"Last-Modified": MODIFIED})
+    else:
+        _serve_zip(mock_api, varying)
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url, headers=second)).close()
+    _first, again = _gets(mock_api)
+    assert ("If-Modified-Since" in again.headers) is conditional
+
+
+async def test_a_prediction_missing_what_it_reads_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "http://example.test/gtfs.zip"
+    async with aiohttp.ClientSession() as session:
+        assert predicted_fields(session, url, {}) is not None
+        # Another aiohttp may name these otherwise: nothing is guessed.
+        with monkeypatch.context() as patched:
+            patched.delattr(aiohttp.ClientRequest, "DEFAULT_HEADERS")
+            assert predicted_fields(session, url, {}) is None
+        with monkeypatch.context() as patched:
+            patched.delattr(session, "_request_class")
+            assert predicted_fields(session, url, {}) is None
+        with monkeypatch.context() as patched:
+            # Whether it reads .netrc is then unknown too.
+            patched.delattr(aiohttp.ClientSession, "trust_env")
+            assert predicted_fields(session, url, {}) is None
+
+
+async def test_a_304_that_adds_a_vary_rekeys_the_cached_validators(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})  # no Vary at first
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url)).close()
+    # The 304's fields update the kept ones (RFC 9111 section 4.3.4).
+    mock_api.get(
+        STATIC_PATH, status=304, headers={"Last-Modified": MODIFIED, "Vary": "Accept"}
+    )
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED, "Vary": "Accept"})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url)).close()
+        stored = StaticIndex.stored_dataset(
+            tmp_path / _direct_cache_key(url) / "static.db"
+        )
+        assert stored is not None
+        assert stored[1].vary == ("accept",)
+        # Another Accept now asks anew: the kept copy may be another variant.
+        (
+            await client.get_transit_feed_from_urls(url, headers={"Accept": "text/x"})
+        ).close()
+    _first, revalidation, other = _gets(mock_api)
+    assert revalidation.headers["If-Modified-Since"] == MODIFIED
+    assert "If-Modified-Since" not in other.headers
+
+
+@pytest.mark.parametrize("forbids", [{"Vary": "*"}, {"Cache-Control": "no-store"}])
+async def test_a_304_that_forbids_reuse_drops_the_cached_validators(
+    mock_api: MockApi, tmp_path: Path, forbids: dict[str, str]
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url)).close()
+    mock_api.get(
+        STATIC_PATH, status=304, headers={"Last-Modified": MODIFIED, **forbids}
+    )
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        again = await client.get_transit_feed_from_urls(url)
+        try:
+            assert {stop.id for stop in again.stops} == FIXTURE_STOPS
+        finally:
+            again.close()
+    db = tmp_path / _direct_cache_key(url) / "static.db"
+    assert StaticIndex.stored_dataset(db) is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_a_304_that_forbids_reuse_drops_the_served_validators(
+    mock_api: MockApi, tmp_path: Path, cached: bool
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(
+        cache_dir=str(tmp_path) if cached else None
+    ) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            mock_api.get(
+                STATIC_PATH,
+                status=304,
+                headers={"Last-Modified": MODIFIED, "Vary": "*"},
+            )
+            assert await handle.refresh_static() is False
+            assert handle._index.validators is None
+            _serve_zip(mock_api)
+            assert await handle.refresh_static() is False
+        finally:
+            handle.close()
+    _first, revalidation, unconditional = _gets(mock_api)
+    assert revalidation.headers["If-Modified-Since"] == MODIFIED
+    assert "If-Modified-Since" not in unconditional.headers
+    if cached:
+        db = tmp_path / _direct_cache_key(url) / "static.db"
+        assert StaticIndex.stored_dataset(db) is None
+
+
+def test_what_a_matching_304_updates() -> None:
+    key = request_sha256((), None)
+    assert key is not None
+    kept = DatasetValidators(WEAK, MODIFIED, "ab" * 32, (), key)
+    # What the 304 doesn't restate stays as kept; what it does replaces it.
+    assert transit._revalidated(kept, {"ETag": WEAK}, NOW, {}) == kept
+    assert transit._revalidated(kept, {"Last-Modified": MODIFIED}, NOW, {}) == kept
+    region = {"x-region": ("eu",)}
+    varying = dataclasses.replace(
+        kept, vary=("x-region",), request_sha256=request_sha256(("x-region",), region)
+    )
+    assert transit._revalidated(varying, {"ETag": WEAK}, NOW, region) == varying
+    assert transit._revalidated(
+        kept, {"ETag": WEAK, "Vary": "X-Region"}, NOW, {"x-region": ("eu",)}
+    ) == dataclasses.replace(
+        kept,
+        vary=("x-region",),
+        request_sha256=request_sha256(("x-region",), {"x-region": ("eu",)}),
+    )
+    assert (
+        transit._revalidated(
+            kept, {"ETag": 'W/"w1"', "Last-Modified": MODIFIED}, NOW, None
+        )
+        == kept
+    )  # no Vary to key: unknown fields don't matter
+    assert transit._revalidated(kept, {"Vary": "Accept"}, NOW, None) is None
+    assert transit._revalidated(kept, {"Vary": "*"}, NOW, {}) is None
+    assert transit._revalidated(kept, {"Cache-Control": "no-store"}, NOW, {}) is None
+
+
+def test_what_a_response_keyed_by_unknown_fields_keeps() -> None:
+    url = "http://example.test/gtfs.zip"
+    varying = {"Last-Modified": MODIFIED, "Vary": "Accept"}
+    assert transit._to_keep(varying, NOW, url, {}) is not None
+    # A Vary over fields that can't be known can't be keyed: nothing kept.
+    assert transit._to_keep(varying, NOW, url, None) is None
+    assert transit._to_keep({"Last-Modified": MODIFIED}, NOW, url, None) is not None
+
+
+def test_validators_are_replaced_only_in_the_dataset_named(tmp_path: Path) -> None:
+    zip_path = tmp_path / "gtfs.zip"
+    zip_path.write_bytes(build_gtfs_zip_bytes())
+    db = tmp_path / "static.db"
+    StaticIndex.build(zip_path, str(db), "ds", None).close()
+    kept = _no_vary("http://x/")
+    assert StaticIndex.replace_validators(db, "other", kept) is False
+    assert StaticIndex.stored_dataset(db) is None
+    assert StaticIndex.replace_validators(db, "ds", kept, busy_timeout_ms=0) is True
+    assert StaticIndex.stored_dataset(db) == ("ds", kept)
+    assert StaticIndex.replace_validators(db, "ds", None) is True
+    assert StaticIndex.stored_dataset(db) is None
+    # No index there, or none that can be read: nothing kept, nothing raised.
+    assert StaticIndex.replace_validators(tmp_path / "missing.db", "ds", kept) is False
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"not a database")
+    assert StaticIndex.replace_validators(junk, "ds", kept) is False
+
+
+async def test_a_purge_while_a_304_updates_the_cached_validators(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    feed_dir = tmp_path / _direct_cache_key(url)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with (
+        MobilityFeedsClient(cache_dir=str(tmp_path)) as client,
+        MobilityFeedsClient(cache_dir=str(tmp_path)) as purger,
+    ):
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            replace = StaticIndex.replace_validators
+            entered, release = threading.Event(), threading.Event()
+
+            def held(*args: Any, **kwargs: Any) -> bool:
+                entered.set()
+                assert release.wait(10)
+                return replace(*args, **kwargs)
+
+            monkeypatch.setattr(StaticIndex, "replace_validators", held)
+            mock_api.get(
+                STATIC_PATH,
+                status=304,
+                headers={"Last-Modified": MODIFIED, "Vary": "*"},
+            )
+            refresh = asyncio.create_task(handle.refresh_static())
+            assert await asyncio.to_thread(entered.wait, 10)
+            purge = asyncio.create_task(purger.purge_cache(_direct_cache_key(url)))
+            assert await asyncio.to_thread(_purging, feed_dir)
+            release.set()
+            # The handle is current all the same; the purge took the file.
+            assert await refresh is False
+            await purge
+            assert handle._index.validators is None
+        finally:
+            handle.close()
+    assert not feed_dir.exists()

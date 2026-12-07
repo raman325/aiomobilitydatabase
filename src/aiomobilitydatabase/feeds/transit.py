@@ -47,6 +47,7 @@ from ._freshness import (
     header_fields,
     predicted_fields,
     request_sha256,
+    reuse_forbidden,
     revalidates,
     validators_to_keep,
     vary_of,
@@ -632,9 +633,11 @@ class _Download:
     """What one dataset GET brought.
 
     ``not_modified``: a 304 identifying the validators the request was
-    conditional on; nothing was written. Otherwise the zip was: ``etag``
-    is its strong ETag, if it carried exactly one, and ``validators`` what
-    the response offers to keep (see :func:`_to_keep`).
+    conditional on; nothing was written, and ``validators`` are those
+    validators as the 304 updates them (see :func:`_revalidated`).
+    Otherwise the zip was: ``etag`` is its strong ETag, if it carried
+    exactly one, and ``validators`` what the response offers to keep (see
+    :func:`_to_keep`).
     """
 
     not_modified: bool = False
@@ -646,7 +649,13 @@ class _NotModifiedError(Exception):
     """The dataset the handle serves is current: a 304 to its validators.
 
     A signal between the acquisition and a refresh, never raised to callers.
+    ``validators``: the served index's, as the 304 updates them.
     """
+
+    def __init__(self, validators: DatasetValidators | None) -> None:
+        """Carry the updated validators to the refresh."""
+        super().__init__()
+        self.validators = validators
 
 
 class _UnselectedError(Exception):
@@ -694,17 +703,47 @@ def _predicted(
 
 
 def _sendable(
-    kept: DatasetValidators,
-    url_sha256: str,
-    predicted: Mapping[str, Sequence[str]] | None,
+    kept: DatasetValidators, predicted: Mapping[str, Sequence[str]] | None
 ) -> bool:
-    """Whether ``kept`` may make this request conditional (RFC 9111 4.1, 4.3.1).
+    """Whether ``kept`` may make a request with fields ``predicted`` conditional.
 
-    Only for the URL they were kept for, by a request whose fields named
-    by their Vary are the same (``predicted``, see :func:`predicted_fields`).
+    Only when the fields their Vary names are the same as when they were
+    kept (RFC 9111 section 4.1; see :func:`predicted_fields`). Whether they
+    belong to the URL is checked before (see
+    :meth:`TransitFeedHandle._revalidation`).
     """
-    return kept.url_sha256 == url_sha256 and kept.request_sha256 == request_sha256(
-        kept.vary, predicted
+    return kept.request_sha256 == request_sha256(kept.vary, predicted)
+
+
+def _revalidated(
+    kept: DatasetValidators,
+    headers: Mapping[str, str],
+    received_at: datetime,
+    predicted: Mapping[str, Sequence[str]] | None,
+) -> DatasetValidators | None:
+    """Return ``kept`` as a 304 that identified them updates them.
+
+    The 304's fields replace the stored response's (RFC 9111 section
+    4.3.4): an ETag, Last-Modified or Vary it restates replaces the kept
+    one, re-keyed over the fields of the request it answered
+    (``predicted``); what it doesn't restate stays. None when it forbids
+    reuse (``no-store``, ``Vary: *``), or its Vary names fields that
+    can't be known.
+    """
+    fields = header_fields(headers)
+    if reuse_forbidden(fields):
+        return None
+    offered = validators_to_keep(fields, received_at)
+    vary = vary_of(fields) if "vary" in fields else kept.vary
+    key = request_sha256(vary, predicted)
+    if key is None:
+        return None
+    return DatasetValidators(
+        (offered.etag if offered is not None else None) or kept.etag,
+        (offered.last_modified if offered is not None else None) or kept.last_modified,
+        kept.url_sha256,
+        vary,
+        key,
     )
 
 
@@ -3044,7 +3083,7 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
-        kept_id, validators = await cls._revalidation(client, source, db_path, held)
+        kept_id, validators = await cls._revalidation(source, db_path, held)
         # The handle closed while its catalog record, HEAD or cache was
         # read: nothing is downloaded (converted like a stopped build).
         _stop_if(stopped)
@@ -3074,8 +3113,11 @@ class TransitFeedHandle:
             _stop_if(stopped)
             if download.not_modified:
                 if kept_id is None or db_path is None or held is None:
-                    raise _NotModifiedError  # the served index's own validators
-                cached = await cls._open_cached(db_path, kept_id, held)
+                    # The served index's own validators.
+                    raise _NotModifiedError(download.validators)
+                cached = await cls._open_cached(
+                    db_path, kept_id, held, keep=download.validators
+                )
                 if cached is not None:
                     return cached
                 # The kept copy went (purged, damaged, replaced) since its
@@ -3127,34 +3169,28 @@ class TransitFeedHandle:
 
     @staticmethod
     async def _revalidation(
-        client: MobilityFeedsClient,
-        source: _StaticSource,
-        db_path: Path | None,
-        held: Ticket | None,
+        source: _StaticSource, db_path: Path | None, held: Ticket | None
     ) -> tuple[str | None, DatasetValidators | None]:
-        """Return the validators a dataset GET is conditional on, and their dataset.
+        """Return the validators a dataset GET may be conditional on, and their dataset.
 
         A refresh's are the served index's (``source.revalidate``; no id:
-        a 304 means the handle is current). When it has none that may be
-        sent, and for an open, a direct source with a cache uses the cached
-        index's, read under the feed directory's ticket (a 304 then opens
-        that index, whichever dataset it holds). Either only when
-        :func:`_sendable`: kept for ``source.url`` itself, by a request
-        whose fields their Vary names were the same. (None, None): ask
-        unconditionally.
+        a 304 means the handle is current). When it keeps none for
+        ``source.url``, and for an open, a direct source with a cache uses
+        the cached index's, read under the feed directory's ticket (a 304
+        then opens that index, whichever dataset it holds). Either only
+        when kept for ``source.url`` itself. Whether the request may carry
+        them is decided as it is sent (see :meth:`_get_dataset`). (None,
+        None): ask unconditionally.
         """
         url_sha256 = _url_sha256(source.url)
-        predicted = _predicted(client, source)
-        if source.revalidate is not None and _sendable(
-            source.revalidate, url_sha256, predicted
-        ):
+        if source.revalidate is not None and source.revalidate.url_sha256 == url_sha256:
             return None, source.revalidate
         if not source.direct or db_path is None or held is None:
             return None, None
         stored = await asyncio.to_thread(
             run, held, partial(StaticIndex.stored_dataset, db_path)
         )
-        if stored is None or not _sendable(stored[1], url_sha256, predicted):
+        if stored is None or stored[1].url_sha256 != url_sha256:
             return None, None
         return stored
 
@@ -3238,8 +3274,10 @@ class TransitFeedHandle:
 
         Only a 200 or 203 carries the dataset: a 204, a 206 nobody asked
         for, a 3xx left unfollowed raise :class:`SourceConnectionError`, as
-        does a 304 to an unconditional request. A 304 identifying
-        ``validators`` is ``not_modified``; any other 304 raises
+        does a 304 to an unconditional request. ``validators`` go with the
+        request only when :func:`_sendable` for the fields predicted for it,
+        just before it is sent. A 304 identifying them is ``not_modified``
+        (with them updated by its fields); any other 304 raises
         :class:`_UnselectedError`. Validators are kept only from a response
         that came straight from ``source.url``: they belong to the URL that
         answered (RFC 9111 section 4.3.1); and with the digest of the
@@ -3257,8 +3295,14 @@ class TransitFeedHandle:
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
         # The fields this request carries, before any reply sets a cookie:
-        # the ones a Vary names key the validators kept from it.
+        # the ones a Vary names decide whether ``validators`` may go with
+        # it, and key the validators kept from its answer.
         predicted = _predicted(client, source)
+        sent = (
+            validators
+            if validators is not None and _sendable(validators, predicted)
+            else None
+        )
         async with get_withholding(
             session,
             source.url,
@@ -3267,23 +3311,24 @@ class TransitFeedHandle:
             total=None,
             secret=None,
             sock_read=client.timeout_seconds,
-            conditional=(
-                None if validators is None else _as_http(validators).request_headers()
-            ),
+            conditional=None if sent is None else _as_http(sent).request_headers(),
         ) as (resp, history, _carried):
             received_at = datetime.now(UTC)
             if resp.status == HTTPStatus.NOT_MODIFIED:
-                if validators is None:
+                if sent is None:
                     raise SourceConnectionError(
                         "Dataset URL answered 304 to an unconditional request",
                         status=resp.status,
                         url=shown,
                     )
                 if history or not revalidates(
-                    _as_http(validators), header_fields(resp.headers), received_at
+                    _as_http(sent), header_fields(resp.headers), received_at
                 ):
                     raise _UnselectedError
-                return _Download(not_modified=True)
+                return _Download(
+                    not_modified=True,
+                    validators=_revalidated(sent, resp.headers, received_at, predicted),
+                )
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -5318,7 +5363,8 @@ class TransitFeedHandle:
             loaded = await self._ensure_index_from_source(
                 self._client, source, closing=self._closing
             )
-        except _NotModifiedError:
+        except _NotModifiedError as current:
+            await self._keep_served_validators(current.validators)
             return False
         if loaded.index.dataset_id == self._index.dataset_id:
             # The same dataset again: what this response offered is what
@@ -5327,6 +5373,35 @@ class TransitFeedHandle:
             await asyncio.to_thread(loaded.index.close)
             return False
         return await self._swap_index(loaded)
+
+    async def _keep_served_validators(
+        self, validators: DatasetValidators | None
+    ) -> None:
+        """Keep what a 304 made of the served index's validators.
+
+        On the handle, and in its cached index file when it still holds the
+        served dataset: best effort, under the feed directory's ticket, as
+        a cached open keeps them (see :func:`_open_loaded`); a purge
+        meanwhile leaves nothing to keep them in.
+        """
+        self._index.validators = validators
+        root = self._client.cache_dir
+        if root is None:
+            return
+        feed_dir = root / self._feed_key
+        held = await asyncio.to_thread(ticket, root, feed_dir)
+        with suppress(DirectoryPurgedError):
+            await asyncio.to_thread(
+                run,
+                held,
+                partial(
+                    StaticIndex.replace_validators,
+                    feed_dir / STATIC_DB_FILENAME,
+                    self._index.dataset_id,
+                    validators,
+                    busy_timeout_ms=_BEST_EFFORT_BUSY_MS,
+                ),
+            )
 
     async def _swap_index(
         self, loaded: _Loaded, static_feed: GtfsFeed | None = None

@@ -1576,6 +1576,34 @@ def _validators_from(meta: Mapping[str, object]) -> DatasetValidators | None:
     return DatasetValidators(etag, last_modified, url_sha256, vary, request_sha256)
 
 
+def _write_validators(
+    conn: sqlite3.Connection,
+    validators: DatasetValidators | None,
+    busy_timeout_ms: int | None,
+) -> None:
+    """Replace the validators ``conn``'s index keeps, committed at once.
+
+    ``busy_timeout_ms`` replaces the connection's wait for another
+    connection's lock for this write only.
+    """
+    previous: int | None = None
+    if busy_timeout_ms is not None:
+        (previous,) = conn.execute("PRAGMA busy_timeout").fetchone()
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)", _VALIDATOR_KEYS
+            )
+            conn.executemany(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                _validator_rows(validators),
+            )
+    finally:
+        if previous is not None:
+            conn.execute(f"PRAGMA busy_timeout = {previous}")
+
+
 class StaticIndex:
     """Read interface over the built SQLite database."""
 
@@ -1825,23 +1853,42 @@ class StaticIndex:
         need not wait out every reader of a shared index. Call it on the
         thread that holds the index, before it is shared.
         """
-        previous: int | None = None
-        if busy_timeout_ms is not None:
-            (previous,) = self._conn.execute("PRAGMA busy_timeout").fetchone()
-            self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-        try:
-            with self._conn:
-                self._conn.execute(
-                    "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)", _VALIDATOR_KEYS
-                )
-                self._conn.executemany(
-                    "INSERT INTO meta (key, value) VALUES (?, ?)",
-                    _validator_rows(validators),
-                )
-        finally:
-            if previous is not None:
-                self._conn.execute(f"PRAGMA busy_timeout = {previous}")
+        _write_validators(self._conn, validators, busy_timeout_ms)
         self.validators = validators
+
+    @staticmethod
+    def replace_validators(
+        db_path: Path,
+        dataset_id: str,
+        validators: DatasetValidators | None,
+        *,
+        busy_timeout_ms: int | None = None,
+    ) -> bool:
+        """Keep ``validators`` in the index at ``db_path`` if it holds ``dataset_id``.
+
+        As :meth:`store_validators` does, through a connection of its own,
+        for an index another connection serves. Best effort: False when
+        there is no such index there, or it can't be written (see
+        :meth:`store_validators`); never raises for the file.
+        """
+        try:
+            conn = sqlite3.connect(
+                f"{_file_uri(str(db_path))}?mode=rw", uri=True, check_same_thread=False
+            )
+        except _CACHE_DAMAGE:
+            return False
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+            if meta.get("dataset_id") != dataset_id or meta.get(
+                "schema_version"
+            ) != str(SCHEMA_VERSION):
+                return False
+            _write_validators(conn, validators, busy_timeout_ms)
+        except _CACHE_DAMAGE:
+            return False
+        finally:
+            conn.close()
+        return True
 
     @staticmethod
     def _intact(conn: sqlite3.Connection) -> bool:
