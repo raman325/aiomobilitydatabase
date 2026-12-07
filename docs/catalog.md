@@ -16,7 +16,8 @@ brief (`reliability_seal`) and whether it is `seasonal`;
 related links.
 
 `get_gtfs_feeds_in(zone)` and `get_gbfs_feeds_in(zone)` take a `Circle`
-(from `aiomobilitydatabase.feeds`, which needs no extra) and return the
+(`from aiomobilitydatabase import Circle`; the same class as
+`aiomobilitydatabase.feeds.Circle`) and return the
 feeds whose bounding box meets it: tested exactly against the circle, so a
 box that only meets the circle's bounding boxes is out, and one holding the
 whole circle is in. Nearest first, by the great-circle distance from the
