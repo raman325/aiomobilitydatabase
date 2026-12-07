@@ -783,6 +783,32 @@ async def test_entity_types_match_any(filtered: PublicCatalog) -> None:
     ) == ["mdb-5", "mdb-6"]
 
 
+async def test_an_empty_entity_types_lists_nothing_without_reading_the_export(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    """As the catalog client: an empty filter matches nothing, and the
+    answer needs no export (as the client's needs no request)."""
+    serve(mock_api, body=FILTER_BODY, headers={"Cache-Control": "max-age=3600"})
+    assert await public.get_gtfs_rt_feeds(entity_types=[]) == []
+    assert await public.get_gtfs_rt_feeds(entity_types=[], provider="x") == []
+    assert mock_api.requests == []
+
+
+async def test_an_empty_entity_types_still_checks_the_other_arguments(
+    mock_api: MockApi, public: PublicCatalog
+) -> None:
+    with pytest.raises(ValueError, match="limit"):
+        await public.get_gtfs_rt_feeds(entity_types=[], limit=-1)
+    assert mock_api.requests == []
+
+
+async def test_a_none_entity_types_is_no_filter(filtered: PublicCatalog) -> None:
+    assert await ids(filtered.get_gtfs_rt_feeds(entity_types=None)) == [
+        "mdb-5",
+        "mdb-6",
+    ]
+
+
 async def test_bounding_filters_default_to_completely_enclosed(
     filtered: PublicCatalog,
 ) -> None:

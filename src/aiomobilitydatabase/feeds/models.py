@@ -382,7 +382,9 @@ class ArrivalsQuery:
     default, is no filter. An empty sequence, in any of the three, matches
     nothing: the board is empty, answered
     without a read, and leaves the other boards of its batch as they
-    would be without it. ``headsigns``
+    would be without it. That is the library's one rule for id/name
+    filters, the catalog clients' list filters included (see
+    ``docs/behavior.md``). ``headsigns``
     matches the headsign shown at the stop -- the stop_time's
     ``stop_headsign`` where set, else the trip's headsign; the same values
     :meth:`TransitFeedHandle.get_headsigns_serving` offers -- so a realtime-only

@@ -11,7 +11,7 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http import HTTPStatus
@@ -426,15 +426,31 @@ def encode_params(params: dict[str, Any]) -> dict[str, str | tuple[str, ...]]:
     Booleans become "true"/"false", enums use their value, datetimes use ISO
     format, and lists/tuples are comma-joined (the API's convention for
     multi-value filters) -- except a :class:`_Repeated` one, encoded item by
-    item for the request to send repeated. An empty list or tuple means "no
-    filter" and is dropped just like None, rather than encoding to an
-    empty-string param.
+    item for the request to send repeated. An empty list or tuple has no
+    wire form (it would encode to an empty-string param) and is dropped just
+    like None; a method answers an empty list filter itself before encoding
+    (see :func:`_asks_nothing`), so none reaches this as a filter.
     """
     return {
         key: _encode_value(value)
         for key, value in params.items()
         if value is not None and not (isinstance(value, list | tuple) and not value)
     }
+
+
+def _asks_nothing(params: dict[str, Any], *filters: Sequence[Any] | None) -> bool:
+    """Whether one of a call's list filters is empty, so it matches nothing.
+
+    The library's filter rule (see ``docs/behavior.md``): a filter's None is
+    no filter, and an empty sequence matches nothing -- where the API reads
+    an empty list as no filter. A method answers such a call empty, with no
+    request. ``params`` are encoded first all the same, so a bad value
+    beside the empty filter is still the caller's error.
+    """
+    if all(given is None or given for given in filters):
+        return False
+    encode_params(params)
+    return True
 
 
 def _ranges(box: BoundingBox) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -509,6 +525,20 @@ def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> 
             if versions != (kept.versions or ()):
                 replaced = dataclasses.replace(kept, versions=versions)
                 found[key] = cast("FeedT", replaced)
+
+
+def _without_notices(reports: GtfsFeedValidationReports) -> GtfsFeedValidationReports:
+    """Return the reports with every notice dropped, for an empty ``severities``.
+
+    The counts, and every other field, are left as the API gave them.
+    """
+    return dataclasses.replace(
+        reports,
+        items=tuple(dataclasses.replace(item, notices=()) for item in reports.items),
+        latest=None
+        if reports.latest is None
+        else dataclasses.replace(reports.latest, notices=()),
+    )
 
 
 # Pages in a row adding no row that end a paging run as a loop (see _Paging).
@@ -884,22 +914,25 @@ class MobilityDatabaseClient:
         municipality: str | None = None,
         is_official: bool | None = None,
     ) -> list[GtfsRtFeed]:
-        """Get GTFS Realtime feeds."""
-        data = await self._request(
-            "GET",
-            "/v1/gtfs_rt_feeds",
-            params={
-                "limit": limit,
-                "offset": offset,
-                "provider": provider,
-                "producer_url": producer_url,
-                "entity_types": entity_types,
-                "country_code": country_code,
-                "subdivision_name": subdivision_name,
-                "municipality": municipality,
-                "is_official": is_official,
-            },
-        )
+        """Get GTFS Realtime feeds.
+
+        An empty ``entity_types`` matches no feed: ``[]``, with no request
+        (the filter rule; the API would read it as no filter).
+        """
+        params: dict[str, Any] = {
+            "limit": limit,
+            "offset": offset,
+            "provider": provider,
+            "producer_url": producer_url,
+            "entity_types": entity_types,
+            "country_code": country_code,
+            "subdivision_name": subdivision_name,
+            "municipality": municipality,
+            "is_official": is_official,
+        }
+        if _asks_nothing(params, entity_types):
+            return []
+        data = await self._request("GET", "/v1/gtfs_rt_feeds", params=params)
         return _many(GtfsRtFeed, data)
 
     @_typed
@@ -1089,7 +1122,10 @@ class MobilityDatabaseClient:
         """Get a GTFS feed's validation report history, newest first.
 
         ``severities`` limits each report's ``notices`` to those severities;
-        the counts are unaffected.
+        the counts are unaffected. It narrows the notices, not the reports:
+        an empty one matches no notice (the filter rule), so the reports
+        are still asked for, with no severity filter, and come back with
+        no notices and the API's counts.
         """
         data = await self._request(
             "GET",
@@ -1104,7 +1140,10 @@ class MobilityDatabaseClient:
                 "offset": offset,
             },
         )
-        return _one(GtfsFeedValidationReports, data)
+        reports = _one(GtfsFeedValidationReports, data)
+        if severities is not None and not severities:
+            return _without_notices(reports)
+        return reports
 
     @_typed
     async def get_dataset_gtfs(self, dataset_id: str) -> GtfsDataset:
@@ -1132,26 +1171,33 @@ class MobilityDatabaseClient:
         license_is_spdx: bool | None = None,
         license_tags: list[str] | None = None,
     ) -> SearchResults:
-        """Full-text search for feeds by name, location, and provider."""
-        data = await self._request(
-            "GET",
-            "/v1/search",
-            params={
-                "search_query": search_query,
-                "limit": limit,
-                "offset": offset,
-                "status": statuses,
-                "feed_id": feed_id,
-                "data_type": data_types,
-                "is_official": is_official,
-                "has_seal": has_seal,
-                "version": version,
-                "feature": features,
-                "license_ids": license_ids,
-                "license_is_spdx": license_is_spdx,
-                "license_tags": license_tags,
-            },
-        )
+        """Full-text search for feeds by name, location, and provider.
+
+        An empty ``statuses``, ``data_types``, ``features``,
+        ``license_ids`` or ``license_tags`` matches no feed: a total of 0
+        and no results, with no request (the filter rule; the API would
+        read it as no filter).
+        """
+        params: dict[str, Any] = {
+            "search_query": search_query,
+            "limit": limit,
+            "offset": offset,
+            "status": statuses,
+            "feed_id": feed_id,
+            "data_type": data_types,
+            "is_official": is_official,
+            "has_seal": has_seal,
+            "version": version,
+            "feature": features,
+            "license_ids": license_ids,
+            "license_is_spdx": license_is_spdx,
+            "license_tags": license_tags,
+        }
+        if _asks_nothing(
+            params, statuses, data_types, features, license_ids, license_tags
+        ):
+            return SearchResults(total=0, results=())
+        data = await self._request("GET", "/v1/search", params=params)
         return _one(SearchResults, data)
 
     @_typed

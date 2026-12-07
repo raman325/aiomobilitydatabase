@@ -277,8 +277,9 @@ def test_encode_params_output_laws(params: dict[str, Any]) -> None:
 
 def test_encode_params_keeps_empty_string_but_drops_empty_container() -> None:
     """The deliberate asymmetry in encode_params' docstring: an empty list
-    means "no filter" and vanishes, while "" is a real (if odd) filter value
-    and survives as an empty-string param.
+    has no wire form and vanishes (a method answers an empty list filter
+    before encoding: the filter rule), while "" is a real (if odd) filter
+    value and survives as an empty-string param.
     """
     assert encode_params({"provider": "", "features": []}) == {"provider": ""}
 

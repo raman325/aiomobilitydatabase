@@ -30,16 +30,28 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   route/headsign filters cost one round trip instead of one each. Each query's
   filters apply *before* its `limit`, and `limit` caps that board as a whole
   rather than per GTFS stop — so a narrow filter can never come back empty
-  because busier routes used up the limit. **One rule for every id/name
-  filter**: an empty sequence matches nothing. A board's `stop_ids` is
-  required (`None` is a `TypeError`); for the optional filters --
-  `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and
-  `route_ids`, and the GTFS-Flex methods' `route_ids` -- `None` is no
-  filter. A board that matches nothing, or asks for no row (`limit=0`),
-  is `[]`, answered with no read and no request, and it neither widens nor narrows the other boards in
-  its batch. A `grace` window (default one hour)
+  because busier routes used up the limit. A board that matches nothing
+  (see the filter rule below), or asks for no row (`limit=0`), is `[]`,
+  answered with no read and no request, and it neither widens nor narrows
+  the other boards in its batch. A `grace` window (default one hour)
   keeps a delayed trip listed past its scheduled time until its prediction
   passes, while a schedule-only departure still drops at its scheduled time.
+- **One rule for every id/name filter, library-wide**: `None` is no filter,
+  and an empty sequence matches nothing -- answered empty with no read and
+  no request, never widened to "everything". It holds on the transit
+  handle and on both catalog clients alike. On the handle, a board's
+  `stop_ids` is required (`None` is a `TypeError`); the optional filters
+  are `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and
+  `route_ids`, and the GTFS-Flex methods' `route_ids`. On
+  `MobilityDatabaseClient`, `get_gtfs_rt_feeds()`' `entity_types` and
+  `search_feeds()`' `statuses`, `data_types`, `features`, `license_ids`
+  and `license_tags` follow it, though the API reads an empty list as no
+  filter: an empty one is `[]` or an empty `SearchResults` (total 0) with
+  no request. `public_catalog.get_gtfs_rt_feeds()` gives the same answer
+  for the same arguments, without reading the export.
+  `get_gtfs_feed_validation_reports()`' `severities` narrows each report's
+  notices, not the reports, so an empty one still asks for the reports and
+  keeps no notice of any (see [Catalog client](catalog.md)).
 - **One time window everywhere, open-ended by default**: every dated query
   takes `start` (default now), `end` and a limit. With `end=None` a board
   fills to its limit however far ahead the departures are — overnight,

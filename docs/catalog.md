@@ -9,6 +9,21 @@ each dataset's service coverage (`get_gtfs_feed_continuous_coverage()`), and
 validation report history (`get_gtfs_feed_validation_reports()`, whose
 `severities` filter narrows each report's notices).
 
+List filters follow the library's one filter rule, stated in
+[How it works](behavior.md) and on `aiomobilitydatabase.feeds.ArrivalsQuery`:
+`None` is no filter, and an empty list matches nothing. An empty
+`entity_types` (`get_gtfs_rt_feeds`) returns `[]`, and an empty `statuses`,
+`data_types`, `features`, `license_ids` or `license_tags` (`search_feeds`)
+returns a `SearchResults` with a total of 0 and no results, both without a
+request -- where the API reads an empty list as no filter. The other
+arguments are still checked, so a bad value beside an empty filter raises
+as it would otherwise. `severities` narrows each report's notices rather
+than the reports, so an empty one still requests the reports (with no
+severity filter) and returns them with no notices and the API's counts.
+`dataset_latitudes` and `dataset_longitudes` are coordinate ranges, not
+lists to match, and `get_gtfs_feeds_in`/`get_gbfs_feeds_in` take no list
+filter.
+
 A `GtfsFeed` and a search result carry the feed's Seal of Reliability in
 brief (`reliability_seal`) and whether it is `seasonal`;
 `search_feeds(has_seal=True)` filters on the seal. As in the API, a

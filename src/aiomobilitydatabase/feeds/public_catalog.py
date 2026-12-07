@@ -136,6 +136,10 @@ class PublicCatalog:
       1000 GTFS Realtime, 500 GBFS feeds) or below 0, or a negative
       ``offset``, raises ValueError before any request, where the API
       answers 422.
+    - An empty ``entity_types`` matches no feed, as on the catalog client
+      (the library's filter rule; see :class:`~.models.ArrivalsQuery`),
+      where the API reads it as no filter: ``[]``, without reading the
+      export, once the other arguments are checked. None is no filter.
 
     As the API, ``get_gtfs_rt_feeds`` leaves out a feed without entity
     types (its query inner-joins them; a type this library doesn't know
@@ -697,7 +701,9 @@ class PublicCatalog:
     ) -> list[PublicGtfsRtFeed]:
         """Get GTFS Realtime feeds.
 
-        Filters as :meth:`MobilityDatabaseClient.get_gtfs_rt_feeds`.
+        Filters as :meth:`MobilityDatabaseClient.get_gtfs_rt_feeds`: an
+        empty ``entity_types`` matches no feed, ``[]`` without reading the
+        export (the other arguments are checked first).
         """
         query = _Query.of(
             limit=limit,
@@ -709,6 +715,8 @@ class PublicCatalog:
             is_official=is_official,
             trimmed=True,
         )
+        if query.matches_nothing:
+            return []
         # The API's list inner-joins the entity types: a feed without any
         # isn't listed, though get_gtfs_rt_feed returns it.
         rows = await self._rows()
@@ -1169,6 +1177,9 @@ class _Query:
         ``zero_is_no_limit``: a ``limit`` of 0 returns every feed (the API's
         GBFS list applies a limit only when it is truthy), where otherwise
         it returns none (SQL's ``LIMIT 0``).
+        ``entity_types`` follows the library's filter rule, as the catalog
+        client does, not the API: None is no filter, an empty one matches
+        no feed (see :attr:`matches_nothing`), where the API drops it.
         """
         if limit is None:
             limit = max_limit
@@ -1201,8 +1212,17 @@ class _Query:
             box=box,
             method=method or BoundingFilterMethod.COMPLETELY_ENCLOSED,
             is_official=is_official,
-            entity_types=frozenset(entity_types) if entity_types else None,
+            entity_types=None if entity_types is None else frozenset(entity_types),
         )
+
+    @property
+    def matches_nothing(self) -> bool:
+        """Whether no feed can pass: an empty ``entity_types`` was given.
+
+        The call is then ``[]`` without reading the export, as the catalog
+        client's is without a request.
+        """
+        return self.entity_types == frozenset()
 
     def _keeps(self, feed: PublicFeed) -> bool:
         if not (
@@ -1225,7 +1245,7 @@ class _Query:
         return self.is_official is None or (official is True) is self.is_official
 
     def _typed_as(self, entity_types: tuple[EntityType, ...]) -> bool:
-        """Whether the feed has any of the asked entity types."""
+        """Whether the feed has any of the asked entity types (of none: no)."""
         return self.entity_types is None or not self.entity_types.isdisjoint(
             entity_types
         )

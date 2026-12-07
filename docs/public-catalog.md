@@ -107,6 +107,12 @@ Filters are the API's, with these differences:
 - **Paging**: `limit` defaults to, and is at most, 2500 (GTFS), 1000 (GTFS
   Realtime) or 500 (GBFS); out of range, or a negative `offset`, raises
   `ValueError` where the API answers 422.
+- **Empty list filters**: an empty `entity_types` matches no feed, as on
+  the catalog client (the library's filter rule; see
+  [How it works](behavior.md) and `ArrivalsQuery`), where the API reads it
+  as no filter: `[]`, without reading the export. `None` is no filter. The
+  other arguments are checked first, so a `limit` out of range still
+  raises.
 
 As in the API, `get_gbfs_feeds(limit=0)` returns every system (the GTFS lists
 return none), and `get_gtfs_rt_feeds` leaves out a feed without entity types,
