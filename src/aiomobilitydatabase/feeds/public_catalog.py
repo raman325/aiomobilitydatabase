@@ -24,8 +24,14 @@ from ..client import _require_id, _typed
 from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
-from ._cache_dirs import EXPORT_DIR, DirectoryPurgedError, Ticket, run, ticket
-from ._cache_dirs import replace_file as _replace
+from ._cache_dirs import (
+    EXPORT_DIR,
+    DirectoryPurgedError,
+    Ticket,
+    replace_file,
+    run,
+    ticket,
+)
 from ._catalog_csv import (
     CatalogFormatError,
     CatalogRows,
@@ -800,8 +806,8 @@ def _write_copy(
 
     def write() -> Path:
         body.parent.mkdir(parents=True, exist_ok=True)
-        _replace(body, raw)
-        _replace(meta_path, json.dumps(meta).encode())
+        replace_file(body, raw)
+        replace_file(meta_path, json.dumps(meta).encode())
         return body
 
     return run(held, write)
@@ -826,7 +832,7 @@ def _write_fields(body: Path, meta: dict[str, object], digest: str) -> None:
         if _copy_digest(meta_path) != digest:
             return
         try:
-            _replace(meta_path, json.dumps(meta).encode())
+            replace_file(meta_path, json.dumps(meta).encode())
         except OSError:
             meta_path.unlink(missing_ok=True)
             raise

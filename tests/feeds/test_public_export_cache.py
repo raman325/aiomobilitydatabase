@@ -874,7 +874,7 @@ async def test_a_purge_while_the_copy_is_written_leaves_no_copy(
     url = mock_api.url(CSV_PATH)
     _serve_export(mock_api)
     purger: list[threading.Thread] = []
-    replace = public_catalog._replace
+    replace = public_catalog.replace_file
 
     def purge_midway(path: Path, data: bytes) -> None:
         replace(path, data)
@@ -892,7 +892,7 @@ async def test_a_purge_while_the_copy_is_written_leaves_no_copy(
                 lambda: _cache_dirs._state(root).purges > 0, timeout=10
             )
 
-    monkeypatch.setattr(public_catalog, "_replace", purge_midway)
+    monkeypatch.setattr(public_catalog, "replace_file", purge_midway)
     async with MobilityFeedsClient(
         public_catalog_url=url, cache_dir=tmp_path
     ) as client:
@@ -935,7 +935,7 @@ def test_a_failed_replace_leaves_no_scratch_file(tmp_path: Path) -> None:
     target = tmp_path / "copy.csv"
     target.mkdir()  # a directory where the file goes: the rename fails
     with pytest.raises(OSError):
-        public_catalog._replace(target, b"data")
+        public_catalog.replace_file(target, b"data")
     assert [path.name for path in tmp_path.iterdir()] == ["copy.csv"]
 
 
@@ -1100,7 +1100,9 @@ async def test_a_fresh_lookup_rewrites_nothing(
     ) as client:
         await client.public_catalog.get_gtfs_feed("mdb-10")
         written: list[Path] = []
-        monkeypatch.setattr(public_catalog, "_replace", lambda p, _d: written.append(p))
+        monkeypatch.setattr(
+            public_catalog, "replace_file", lambda p, _d: written.append(p)
+        )
         await client.public_catalog.get_gtfs_feed("mdb-10")
         assert written == []
 
@@ -1122,7 +1124,7 @@ async def test_a_failed_rewrite_drops_the_copy_s_fields(
         def refuse(path: Path, data: bytes) -> None:
             raise OSError("disk full")
 
-        monkeypatch.setattr(public_catalog, "_replace", refuse)
+        monkeypatch.setattr(public_catalog, "replace_file", refuse)
         rewrites: list[Path] = []
         write_fields = public_catalog._write_fields
 
@@ -1187,7 +1189,7 @@ async def test_a_purge_while_the_fields_are_rewritten_leaves_no_copy(
         await catalog.get_gtfs_feed("mdb-10")
         (timer,) = handles  # set for the parse's release, with the copy
         purger: list[threading.Thread] = []
-        replace = public_catalog._replace
+        replace = public_catalog.replace_file
 
         def purge_midway(path: Path, data: bytes) -> None:
             replace(path, data)
@@ -1203,7 +1205,7 @@ async def test_a_purge_while_the_fields_are_rewritten_leaves_no_copy(
                     lambda: _cache_dirs._state(root).purges > 0, timeout=10
                 )
 
-        monkeypatch.setattr(public_catalog, "_replace", purge_midway)
+        monkeypatch.setattr(public_catalog, "replace_file", purge_midway)
         clock.now += 3600
         mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', "Age": "3000"})
         assert (await catalog.get_gtfs_feed("mdb-10")).id == "mdb-10"
@@ -1498,7 +1500,9 @@ async def test_a_fresh_lookup_after_a_rewrite_rewrites_nothing(
         mock_api.get(CSV_PATH, status=304, headers={"ETag": '"e1"', "Age": "60"})
         await catalog.get_gtfs_feed("mdb-10")  # rewrites the fields
         written: list[Path] = []
-        monkeypatch.setattr(public_catalog, "_replace", lambda p, _d: written.append(p))
+        monkeypatch.setattr(
+            public_catalog, "replace_file", lambda p, _d: written.append(p)
+        )
         await catalog.get_gtfs_feed("mdb-10")  # fresh: the same fields
         assert written == []
 

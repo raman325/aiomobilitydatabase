@@ -32,8 +32,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .._json import loads as json_loads
 from ._booking import booking_window
-from ._cache_dirs import replace_file
 from ._numbers import ascii_number, exact_number
+from ._static_validators import DatasetValidators
 from .exceptions import FeedParseError
 from .geo import polygon_is_valid
 from .models import (
@@ -1514,118 +1514,6 @@ def _scratch_path(db_target: str) -> str:
     return path
 
 
-@dataclass(frozen=True)
-class DatasetValidators:
-    """The HTTP validators of the response that delivered a dataset.
-
-    ``etag`` and ``last_modified`` as pinned at receipt (see
-    :func:`._freshness.validators_to_keep`); ``url_sha256`` is the sha256
-    hex digest of the URL that was asked -- the URL itself can carry a
-    key, and the cache is no place for one. ``vary`` names the
-    request fields the response's Vary nominated (lower-cased, sorted),
-    and ``request_sha256`` digests them as that request carried them (see
-    :func:`._freshness.request_sha256`): they may be sent only with a
-    request whose fields digest the same.
-    """
-
-    etag: str | None
-    last_modified: str | None
-    url_sha256: str
-    vary: tuple[str, ...]
-    request_sha256: str
-
-
-# The sidecar's format: a reader refuses any other.
-VALIDATORS_VERSION = 1
-# A sidecar is a few hundred bytes: a longer file is not one.
-_VALIDATORS_MAX_BYTES = 1 << 16
-
-
-def load_validators(path: Path) -> tuple[str, DatasetValidators] | None:
-    """Return the dataset id and validators the sidecar at ``path`` keeps.
-
-    The sidecar is a JSON object beside an index (see
-    :func:`save_validators`). None when there is none, or it can't be read
-    (a directory, a FIFO -- never opened, which would wait for a writer --,
-    a read refused), or it is no record of this version keeping an ETag or
-    a Last-Modified with its URL and request key: total, as
-    :meth:`StaticIndex.open_cached` is. Whether its dataset is the one the
-    index beside it holds is the caller's to check.
-    """
-    try:
-        if not path.is_file():
-            return None
-        with path.open("rb") as file:
-            raw = file.read(_VALIDATORS_MAX_BYTES + 1)
-        if len(raw) > _VALIDATORS_MAX_BYTES:
-            return None
-        record = json_loads(raw)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(record, dict):
-        return None
-    version = record.get("version")
-    dataset_id, etag, last_modified, url_sha256, vary, key = (
-        record.get(name)
-        for name in (
-            "dataset_id",
-            "etag",
-            "last_modified",
-            "url_sha256",
-            "vary",
-            "request_sha256",
-        )
-    )
-    if (
-        # bool is an int, and True == 1: only the integer itself.
-        type(version) is not int
-        or version != VALIDATORS_VERSION
-        or not isinstance(dataset_id, str)
-        or not _absent_or_text(etag)
-        or not _absent_or_text(last_modified)
-        or (etag is None and last_modified is None)
-        or not isinstance(url_sha256, str)
-        or not isinstance(key, str)
-        or not isinstance(vary, list)
-        or not all(isinstance(name, str) for name in vary)
-    ):
-        return None
-    return dataset_id, DatasetValidators(
-        etag, last_modified, url_sha256, tuple(vary), key
-    )
-
-
-def _absent_or_text(value: object) -> bool:
-    """Whether a sidecar's validator is absent (null) or a non-empty string."""
-    return value is None or (isinstance(value, str) and value != "")
-
-
-def save_validators(
-    path: Path, dataset_id: str, validators: DatasetValidators | None
-) -> None:
-    """Keep ``validators`` for ``dataset_id`` in the sidecar at ``path``.
-
-    Replaces any sidecar there atomically (a scratch file beside it, then
-    a rename): a reader finds the old record or the new one, never a part.
-    None removes it: nothing is kept for any dataset. Raises ``OSError``
-    when it can't be written or removed. Call it under the feed
-    directory's ticket.
-    """
-    if validators is None:
-        path.unlink(missing_ok=True)
-        return
-    record = {
-        "version": VALIDATORS_VERSION,
-        "dataset_id": dataset_id,
-        "etag": validators.etag,
-        "last_modified": validators.last_modified,
-        "url_sha256": validators.url_sha256,
-        "vary": list(validators.vary),
-        "request_sha256": validators.request_sha256,
-    }
-    replace_file(path, json.dumps(record).encode())
-
-
 class StaticIndex:
     """Read interface over the built SQLite database."""
 
@@ -1641,7 +1529,7 @@ class StaticIndex:
         self.timezone_name = timezone_name
         # The validators of the response that delivered the dataset, as the
         # acquisition learned them: kept beside the file (see
-        # save_validators), never in it, and never read back from there.
+        # save_validators), never in it, and an open never reads them back.
         self.validators: DatasetValidators | None = None
         self._tz = ZoneInfo(timezone_name)
         self._last_dates: dict[str, date] | None = None

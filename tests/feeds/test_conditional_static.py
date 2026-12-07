@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +32,12 @@ from aiomobilitydatabase.feeds._freshness import (
     revalidates,
     validators_to_keep,
 )
-from aiomobilitydatabase.feeds.static_index import (
+from aiomobilitydatabase.feeds._static_validators import (
     DatasetValidators,
-    StaticIndex,
     load_validators,
     save_validators,
 )
+from aiomobilitydatabase.feeds.static_index import StaticIndex
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _direct_cache_key
 
 from tests.feeds.fixtures import (
@@ -645,38 +646,84 @@ def test_a_sidecar_just_under_the_limit_is_read(tmp_path: Path) -> None:
     assert load_validators(sidecar) is not None
 
 
-def test_no_sidecar_where_the_path_is_no_regular_file(tmp_path: Path) -> None:
+def _without_waiting(read: Any) -> list[object]:
+    """Return what ``read()`` found, failing if it waited for a FIFO's writer.
+
+    The thread turns a hang into a failure; a writer opened after it
+    releases the thread.
+    """
+    found: list[object] = []
+    reader = threading.Thread(target=lambda: found.append(read()), daemon=True)
+    reader.start()
+    reader.join(10)
+    waited = reader.is_alive()
+    if waited:
+        os.close(os.open(read.fifo, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(10)
+    assert not waited
+    return found
+
+
+@pytest.mark.parametrize(("padding", "kept"), [(0, True), (1, False)])
+def test_a_sidecar_read_in_short_chunks_is_judged_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, padding: int, kept: bool
+) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    record = json.dumps(_record()).encode()
+    # Exactly the limit, or one byte past it with a record at its start.
+    sidecar.write_bytes(record + b" " * ((1 << 16) - len(record) + padding))
+    read = os.read
+    with monkeypatch.context() as patched:  # os itself: undone at once
+        patched.setattr(os, "read", lambda fd, n: read(fd, min(n, 1024)))
+        found = load_validators(sidecar)
+    assert (found is not None) is kept
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_no_sidecar_where_the_path_is_no_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checked: bool
+) -> None:
     (tmp_path / "dir").mkdir()
     assert load_validators(tmp_path / "dir") is None
     fifo = tmp_path / "static.validators.json"
     os.mkfifo(fifo)
-    found: list[object] = []
-    # Opening a FIFO blocks until a writer comes: the thread turns a hang
-    # into a failure, and the writer opened after it releases the thread.
-    reader = threading.Thread(
-        target=lambda: found.append(load_validators(fifo)), daemon=True
-    )
-    reader.start()
-    reader.join(10)
-    if reader.is_alive():
-        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
-    assert found == [None]
+    if checked:
+        # As a FIFO swapped in after the path was checked would find it.
+        monkeypatch.setattr(Path, "is_file", lambda _self: True)
+    read = partial(load_validators, fifo)
+    read.fifo = fifo  # type: ignore[attr-defined]
+    assert _without_waiting(read) == [None]
 
 
+def test_no_sidecar_from_a_fifo_holding_a_record(tmp_path: Path) -> None:
+    fifo = tmp_path / "static.validators.json"
+    os.mkfifo(fifo)
+    held = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(writer, json.dumps(_record()).encode())
+        os.close(writer)
+        # The record is there to be read, then the end: a FIFO all the same.
+        assert load_validators(fifo) is None
+    finally:
+        os.close(held)
+
+
+@pytest.mark.parametrize("step", ["open", "fstat", "read"])
 def test_no_sidecar_where_it_cannot_be_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     sidecar = tmp_path / "static.validators.json"
     save_validators(sidecar, "ds", _no_vary("http://x/"))
+    assert load_validators(sidecar) is not None
 
     def refused(*_args: Any, **_kwargs: Any) -> Any:
         raise PermissionError("not readable")
 
-    monkeypatch.setattr(Path, "open", refused)
-    assert load_validators(sidecar) is None
-    monkeypatch.undo()
-    monkeypatch.setattr(Path, "is_file", refused)  # a stat refused too
-    assert load_validators(sidecar) is None
+    with monkeypatch.context() as patched:  # os itself: undone at once
+        patched.setattr(os, step, refused)
+        found = load_validators(sidecar)
+    assert found is None
 
 
 def _refuse(*_args: Any) -> None:
@@ -1035,7 +1082,7 @@ async def test_what_a_request_is_predicted_to_carry() -> None:
         assert predicted_fields(session, url, {}) is None
 
 
-async def test_a_refresh_with_unsendable_served_validators_uses_the_cached_file(
+async def test_a_refresh_with_served_validators_for_another_url_uses_the_cached_file(
     mock_api: MockApi, tmp_path: Path
 ) -> None:
     url = mock_api.url(STATIC_PATH)
@@ -1519,3 +1566,62 @@ async def test_a_304_whose_validators_the_cache_cannot_take_still_updates_the_ha
             assert served.last_modified == MODIFIED
         finally:
             handle.close()
+
+
+async def test_served_validators_the_request_rules_out_fall_back_to_nothing(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            kept = handle._index.validators
+            assert kept is not None
+            # For this URL, but keyed by request fields this request lacks;
+            # the sidecar's are sendable, and must not be sent instead.
+            handle._index.validators = dataclasses.replace(
+                kept, request_sha256="0" * 64
+            )
+            assert load_validators(_sidecar(tmp_path, url)) is not None
+            _serve_zip(mock_api)
+            assert await handle.refresh_static() is False
+        finally:
+            handle.close()
+    _first, again = _gets(mock_api)
+    assert "If-Modified-Since" not in again.headers
+
+
+async def test_a_catalog_source_named_by_its_bytes_keeps_no_validators(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    # A catalog source without a dataset id is named by the zip's sha256:
+    # its unchanged download opens the cached index, and keeps nothing.
+    source = transit._StaticSource(
+        url=mock_api.url(STATIC_PATH),
+        cache_key="mdb-100",
+        dataset_id=None,
+        timezone_name=None,
+        headers=None,
+    )
+    sidecar = tmp_path / "mdb-100" / "static.validators.json"
+    phases: list[set[StaticBuildPhase]] = []
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        for _ in range(2):
+            _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+            events: list[StaticBuildProgress] = []
+            loaded = await TransitFeedHandle._ensure_index_from_source(
+                client, source, events.append
+            )
+            try:
+                assert loaded.index.dataset_id.startswith("sha256:")
+                assert loaded.index.validators is None
+            finally:
+                loaded.index.close()
+            assert not sidecar.exists()
+            phases.append({event.phase for event in events})
+    # Built, then the matching download opened the cached index.
+    assert phases == [
+        {StaticBuildPhase.DOWNLOAD, StaticBuildPhase.INDEX},
+        {StaticBuildPhase.DOWNLOAD},
+    ]

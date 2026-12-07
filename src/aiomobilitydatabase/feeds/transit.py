@@ -54,6 +54,7 @@ from ._freshness import (
 )
 from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
 from ._redirects import get_withholding, network
+from ._static_validators import DatasetValidators, load_validators, save_validators
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
     redact,
@@ -133,7 +134,6 @@ from .static_index import (
     BuildCancelledError,
     DamagedIndexError,
     DatableCall,
-    DatasetValidators,
     ScheduledDeparture,
     ScheduledTrip,
     SlotRun,
@@ -142,9 +142,7 @@ from .static_index import (
     TripInstanceCalls,
     TripSummary,
     gtfs_time_offset,
-    load_validators,
     repetition_trip_id,
-    save_validators,
 )
 
 if TYPE_CHECKING:
@@ -566,7 +564,7 @@ class _Closing:
 
 
 class _Unchanged(Enum):
-    """``keep``'s default: no response offered validators (see :func:`_open_loaded`)."""
+    """``keep``'s default: no response was received (see :func:`_open_loaded`)."""
 
     TOKEN = 0
 
@@ -637,8 +635,9 @@ def _open_loaded(
 
     ``keep``: what a response that matched this index offered to keep
     (None: nothing), see :func:`_keep_validators`. By default no response
-    did: the index revalidates with nothing, and the sidecar is left as
-    it is.
+    was received: the index keeps no validators in memory (a refresh then
+    falls back to the sidecar's, see :meth:`TransitFeedHandle._revalidation`),
+    and the sidecar is left as it is.
     """
     index = StaticIndex.open_cached(db_path, dataset_id)
     if index is None:
@@ -3191,7 +3190,11 @@ class TransitFeedHandle:
                 # What this response offered replaces what was kept beside
                 # the index, None included: those validators no longer stand.
                 cached = await cls._open_cached(
-                    db_path, dataset_id, held, keep=download.validators
+                    db_path,
+                    dataset_id,
+                    held,
+                    # Only a direct source keeps any (see _revalidation).
+                    keep=download.validators if source.direct else None,
                 )
                 if cached is not None:
                     return cached
