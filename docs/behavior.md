@@ -633,7 +633,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   credentials you sent still raises), and returns `realtime_errors`. A `close()` stops
   it: no request goes out once the handle is closed, a request already
   out isn't aborted but its result is neither recorded nor raised, and
-  `realtime_errors` is returned as it stood at the close.
+  `realtime_source_errors` stays as it stood at the close; the layer the
+  close interrupted takes its `realtime_errors` entry from its sources'
+  records (the last that failed, or `None`), so the two always agree, and
+  `realtime_errors` is returned.
   `transit.realtime_source_errors` maps each fetched source's id (for
   direct URLs, the URL) to its last error or `None`, so a failing layer
   can be traced to its source.

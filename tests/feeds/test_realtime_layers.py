@@ -457,3 +457,48 @@ async def test_a_query_sharing_a_fetch_a_close_stopped_raises_as_a_closed_handle
             with pytest.raises(sqlite3.ProgrammingError):
                 await joined
         assert _paths(mock_api, VP_PATH) == 1  # the first query's only
+
+
+async def test_a_close_mid_layer_recomputes_the_layer_from_its_sources(
+    mock_api: MockApi,
+) -> None:
+    """A layer's error recorded by an earlier refresh doesn't outlive its
+    sources': after a close mid-layer, realtime_errors agrees with
+    realtime_source_errors as they stand."""
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(status=500)
+
+    second = "/rt/second.pb"
+    async with MobilityFeedsClient() as client:
+        mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+        mock_api.get(
+            STATIC_PATH, body=build_gtfs_zip_bytes(), content_type="application/zip"
+        )
+        handle = await client.get_transit_feed_from_urls(
+            mock_api.url(STATIC_PATH),
+            trip_updates_urls=[mock_api.url(TU_PATH), mock_api.url(second)],
+            skip_failed_realtime=True,
+        )
+        # The first refresh: the first source fails, the second answers.
+        mock_api.get(TU_PATH, status=500)
+        mock_api.get(second, body=TRIP_UPDATES_T1_DELAYED, content_type=PB)
+        errors = await handle.refresh_realtime()
+        assert isinstance(errors[EntityType.TRIP_UPDATES], SourceConnectionError)
+        # The next: the first source answers; the close lands during the second.
+        mock_api.get(TU_PATH, body=TRIP_UPDATES_T1_DELAYED, content_type=PB)
+        mock_api.get(second, respond=respond)
+        refresh = asyncio.ensure_future(handle.refresh_realtime())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        handle.close()
+        release.set()
+        async with asyncio.timeout(10):
+            errors = await refresh
+        assert set(handle.realtime_source_errors.values()) == {None}
+        assert errors[EntityType.TRIP_UPDATES] is None
+        assert handle.realtime_errors[EntityType.TRIP_UPDATES] is None

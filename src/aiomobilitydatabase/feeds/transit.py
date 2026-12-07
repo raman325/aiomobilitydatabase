@@ -3641,20 +3641,34 @@ class TransitFeedHandle:
         how the key is sent), is not retried for the next entity type.
 
         Once ``closing`` is set (:meth:`refresh_realtime` passes the
-        handle's), the call stops: no further request goes out, and
-        nothing is recorded or raised, a fetch that ends after the close
-        included; a source of the layer that failed before the close is
-        recorded for the layer too, as :attr:`realtime_source_errors`
-        already holds it.
+        handle's), the call stops: no further request goes out, and no
+        source outcome is recorded or raised, a fetch that ends after the
+        close included. The layer's :attr:`realtime_errors` entry is then
+        rebuilt from its sources' :attr:`realtime_source_errors` as they
+        stand -- this call's outcomes before the close, earlier records for
+        the rest -- so the two agree: the last of them that failed, or
+        None.
         """
         messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
 
         def stopped() -> list[gtfs_realtime_pb2.FeedMessage]:
-            # A failure recorded for a source before the close stands for
-            # its layer too, so the two records agree.
-            if error is not None and entity_type in self._realtime_errors:
-                self._realtime_errors[entity_type] = error
+            # The layer's record is rebuilt from its sources' as they stand
+            # -- this call's outcomes before the close, earlier records for
+            # the rest -- so the two agree: an error an earlier call left
+            # for the layer doesn't outlive its source's recovery.
+            if entity_type in self._realtime_errors:
+                failed = [
+                    recorded
+                    for feed in self._rt_feeds_for(entity_type)
+                    if feed.id is not None
+                    and (recorded := self._source_errors.get(feed.id)) is not None
+                ]
+                # The last failure, as a completed call records it; each
+                # layer its own copy (see _detached).
+                self._realtime_errors[entity_type] = (
+                    _detached(failed[-1]) if failed else None
+                )
             return messages
 
         for feed in self._rt_feeds_for(entity_type):
@@ -5585,8 +5599,10 @@ class TransitFeedHandle:
         A :meth:`close` stops it: no request goes out once the handle is
         closed, a request already out ends with its answer or the client's
         timeout (it is not aborted) and is then neither recorded nor
-        raised, and :attr:`realtime_errors` is returned as it stood at the
-        close. Like :meth:`refresh_static`, no library error after the
+        raised. :attr:`realtime_source_errors` stays as it stood at the
+        close, and the interrupted layer's :attr:`realtime_errors` entry is
+        rebuilt from its sources' records so the two agree; that mapping is
+        returned. Like :meth:`refresh_static`, no library error after the
         close reaches the caller.
         """
         memo = _RtMemo()
