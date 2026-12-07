@@ -10,7 +10,7 @@ import math
 import re
 import types
 import typing
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http import HTTPStatus
@@ -459,17 +459,21 @@ def _gather[FeedT: BasicFeed](found: dict[object, FeedT], page: list[FeedT]) -> 
         found.setdefault(feed if feed.id is None else feed.id, feed)
 
 
-def _check_new(seen: set[object], page: Sequence[BasicFeed], kind: str) -> None:
-    """Note a continuing page's feeds, or raise if it adds none.
+def _check_new[FeedT: BasicFeed](
+    pages: list[list[FeedT]], page: list[FeedT], kind: str
+) -> None:
+    """Note a continuing page, or raise if this paging run read it before.
 
-    A page of feeds already read in this paging run would only repeat (a
-    server ignoring ``offset`` answers the first page every time): reading
-    on would never end, so it is an invalid answer.
+    A server ignoring ``offset`` answers the first page every time: reading
+    on would never end, so a page equal to an earlier one, feed for feed,
+    is an invalid answer. A page of feeds read already, but not equal to
+    an earlier page, isn't one: an older deployment counting a system's
+    versions as rows ends a page with the tail of a system the page before
+    began, its other versions.
     """
-    keys = {feed if feed.id is None else feed.id for feed in page}
-    if keys <= seen:
+    if page in pages:
         raise MobilityDatabaseConnectionError(f"API repeated a page of {kind} feeds")
-    seen |= keys
+    pages.append(page)
 
 
 class MobilityDatabaseClient:
@@ -764,8 +768,8 @@ class MobilityDatabaseClient:
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
         request at a time; a feed found more than once is one feed. A full
-        page that adds no feed to those its query has given (a server
-        ignoring ``offset`` repeats its first page) raises
+        page equal to one its query has given already (a server ignoring
+        ``offset`` repeats its first page) raises
         :class:`MobilityDatabaseConnectionError` rather than reading on;
         an error from a page is raised as :meth:`get_gtfs_feeds` raises it.
         """
@@ -777,7 +781,7 @@ class MobilityDatabaseClient:
                 BoundingFilterMethod.COMPLETELY_ENCLOSED,
             ):
                 offset = 0
-                seen: set[object] = set()
+                pages: list[list[GtfsFeed]] = []
                 while True:
                     page = await self.get_gtfs_feeds(
                         limit=_GTFS_FEEDS_MAX_LIMIT,
@@ -790,7 +794,7 @@ class MobilityDatabaseClient:
                     # The GTFS list counts feeds: a short page is the last.
                     if len(page) < _GTFS_FEEDS_MAX_LIMIT:
                         break
-                    _check_new(seen, page, "GTFS")
+                    _check_new(pages, page, "GTFS")
                     offset += _GTFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
 
@@ -886,8 +890,8 @@ class MobilityDatabaseClient:
         page, a hedge for older deployments, which applied ``limit`` to
         rows joined with each system's versions, so a short page need not
         be the last and a system split across two pages is one system. A
-        page that adds no system (a server ignoring ``offset`` repeats its
-        first page) raises :class:`MobilityDatabaseConnectionError` rather
+        page equal to one read already (a server ignoring ``offset``
+        repeats its first page) raises :class:`MobilityDatabaseConnectionError` rather
         than reading on; an error from a page is raised as
         :meth:`get_gbfs_feeds` raises it.
         """
@@ -895,11 +899,11 @@ class MobilityDatabaseClient:
             return []
         found: dict[object, GbfsFeed] = {}
         offset = 0
-        seen: set[object] = set()
+        pages: list[list[GbfsFeed]] = []
         while page := await self.get_gbfs_feeds(
             limit=_GBFS_FEEDS_MAX_LIMIT, offset=offset
         ):
-            _check_new(seen, page, "GBFS")
+            _check_new(pages, page, "GBFS")
             _gather(found, page)
             offset += _GBFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())

@@ -457,8 +457,8 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    """Each page the same full one: a page that adds no feed would only
-    repeat, so the paging stops with an error after the second."""
+    """Each page the same full one: reading on would only repeat it, so
+    the paging stops with an error after the second."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -471,6 +471,49 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
     ):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
     assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_a_repeated_page_without_ids_is_an_error_too(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Feeds without an id compare by value: the repeat is still caught."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    page = [make("feed-1", _box(-1, 1, -1, 1)), make("feed-2", _box(-1, 1, -1, 1))]
+    for feed in page:
+        feed.pop("id")
+    for _ in range(5):
+        mock_api.get(path, payload=page)
+    with pytest.raises(MobilityDatabaseConnectionError):
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2"]
+
+
+async def test_a_split_systems_tail_on_its_own_page_is_read_on(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older deployment applying ``limit`` to systems joined with their
+    versions can end on a page holding only the tail of a system the page
+    before began: feeds read already, but no repeat of a page."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    first, second = (
+        gbfs("gbfs-1", _box(-1, 1, -1, 1)),
+        gbfs("gbfs-2", _box(-1, 1, -1, 1)),
+    )
+    mock_api.get(GBFS_PATH, payload=[first, second])
+    mock_api.get(GBFS_PATH, payload=[second])
+    mock_api.get(GBFS_PATH, payload=[])
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    assert sorted(feed.id for feed in feeds) == ["gbfs-1", "gbfs-2"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == ["0", "2", "4"]
 
 
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
