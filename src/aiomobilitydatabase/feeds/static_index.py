@@ -1513,16 +1513,59 @@ def _scratch_path(db_target: str) -> str:
     return path
 
 
+@dataclass(frozen=True)
+class DatasetValidators:
+    """The HTTP validators of the response that delivered a dataset.
+
+    ``etag`` and ``last_modified`` as pinned at receipt (see
+    :func:`._freshness.validators_to_keep`); ``url_sha256`` is the sha256
+    hex digest of the URL that was asked -- the URL itself can carry a
+    key, and the index file is no place for one.
+    """
+
+    etag: str | None
+    last_modified: str | None
+    url_sha256: str
+
+
+# The meta keys DatasetValidators are kept under (each only when present).
+_VALIDATOR_KEYS = ("http_etag", "http_last_modified", "http_url_sha256")
+
+
+def _validator_rows(validators: DatasetValidators | None) -> list[tuple[str, str]]:
+    """Return the meta rows that keep ``validators`` (none for None)."""
+    if validators is None:
+        return []
+    values = (validators.etag, validators.last_modified, validators.url_sha256)
+    pairs = zip(_VALIDATOR_KEYS, values, strict=True)
+    return [(key, value) for key, value in pairs if value]
+
+
+def _validators_from(meta: Mapping[str, object]) -> DatasetValidators | None:
+    """Return the validators an index's meta keeps; None when it keeps none."""
+    raw_etag, raw_modified, url_sha256 = (meta.get(key) for key in _VALIDATOR_KEYS)
+    etag = raw_etag if isinstance(raw_etag, str) else None
+    last_modified = raw_modified if isinstance(raw_modified, str) else None
+    if not isinstance(url_sha256, str) or (etag is None and last_modified is None):
+        return None
+    return DatasetValidators(etag, last_modified, url_sha256)
+
+
 class StaticIndex:
     """Read interface over the built SQLite database."""
 
     def __init__(
-        self, conn: sqlite3.Connection, dataset_id: str, timezone_name: str
+        self,
+        conn: sqlite3.Connection,
+        dataset_id: str,
+        timezone_name: str,
+        validators: DatasetValidators | None = None,
     ) -> None:
         """Wrap an open connection. Use ``build``/``open_cached`` instead."""
         self._conn = conn
         self.dataset_id = dataset_id
         self.timezone_name = timezone_name
+        self.validators = validators
         self._tz = ZoneInfo(timezone_name)
         self._last_dates: dict[str, date] | None = None
         self._first_dates: dict[str, date] | None = None
@@ -1543,6 +1586,7 @@ class StaticIndex:
         progress: Callable[[int, int | None], None] | None = None,
         *,
         cancelled: Callable[[], bool] | None = None,
+        validators: DatasetValidators | None = None,
     ) -> StaticIndex:
         """Parse the GTFS zip into a fresh database.
 
@@ -1557,7 +1601,8 @@ class StaticIndex:
         ``cancelled``, when given, is asked before the zip is opened, before
         each progress report, before the commit and before the rename; once
         it answers True the build raises :class:`BuildCancelledError`, its
-        scratch file removed and ``db_target`` untouched.
+        scratch file removed and ``db_target`` untouched. ``validators``
+        are kept in the meta (see :meth:`store_validators`).
 
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
@@ -1601,6 +1646,7 @@ class StaticIndex:
                         ("dataset_id", dataset_id),
                         ("schema_version", str(SCHEMA_VERSION)),
                         ("timezone", timezone_name),
+                        *_validator_rows(validators),
                     ],
                 )
                 _stop_if_cancelled(cancelled)
@@ -1616,7 +1662,7 @@ class StaticIndex:
                     Path(build_path).unlink(missing_ok=True)
                 raise
         if in_memory:
-            return cls(conn, dataset_id, timezone_name)
+            return cls(conn, dataset_id, timezone_name, validators)
         conn.close()
         _install(build_path, db_target, cancelled)
         # Reopened by name: a concurrent build of the same target may have
@@ -1638,7 +1684,12 @@ class StaticIndex:
                 and isinstance(meta.get("timezone"), str)
                 and meta.get("schema_version") == str(SCHEMA_VERSION)
             ):
-                return cls(reopened, meta["dataset_id"], meta["timezone"])
+                return cls(
+                    reopened,
+                    meta["dataset_id"],
+                    meta["timezone"],
+                    _validators_from(meta),
+                )
         except _REOPEN_ERRORS:
             pass
         except BaseException:
@@ -1693,7 +1744,7 @@ class StaticIndex:
             conn.close()
             return None
         try:
-            return cls(conn, dataset_id, meta["timezone"])
+            return cls(conn, dataset_id, meta["timezone"], _validators_from(meta))
         except (ZoneInfoNotFoundError, TypeError, ValueError, OSError):
             # Unusable cached timezone metadata (unknown key, empty, or a
             # non-string the column's TEXT affinity left as a blob) is a
@@ -1701,6 +1752,55 @@ class StaticIndex:
             # __init__, one layer below the guards above.
             conn.close()
             return None
+
+    @staticmethod
+    def stored_dataset(db_path: Path) -> tuple[str, DatasetValidators] | None:
+        """Return the dataset id and validators the index at ``db_path`` keeps.
+
+        Reads its meta only: :meth:`open_cached` checks the file when the
+        index is opened. None when there is no index of this schema there,
+        or it keeps no validators. Total, as :meth:`open_cached` is.
+        """
+        if not Path(db_path).is_file():
+            return None
+        try:
+            conn = sqlite3.connect(
+                f"{_file_uri(str(db_path))}?mode=ro", uri=True, check_same_thread=False
+            )
+        except _CACHE_DAMAGE:
+            return None
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        except _CACHE_DAMAGE:
+            return None
+        finally:
+            conn.close()
+        dataset_id = meta.get("dataset_id")
+        validators = _validators_from(meta)
+        if (
+            not isinstance(dataset_id, str)
+            or validators is None
+            or meta.get("schema_version") != str(SCHEMA_VERSION)
+        ):
+            return None
+        return dataset_id, validators
+
+    def store_validators(self, validators: DatasetValidators | None) -> None:
+        """Keep ``validators`` in the meta, replacing any kept (None: none).
+
+        Committed at once; raises :class:`sqlite3.Error` when the file
+        can't be written (locked past the timeout, read-only, full). Call
+        it on the thread that holds the index, before it is shared.
+        """
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?, ?)", _VALIDATOR_KEYS
+            )
+            self._conn.executemany(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                _validator_rows(validators),
+            )
+        self.validators = validators
 
     @staticmethod
     def _intact(conn: sqlite3.Connection) -> bool:

@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -39,7 +39,14 @@ from ..models import (
     SourceInfo,
 )
 from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
-from ._freshness import FreshnessCache, _etag, header_fields
+from ._freshness import (
+    FreshnessCache,
+    Validators,
+    _etag,
+    header_fields,
+    revalidates,
+    validators_to_keep,
+)
 from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
 from ._redirects import get_withholding, network
 from ._urls import (
@@ -121,6 +128,7 @@ from .static_index import (
     BuildCancelledError,
     DamagedIndexError,
     DatableCall,
+    DatasetValidators,
     ScheduledDeparture,
     ScheduledTrip,
     SlotRun,
@@ -550,7 +558,9 @@ class _Closing:
                 self._aborts.pop(key, None)
 
 
-def _open_loaded(db_path: Path, dataset_id: str) -> _Loaded | None:
+def _open_loaded(
+    db_path: Path, dataset_id: str, keep: DatasetValidators | None = None
+) -> _Loaded | None:
     """Open the cached index and its snapshot (worker thread); None: a miss.
 
     open_cached's check reads the file's structure, not its cells: a value
@@ -559,12 +569,21 @@ def _open_loaded(db_path: Path, dataset_id: str) -> _Loaded | None:
     damage in it is a miss like any other and the entry is rebuilt, rather
     than failing every open. Damage only a later query reads is that
     query's FeedParseError.
+
+    ``keep``: validators of a download that matched this index, kept in
+    its meta. Best effort: an index whose meta can't be written is still
+    the dataset, and the next open revalidates with what it kept before
+    (validators of an earlier response that delivered these same bytes),
+    or asks unconditionally.
     """
     index = StaticIndex.open_cached(db_path, dataset_id)
     if index is None:
         return None
     try:
         snapshot = _Snapshot.of(index)
+        if keep is not None and keep != index.validators:
+            with suppress(sqlite3.Error):
+                index.store_validators(keep)
     except DamagedIndexError:
         index.close()
         return None
@@ -591,6 +610,79 @@ def _strong_etag(headers: Mapping[str, str]) -> str | None:
 
 
 @dataclass(frozen=True)
+class _Download:
+    """What one dataset GET brought.
+
+    ``not_modified``: a 304 identifying the validators the request was
+    conditional on; nothing was written. Otherwise the zip was: ``etag``
+    is its strong ETag, if it carried exactly one, and ``validators`` what
+    the response offers to keep (see :func:`_to_keep`).
+    """
+
+    not_modified: bool = False
+    etag: str | None = None
+    validators: DatasetValidators | None = None
+
+
+class _NotModifiedError(Exception):
+    """The dataset the handle serves is current: a 304 to its validators.
+
+    A signal between the acquisition and a refresh, never raised to callers.
+    """
+
+
+class _UnselectedError(Exception):
+    """A 304 that identifies no kept copy: ask again, unconditionally."""
+
+
+def _url_sha256(url: str) -> str:
+    """Return the sha256 hex digest the kept validators name their URL by."""
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def _to_keep(
+    headers: Mapping[str, str],
+    received_at: datetime,
+    url: str,
+    sent: Mapping[str, str] | None,
+) -> DatasetValidators | None:
+    """Return the validators a dataset response at ``url`` offers to keep.
+
+    ``sent`` are the caller's request headers: a Vary naming one of them
+    keeps nothing (see :func:`validators_to_keep`).
+    """
+    kept = validators_to_keep(
+        header_fields(headers), received_at, caller_fields=sent or ()
+    )
+    if kept is None:
+        return None
+    return DatasetValidators(kept.etag, kept.last_modified, _url_sha256(url))
+
+
+def _as_http(validators: DatasetValidators) -> Validators:
+    """Return kept validators as the freshness module's, for one request."""
+    return Validators(etag=validators.etag, last_modified=validators.last_modified)
+
+
+async def _dataset_id_of(
+    source: _StaticSource, download: _Download, zip_path: Path, scratch: _Scratch
+) -> str:
+    """Return the id of a downloaded dataset.
+
+    A direct URL's dataset is named by its strong ETag, a catalog's by its
+    catalog id; either missing, by the zip's sha256. The hash reads the
+    zip as a reader of ``scratch``: removed only once the hash is done.
+    """
+    if source.direct:
+        if download.etag is not None:
+            return f"etag:{download.etag}"
+    elif source.dataset_id is not None:
+        return source.dataset_id
+    sha = await _worker(partial(_sha256_of_file, zip_path), lambda _sha: None, scratch)
+    return f"sha256:{sha}"
+
+
+@dataclass(frozen=True)
 class _StaticSource:
     """Where a static GTFS zip comes from and how its dataset is identified.
 
@@ -601,6 +693,10 @@ class _StaticSource:
     downloading -- or leaves it None. Either way a direct dataset is
     identified by the GET that delivered it: that response's own strong
     ETag, else the sha256 of its bytes.
+
+    ``revalidate``, set by a refresh, makes the GET conditional on the
+    served index's validators; an open revalidates with the cached index's
+    own instead (see :meth:`TransitFeedHandle._revalidation`).
     """
 
     url: str
@@ -609,6 +705,9 @@ class _StaticSource:
     timezone_name: str | None
     headers: Mapping[str, str] | None
     direct: bool = False
+    # A refresh's: the served index's validators. A 304 identifying them
+    # means the handle is current (_NotModifiedError).
+    revalidate: DatasetValidators | None = None
 
 
 @dataclass(frozen=True)
@@ -2823,7 +2922,10 @@ class TransitFeedHandle:
         said -- the download identifies the dataset (its strong ETag, else
         the ``sha256:`` of its bytes) and the cache is retried with that:
         an unchanged dataset still avoids an index rebuild, just not the
-        transfer.
+        transfer. A refresh, and a direct open with a cached index, make
+        that GET conditional on validators kept for the URL (see
+        :meth:`_revalidation`): a 304 identifying them avoids the transfer
+        too.
 
         Cancel-safe. Each worker step (open the cached index with its
         snapshot; build with its snapshot) runs once, under the feed
@@ -2866,9 +2968,12 @@ class TransitFeedHandle:
         stopped: Callable[[], bool],
         closing: _Closing,
     ) -> _Loaded:
-        """Acquire the index: cached, else downloaded and built (see above).
+        """Acquire the index: cached, revalidated, else downloaded and built.
 
-        ``closing`` aborts the transfer's waiting read (see :class:`_Closing`).
+        See :meth:`_ensure_index_from_source`. Raises
+        :class:`_NotModifiedError` when ``source.revalidate`` is confirmed
+        by a 304. ``closing`` aborts the transfer's waiting read (see
+        :class:`_Closing`).
         """
         db_path: Path | None = None
         held: Ticket | None = None
@@ -2888,6 +2993,7 @@ class TransitFeedHandle:
                 cached = await cls._open_cached(db_path, source.dataset_id, feed_ticket)
                 if cached is not None:
                     return cached
+        kept_id, validators = await cls._revalidation(source, db_path, held)
         # The handle closed while its catalog record, HEAD or cache was
         # read: nothing is downloaded (converted like a stopped build).
         _stop_if(stopped)
@@ -2902,7 +3008,7 @@ class TransitFeedHandle:
         )
         try:
             zip_path = Path(scratch.path) / "dataset.zip"
-            etag = await cls._download_zip(
+            download = await cls._download_zip(
                 client,
                 source,
                 zip_path,
@@ -2910,16 +3016,29 @@ class TransitFeedHandle:
                 scratch=scratch,
                 stopped=halted,
                 closing=closing,
+                validators=validators,
             )
-            dataset_id = source.dataset_id
-            if source.direct:
-                dataset_id = None if etag is None else f"etag:{etag}"
-            if dataset_id is None:
-                # A reader of the zip: removed only once the hash is done.
-                sha = await _worker(
-                    partial(_sha256_of_file, zip_path), lambda _sha: None, scratch
+            # Closed during the transfer: no kept index is opened, nor the
+            # dataset identified, only to be closed.
+            _stop_if(stopped)
+            if download.not_modified:
+                if kept_id is None or db_path is None or held is None:
+                    raise _NotModifiedError  # the served index's own validators
+                cached = await cls._open_cached(db_path, kept_id, held)
+                if cached is not None:
+                    return cached
+                # The kept copy went (purged, damaged, replaced) since its
+                # validators were read: ask again, unconditionally.
+                download = await cls._download_zip(
+                    client,
+                    source,
+                    zip_path,
+                    on_progress,
+                    scratch=scratch,
+                    stopped=halted,
+                    closing=closing,
                 )
-                dataset_id = f"sha256:{sha}"
+            dataset_id = await _dataset_id_of(source, download, zip_path, scratch)
             # Closed during the transfer's end or the hash: no cached index
             # is opened, nor a build started, only to be closed.
             _stop_if(stopped)
@@ -2928,7 +3047,9 @@ class TransitFeedHandle:
                 and db_path is not None
                 and held is not None
             ):
-                cached = await cls._open_cached(db_path, dataset_id, held)
+                cached = await cls._open_cached(
+                    db_path, dataset_id, held, keep=download.validators
+                )
                 if cached is not None:
                     return cached
             return await cls._build_index(
@@ -2940,6 +3061,7 @@ class TransitFeedHandle:
                 held=held,
                 stopped=stopped,
                 scratch=scratch,
+                validators=download.validators,
             )
         finally:
             # An open, hash or build its awaiter left still reads the zip:
@@ -2948,21 +3070,53 @@ class TransitFeedHandle:
                 await asyncio.to_thread(scratch.remove)
 
     @staticmethod
+    async def _revalidation(
+        source: _StaticSource, db_path: Path | None, held: Ticket | None
+    ) -> tuple[str | None, DatasetValidators | None]:
+        """Return the validators a dataset GET is conditional on, and their dataset.
+
+        A refresh's are the served index's (``source.revalidate``; no id:
+        a 304 means the handle is current). Otherwise, for a direct source
+        with a cache, the cached index's, read under the feed directory's
+        ticket. Either only when kept for ``source.url`` itself; (None,
+        None): ask unconditionally.
+        """
+        url_sha256 = _url_sha256(source.url)
+        if source.revalidate is not None:
+            if source.revalidate.url_sha256 != url_sha256:
+                return None, None
+            return None, source.revalidate
+        if not source.direct or db_path is None or held is None:
+            return None, None
+        stored = await asyncio.to_thread(
+            run, held, partial(StaticIndex.stored_dataset, db_path)
+        )
+        if stored is None or stored[1].url_sha256 != url_sha256:
+            return None, None
+        return stored
+
+    @staticmethod
     async def _open_cached(
-        db_path: Path, dataset_id: str, held: Ticket
+        db_path: Path,
+        dataset_id: str,
+        held: Ticket,
+        *,
+        keep: DatasetValidators | None = None,
     ) -> _Loaded | None:
         """Open the cached index with its snapshot; None for a cache miss.
 
         One worker step (see :func:`_open_loaded`) under the feed
         directory's ticket: an index it opens is closed if its awaiter was
-        cancelled or a purge came meanwhile.
+        cancelled or a purge came meanwhile. ``keep``: validators to keep
+        in its meta.
         """
         return await _worker(
-            partial(_open_loaded, db_path, dataset_id), _close_loaded, held=held
+            partial(_open_loaded, db_path, dataset_id, keep), _close_loaded, held=held
         )
 
-    @staticmethod
+    @classmethod
     async def _download_zip(
+        cls,
         client: MobilityFeedsClient,
         source: _StaticSource,
         zip_path: Path,
@@ -2971,20 +3125,68 @@ class TransitFeedHandle:
         scratch: _Scratch,
         stopped: Callable[[], bool],
         closing: _Closing,
-    ) -> str | None:
-        """Stream the dataset zip to disk, emitting download progress.
+        validators: DatasetValidators | None = None,
+    ) -> _Download:
+        """Fetch the dataset zip to ``zip_path``, conditional on ``validators``.
 
-        Returns the response's strong ETag, if it carries one. Only a 200
-        or 203 carries the dataset: a 204, a 206 nobody asked for, a 3xx
-        left unfollowed raise :class:`SourceConnectionError`. Once
-        ``stopped()`` says so, the transfer stops before its next read and
-        raises :class:`BuildCancelledError`, as a build's checkpoint does.
+        A 304 that doesn't identify them -- or answers after a redirect,
+        where they weren't sent -- says nothing about the kept copy: the
+        GET is repeated unconditionally. ``scratch`` holds ``zip_path``, and
+        ``stopped`` and ``closing`` stop the transfer (see
+        :meth:`_get_dataset`).
+        """
+        try:
+            return await cls._get_dataset(
+                client,
+                source,
+                zip_path,
+                on_progress,
+                validators,
+                scratch=scratch,
+                stopped=stopped,
+                closing=closing,
+            )
+        except _UnselectedError:
+            return await cls._get_dataset(
+                client,
+                source,
+                zip_path,
+                on_progress,
+                None,
+                scratch=scratch,
+                stopped=stopped,
+                closing=closing,
+            )
+
+    @staticmethod
+    async def _get_dataset(
+        client: MobilityFeedsClient,
+        source: _StaticSource,
+        zip_path: Path,
+        on_progress: Callable[[StaticBuildProgress], None] | None,
+        validators: DatasetValidators | None,
+        *,
+        scratch: _Scratch,
+        stopped: Callable[[], bool],
+        closing: _Closing,
+    ) -> _Download:
+        """One GET of the dataset zip, streamed to disk with download progress.
+
+        Only a 200 or 203 carries the dataset: a 204, a 206 nobody asked
+        for, a 3xx left unfollowed raise :class:`SourceConnectionError`, as
+        does a 304 to an unconditional request. A 304 identifying
+        ``validators`` is ``not_modified``; any other 304 raises
+        :class:`_UnselectedError`. Validators are kept only from a response
+        that came straight from ``source.url``: they belong to the URL that
+        answered (RFC 9111 section 4.3.1). Once ``stopped()`` says so, the
+        transfer stops before its next read and raises
+        :class:`BuildCancelledError`, as a build's checkpoint does.
         ``closing`` setting closes the response, so a read already waiting
-        raises :class:`SourceConnectionError` at once. ``scratch``
-        holds ``zip_path``: a file whose open finishes after a cancel is
-        closed on its thread before the directory is removed. One opened
-        just before the cancel is closed by :meth:`_Handoff.leave`, which may
-        come after the removal (see :func:`_worker`).
+        raises :class:`SourceConnectionError` at once. ``scratch`` holds
+        ``zip_path``: a file whose open finishes after a cancel is closed on
+        its thread before the directory is removed. One opened just before
+        the cancel is closed by :meth:`_Handoff.leave`, which may come after
+        the removal (see :func:`_worker`).
         """
         session = client._get_session()  # deliberate friend access
         shown = redact(source.url)
@@ -2996,7 +3198,23 @@ class TransitFeedHandle:
             total=None,
             secret=None,
             sock_read=client.timeout_seconds,
-        ) as (resp, _history, _carried):
+            conditional=(
+                None if validators is None else _as_http(validators).request_headers()
+            ),
+        ) as (resp, history, _carried):
+            received_at = datetime.now(UTC)
+            if resp.status == HTTPStatus.NOT_MODIFIED:
+                if validators is None:
+                    raise SourceConnectionError(
+                        "Dataset URL answered 304 to an unconditional request",
+                        status=resp.status,
+                        url=shown,
+                    )
+                if history or not revalidates(
+                    _as_http(validators), header_fields(resp.headers), received_at
+                ):
+                    raise _UnselectedError
+                return _Download(not_modified=True)
             if resp.status >= HTTPStatus.BAD_REQUEST:
                 raise SourceConnectionError(
                     f"Dataset fetch failed ({resp.status})",
@@ -3010,6 +3228,11 @@ class TransitFeedHandle:
                     url=shown,
                 )
             etag = _strong_etag(resp.headers)
+            kept = (
+                None
+                if history
+                else _to_keep(resp.headers, received_at, source.url, source.headers)
+            )
             total_bytes = resp.content_length
             done_bytes = 0
             last_emitted = 0
@@ -3056,7 +3279,7 @@ class TransitFeedHandle:
                         total_bytes=total_bytes,
                     )
                 )
-        return etag
+        return _Download(etag=etag, validators=kept)
 
     @staticmethod
     async def _build_index(
@@ -3069,6 +3292,7 @@ class TransitFeedHandle:
         held: Ticket | None,
         stopped: Callable[[], bool],
         scratch: _Scratch,
+        validators: DatasetValidators | None = None,
     ) -> _Loaded:
         """Build the index and read its snapshot in one worker step.
 
@@ -3077,7 +3301,7 @@ class TransitFeedHandle:
         ``held``; an index finished after its awaiter left, or under a
         purge, is closed. ``scratch`` holds the zip, which the build reads
         as one of its readers: if the awaiter leaves, the build's thread
-        removes it once done.
+        removes it once done. ``validators`` are kept in the index's meta.
         """
         build_progress: Callable[[int, int | None], None] | None = None
         if on_progress is not None:
@@ -3102,6 +3326,7 @@ class TransitFeedHandle:
                 timezone_name,
                 build_progress,
                 cancelled=cancelled,
+                validators=validators,
             )
             try:
                 return _Loaded(index, _Snapshot.of(index))
@@ -4907,13 +5132,14 @@ class TransitFeedHandle:
         """Re-check the dataset's identity; rebuild the index only on change.
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
-        handles re-probe the URL's HTTP validators (falling back to
-        re-downloading and hashing when the server offers none);
-        public-catalog handles re-probe ``urls.latest`` the way direct
-        handles do. No handle re-reads its realtime siblings: create a new
-        handle to pick up added or removed realtime feeds. Returns
-        True if the index was rebuilt. Stale-while-revalidate: the old
-        index keeps serving until the new one is ready, then swaps.
+        handles re-probe the URL for a strong ETag, then revalidate with a
+        conditional GET (re-downloading and hashing only when the server
+        offers no validators or the dataset changed); public-catalog
+        handles do the same with ``urls.latest``. No handle re-reads its
+        realtime siblings: create a new handle to pick up added or removed
+        realtime feeds. Returns True if the index was rebuilt.
+        Stale-while-revalidate: the old index keeps serving until the new
+        one is ready, then swaps.
 
         A :meth:`close` before the new index is published makes the
         refresh return False, publishing nothing: it stops before any
@@ -5001,6 +5227,9 @@ class TransitFeedHandle:
         in which case the freshly acquired candidate is discarded and False
         is returned (the transfer was the unavoidable cost of
         identification).
+
+        The GET is conditional on the served index's validators: a 304
+        identifying them returns False with nothing downloaded.
         """
         probed = await self._probe_direct_dataset_id(self._client, direct)
         if probed is not None and probed == self._index.dataset_id:
@@ -5012,11 +5241,18 @@ class TransitFeedHandle:
             timezone_name=None,
             headers=direct.headers,
             direct=True,
+            revalidate=self._index.validators,
         )
-        loaded = await self._ensure_index_from_source(
-            self._client, source, closing=self._closing
-        )
+        try:
+            loaded = await self._ensure_index_from_source(
+                self._client, source, closing=self._closing
+            )
+        except _NotModifiedError:
+            return False
         if loaded.index.dataset_id == self._index.dataset_id:
+            # The same dataset again: what this response offered is what
+            # the next refresh revalidates with.
+            self._index.validators = loaded.index.validators
             await asyncio.to_thread(loaded.index.close)
             return False
         return await self._swap_index(loaded)

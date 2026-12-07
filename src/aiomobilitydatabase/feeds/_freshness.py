@@ -639,6 +639,42 @@ def _selects(stored: Fields, new: Fields) -> bool:
     return tag_matches and modified_matches
 
 
+def validators_to_keep(
+    fields: Fields, received_at: datetime, *, caller_fields: Iterable[str] = ()
+) -> Validators | None:
+    """Return the validators to keep from a response, to revalidate it later.
+
+    Pinned at receipt as the cache pins a stored response's (see
+    :func:`_received`). None when it offers none, or may not be reused:
+    ``no-store`` forbids keeping any part of it (RFC 9111 section
+    5.2.2.5), and a Vary naming a request field other than the ones every
+    request sends alike means a later request's 304 could describe another
+    representation (section 4.1). ``caller_fields`` names the request
+    fields the caller set (its own headers): those may differ next time,
+    so a Vary naming one keeps nothing either.
+    """
+    if "no-store" in _directives(fields.get("cache-control", ()))[0]:
+        return None
+    alike = _AUTOMATIC - {name.lower() for name in caller_fields}
+    if _vary_names(fields) - alike:
+        return None
+    return Validators.from_fields(_received(fields, received_at))
+
+
+def revalidates(kept: Validators, fields: Fields, received_at: datetime) -> bool:
+    """Whether a 304 with ``fields`` identifies the response ``kept`` came from.
+
+    RFC 9111 section 4.3.4, as the cache applies it (:func:`_selects`),
+    with ``kept`` standing in for the stored response's fields.
+    """
+    stored: dict[str, tuple[str, ...]] = {}
+    if kept.etag:
+        stored["etag"] = (kept.etag,)
+    if kept.last_modified:
+        stored["last-modified"] = (kept.last_modified,)
+    return _selects(stored, _received(fields, received_at))
+
+
 # Stands in for a date that named no instant when its response arrived.
 _NO_INSTANT = "-"
 
