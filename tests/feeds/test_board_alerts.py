@@ -185,6 +185,29 @@ async def test_without_an_alerts_layer_no_board_is_read(
             handle.close()
 
 
+@pytest.mark.parametrize("with_trip_updates", [False, True])
+def test_with_no_alert_held_no_board_is_read(with_trip_updates: bool) -> None:
+    """No alert to filter: the board's scope (its realtime overlay and index
+    read) isn't built."""
+
+    async def body(handle: TransitFeedHandle) -> list[list[str]]:
+        async def unbuilt(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("the board's scope was built")
+
+        handle._board_scope = unbuilt  # type: ignore[method-assign]
+        return [
+            [a.id for a in await handle.get_alerts(stop_ids=stops, route_ids=routes)]
+            for stops, routes in ((["S1"], None), (None, ["R1"]), (["S1"], ["R1"]))
+        ]
+
+    updates = [_new_trip_on_r2()] if with_trip_updates else []
+    assert _run_with(_feed(), body, alerts=[_alerts()], trip_updates=updates) == [
+        [],
+        [],
+        [],
+    ]
+
+
 # Two agencies (no sole agency): R is A's bus, with direction 0 at S0 and
 # both directions at S1; Q is B's tram, with direction 0 and a trip without
 # direction_id at S1 only.

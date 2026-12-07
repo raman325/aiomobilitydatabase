@@ -5439,7 +5439,9 @@ class TransitFeedHandle:
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
-        if not board:
+        if not board or not alerts:
+            # No alert to filter: the board's scope (a realtime overlay and
+            # an index read) is not worth building.
             return alerts
         scope = await self._board_scope(stops, routes, tu_messages)
         return [alert for alert in alerts if scope.covers(alert)]
