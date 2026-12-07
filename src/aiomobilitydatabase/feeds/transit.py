@@ -1948,6 +1948,17 @@ def _trip_pairs(query: TripQuery) -> list[tuple[str, str]]:
     ]
 
 
+def _trip_matches_nothing(query: TripQuery) -> bool:
+    """Whether a trip query's answer is empty whatever the feed holds.
+
+    An empty stop set leaves no origin-destination pair (the filter rule:
+    an empty sequence matches nothing), and ``limit=0`` asks for no row,
+    so such a query needs no fetch or read at all -- as
+    :func:`_matches_nothing` is for a board.
+    """
+    return query.limit == 0 or not _trip_pairs(query)
+
+
 # A journey's boarding: its run (trip_id, service day), then its origin
 # call (stop, scheduled departure; else the call's own predicted departure
 # and arrival).
@@ -4692,7 +4703,11 @@ class TransitFeedHandle:
 
         A query with stop sets reads each origin-destination pair and
         merges them (see :class:`TripQuery`); ``is_first``/``is_last`` stay
-        those of each journey's own pair.
+        those of each journey's own pair. A query that matches nothing --
+        an empty stop set, or ``limit=0`` -- is ``[]`` with no read, and
+        leaves the rest of the batch as it was; with only such queries,
+        nothing is fetched or read at all, as for a board in
+        :meth:`get_arrivals`.
 
         Delay propagation follows :meth:`get_arrivals` exactly: an end with
         its own StopTimeUpdate is predicted at the events that update gives;
@@ -4729,7 +4744,10 @@ class TransitFeedHandle:
         self._require_open()
         _require_bound(end, [query.limit for query in queries])
         start, end = _utc_window(start, end, grace)
-        if not queries or (end is not None and end < start):
+        # A query that matches nothing is empty without a read; with only
+        # such queries, nothing is fetched or read at all.
+        asked = [not _trip_matches_nothing(query) for query in queries]
+        if not any(asked) or (end is not None and end < start):
             return [[] for _ in queries]
         rt_memo = _RtMemo()
         tu_messages = await self._fetch_entity_messages(
@@ -4756,7 +4774,8 @@ class TransitFeedHandle:
                 start,
                 wanted_stops={
                     stop_id
-                    for query in queries
+                    for query, wanted in zip(queries, asked, strict=True)
+                    if wanted
                     for pair in _trip_pairs(query)
                     for stop_id in pair
                 },
@@ -4771,7 +4790,10 @@ class TransitFeedHandle:
             addressed = await self._addressed_runs(updates)
             memo = _PredictionMemo()
             results: list[list[UpcomingTrip]] = []
-            for query in queries:
+            for query, wanted in zip(queries, asked, strict=True):
+                if not wanted:
+                    results.append([])
+                    continue
                 pairs = _trip_pairs(query)
                 found = [
                     await self._pair_trips(

@@ -285,7 +285,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   anonymous NEW trip) is never merged, and an undated one
   (`service_date=None`) merges only with its trip's other undated rows,
   never with a dated one. An empty set asks for nothing; a query whose
-  sets give one pair answers exactly as the single-id query does.
+  sets give one pair answers exactly as the single-id query does. As a
+  board that matches nothing, a query with an empty set or `limit=0` is
+  `[]`, answered with no read and no request, and adds none of its stops
+  to the batch's realtime matching; a batch of only such queries fetches
+  no realtime at all.
 - **Realtime accessibility wins**: a row's `wheelchair_accessible` is what
   its `TripUpdate`'s `VehicleDescriptor` states, and the static value where
   it states none. It reads the same with or without `with_vehicles`; an
