@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import io
+import zipfile
 from collections.abc import AsyncGenerator
 from datetime import UTC, date, datetime, timedelta
 
@@ -12,7 +14,7 @@ from google.transit import gtfs_realtime_pb2
 from aiomobilitydatabase.feeds import MobilityFeedsClient, TripQuery, UpcomingTrip
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _merged_pairs
 
-from tests.feeds.fixtures import build_trip_query_gtfs_zip_bytes
+from tests.feeds.fixtures import _FILES, _writestr, build_trip_query_gtfs_zip_bytes
 from tests.feeds.test_gtfs_rt_conformance import (
     _DETOURABLE,
     _DIRECTED,
@@ -393,3 +395,54 @@ def test_a_one_pair_set_keeps_the_single_id_querys_order() -> None:
     single, sets = _run_feeds(_DIRECTED, body, [message])
     assert [trip.trip_id for trip in single if trip.realtime] == ["A", "B"]
     assert sets == single
+
+
+def _tied_departures_zip() -> bytes:
+    """A and B leave O together for D1 (B arrives first); C leaves later
+    for D2 but arrives before either."""
+    extra = {
+        "stops.txt": (
+            "O,Origin,34.0,-118.0,,\nD1,East,34.01,-118.0,,\nD2,West,34.0,-118.01,,\n"
+        ),
+        "trips.txt": "R1,WKDY,A,East\nR1,WKDY,B,East\nR1,WKDY,C,West\n",
+        "stop_times.txt": (
+            "A,08:00:00,08:00:00,O,1\nA,08:30:00,08:30:00,D1,2\n"
+            "B,08:00:00,08:00:00,O,1\nB,08:20:00,08:20:00,D1,2\n"
+            "C,08:05:00,08:05:00,O,1\nC,08:15:00,08:15:00,D2,2\n"
+        ),
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in _FILES.items():
+            _writestr(zf, name, content + extra.get(name, ""))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(None, ["B", "A", "C"]), (1, ["B"]), (2, ["B", "A"]), (3, ["B", "A", "C"])],
+)
+async def test_a_limited_set_keeps_the_merge_order_through_tied_departures(
+    mock_api: MockApi, limit: int | None, expected: list[str]
+) -> None:
+    """Each pair's cut keeps every row tied with its limit-th departure:
+    the merge orders a tie by arrival, which the pair's own order doesn't."""
+    mock_api.head(STATIC_PATH, headers={"ETag": '"v1"'})
+    mock_api.get(
+        STATIC_PATH, body=_tied_departures_zip(), content_type="application/zip"
+    )
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        try:
+            sets, single = await handle.get_upcoming_trips(
+                [
+                    TripQuery("O", destination_stop_ids=["D1", "D2"], limit=limit),
+                    TripQuery("O", "D1", limit=limit),
+                ],
+                **WINDOW,
+            )
+        finally:
+            handle.close()
+    assert [trip.trip_id for trip in sets] == expected
+    # A single pair keeps its own order and cut: departure, then trip_id.
+    assert [trip.trip_id for trip in single] == ["A", "B"][:limit]

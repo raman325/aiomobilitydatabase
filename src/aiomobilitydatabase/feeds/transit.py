@@ -1978,6 +1978,31 @@ def _boarding(trip: UpcomingTrip) -> _Boarding:
     )
 
 
+def _pair_cut(
+    rows: list[UpcomingTrip],
+    limit: int | None,
+    start: datetime,
+    *,
+    keep_ties: bool = False,
+) -> list[UpcomingTrip]:
+    """Cut one pair's sorted journeys to ``limit``.
+
+    ``keep_ties`` (a stop-set query's pair) also keeps every row tied with
+    the ``limit``-th's effective departure: the pair orders a tie by trip,
+    the merge (see :func:`_merged_pairs`) by arrival, so a plain cut could
+    drop the row the merge puts first.
+    """
+    if limit is None or len(rows) <= limit:
+        return rows
+    if not keep_ties or limit == 0:
+        return rows[:limit]
+    last = _effective_trip_departure(rows[limit - 1], start)
+    end = limit
+    while end < len(rows) and _effective_trip_departure(rows[end], start) == last:
+        end += 1
+    return rows[:end]
+
+
 def _merged_pairs(
     found: Sequence[Sequence[UpcomingTrip]], limit: int | None, start: datetime
 ) -> list[UpcomingTrip]:
@@ -1994,11 +2019,13 @@ def _merged_pairs(
     trip_id, so neither hides the other. A row without a trip_id has no
     identity to merge on (as in ``_extra_trips``): each is kept.
 
-    Each pair's rows were already cut to ``limit``, which loses nothing: a
-    pair has one row per boarding (a scheduled trip's first call at the
-    destination after the origin call, a realtime-only trip's next one),
-    so a boarding past one pair's cut has ``limit`` other boardings before
-    it in that pair alone.
+    Each pair's rows were already cut to ``limit``, keeping every row tied
+    with the ``limit``-th's effective departure (see :func:`_pair_cut`),
+    which loses nothing: a pair has one row per boarding (a scheduled
+    trip's first call at the destination after the origin call, a
+    realtime-only trip's next one), so a boarding past one pair's cut
+    departs strictly after ``limit`` other boardings of that pair alone,
+    which come before it here too.
     """
 
     def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
@@ -4638,6 +4665,7 @@ class TransitFeedHandle:
             memo = _PredictionMemo()
             results: list[list[UpcomingTrip]] = []
             for query in queries:
+                pairs = _trip_pairs(query)
                 found = [
                     await self._pair_trips(
                         origin,
@@ -4654,8 +4682,9 @@ class TransitFeedHandle:
                         vehicles=vehicles,
                         alerts=alerts,
                         memo=memo,
+                        keep_ties=len(pairs) > 1,
                     )
-                    for origin, destination in _trip_pairs(query)
+                    for origin, destination in pairs
                 ]
                 if len(found) == 1:
                     results.append(found[0])
@@ -4680,11 +4709,15 @@ class TransitFeedHandle:
         vehicles: _Vehicles,
         alerts: _Alerts,
         memo: _PredictionMemo,
+        keep_ties: bool = False,
     ) -> list[UpcomingTrip]:
         """One origin-destination pair's journeys, cut to ``limit``.
 
         The body of one :class:`TripQuery`'s read (see
         :meth:`get_upcoming_trips`); the caller holds the reader guard.
+        ``keep_ties`` (a stop-set query's pair): the cut also keeps every
+        row tied with the ``limit``-th's effective departure (see
+        :func:`_pair_cut`).
         """
         rows: list[UpcomingTrip] = []
         # The last origin departure any scheduled journey between the pair
@@ -4718,7 +4751,7 @@ class TransitFeedHandle:
                 ):
                     scheduled.setdefault(_journey_key(trip), trip)
             read_from = horizon
-            rows = (
+            rows = _pair_cut(
                 await self._merged_trips(
                     # Canonical order, as in get_arrivals.
                     [scheduled[key] for key in sorted(scheduled)],
@@ -4733,8 +4766,11 @@ class TransitFeedHandle:
                     vehicles=vehicles,
                     alerts=alerts,
                     memo=memo,
-                )
-            )[:limit]
+                ),
+                limit,
+                start,
+                keep_ties=keep_ties,
+            )
             if final or _board_settles(
                 [_effective_trip_departure(row, start) for row in rows],
                 limit,

@@ -246,7 +246,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   station's platforms) instead of `origin_stop_id`/`destination_stop_id`:
   exactly one form per end (`ValueError` otherwise; a plain `str` as a set
   is a `TypeError`). Every origin-destination pair is asked (a stop listed
-  twice counts once), each cut to `limit`, and the rows are merged:
+  twice counts once), each cut to `limit` (keeping any rows tied with the
+  last one's effective departure, which the merge may order first), and
+  the rows are merged:
   nearest effective departure first, then earliest arrival (unknown
   last), then the stops' ids, cut to `limit`. The merge keeps each
   *boarding*, not each run: a run (`trip_id`, `service_date`) boarding at
