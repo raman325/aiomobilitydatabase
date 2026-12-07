@@ -85,6 +85,21 @@ async def test_routes_serving_stops_with_nothing_served(
     assert await handle.get_routes_serving_stops(["S3", "NOPE"]) == []
 
 
+async def test_routes_serving_no_stop_read_nothing(
+    handle: TransitFeedHandle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty stop list matches nothing (the filter rule): ``[]`` with no
+    read, not even the reader guard's."""
+
+    def unread(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the index was read")
+
+    monkeypatch.setattr(handle, "_index_read", unread)
+    monkeypatch.setattr(handle._guard, "reader", unread)
+    assert await handle.get_routes_serving_stops([]) == []
+    assert await handle.get_routes_serving_stops(()) == []
+
+
 async def test_a_single_string_is_refused(handle: TransitFeedHandle) -> None:
     with pytest.raises(TypeError, match="stop_ids"):
         await handle.get_routes_serving_stops("S1")

@@ -40,9 +40,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   and an empty sequence matches nothing -- answered empty with no read and
   no request, never widened to "everything". It holds on the transit
   handle and on both catalog clients alike. On the handle, a board's
-  `stop_ids` is required (`None` is a `TypeError`); the optional filters
-  are `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and
-  `route_ids`, and the GTFS-Flex methods' `route_ids`. On
+  `stop_ids` and `get_routes_serving_stops()`' `stop_ids` are required
+  (`None` is a `TypeError`) and follow it, as a `TripQuery`'s stop sets
+  do; the optional filters are `route_ids` and `headsigns`,
+  `get_alerts()`' `stop_ids` and `route_ids`, and the GTFS-Flex methods'
+  `route_ids`. On
   `MobilityDatabaseClient`, `get_gtfs_rt_feeds()`' `entity_types` and
   `search_feeds()`' `statuses`, `data_types`, `features`, `license_ids`
   and `license_tags` follow it, though the API reads an empty list as no
@@ -384,7 +386,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `refresh_static()`, so a map read before a refresh keeps describing the
   old dataset. `await get_routes_serving_stops(stop_ids)` answers several
   stops (a station's platforms) in one query: the routes with a scheduled
-  call at any of them, each once, by id.
+  call at any of them, each once, by id; an empty `stop_ids` is `[]` with
+  no read.
 - **GTFS-Flex records**: `transit.flex_locations` (zones from
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop

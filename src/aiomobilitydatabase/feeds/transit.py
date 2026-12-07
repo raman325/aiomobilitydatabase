@@ -6065,7 +6065,8 @@ class TransitFeedHandle:
 
         One query for a board's whole stop set (a station's platforms, a
         nearby-stations list) where :meth:`get_routes_serving` takes one
-        stop. An id no stop has adds nothing.
+        stop. An id no stop has adds nothing. An empty ``stop_ids`` matches
+        nothing (the filter rule): ``[]``, with no read.
         """
         self._require_open()
         if isinstance(stop_ids, str):
@@ -6073,6 +6074,8 @@ class TransitFeedHandle:
         if stop_ids is None:
             raise TypeError("stop_ids must be a sequence of ids, not None")
         wanted = tuple(dict.fromkeys(stop_ids))
+        if not wanted:
+            return []
         async with self._guard.reader():
             snapshot = self._snapshot
             route_ids = await self._index_read(
