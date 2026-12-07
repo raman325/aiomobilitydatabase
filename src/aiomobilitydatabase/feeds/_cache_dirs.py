@@ -118,26 +118,33 @@ class _State:
 # directory, never per request, and a generation must never restart under
 # a held ticket.
 _changed = threading.Condition()
-_states: dict[Path, _State] = {}
+# A directory's registry key: its resolved path's parts, each folded.
+type _Key = tuple[str, ...]
+
+_states: dict[_Key, _State] = {}
 
 
-def _key(path: Path) -> Path:
-    """Return the registry key of a directory: its resolved path, folded.
+def _key(path: Path) -> _Key:
+    """Return the registry key of a directory: its resolved path's parts, folded.
 
     ``Path.resolve()`` keeps the spelling it is given on a case-insensitive
     filesystem (APFS, NTFS), where ``MDB-10`` and ``mdb-10`` are one
     directory: folded, they are one entry. On a case-sensitive filesystem
     two such directories share an entry, so a purge of one also waits for
-    and interrupts writes in the other: only ever safe.
+    and interrupts writes in the other: only ever safe. Each part is folded
+    on its own: NFKC turns some characters into a separator or dots
+    (U+FF0F FULLWIDTH SOLIDUS into ``/``), and folding the whole path made
+    the key of such a child of the root the root's -- its purge
+    interrupting every feed's writes.
     """
-    return Path(_folded(str(path.resolve())))
+    return tuple(_folded(part) for part in path.resolve().parts)
 
 
-def _state(path: Path) -> _State:
+def _state(key: _Key) -> _State:
     """Return the registry entry for a key (caller holds ``_changed``)."""
-    state = _states.get(path)
+    state = _states.get(key)
     if state is None:
-        state = _states[path] = _State()
+        state = _states[key] = _State()
     return state
 
 
@@ -145,7 +152,7 @@ def _state(path: Path) -> _State:
 class Ticket:
     """The directories one acquisition writes under (keys), with their generations."""
 
-    paths: tuple[Path, ...]
+    paths: tuple[_Key, ...]
     generations: tuple[int, ...]
 
     def stale(self) -> bool:

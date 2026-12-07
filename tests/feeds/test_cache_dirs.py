@@ -124,6 +124,23 @@ def test_a_write_after_a_purge_of_its_directory_does_not_start(tmp_path: Path) -
     assert ran == []
 
 
+@pytest.mark.parametrize("name", ["\uff0f", "a\uff0fb", "\uff0e\uff0e", "\u2025"])
+def test_a_name_folding_to_a_separator_purges_only_its_own_directory(
+    tmp_path: Path, name: str
+) -> None:
+    """NFKC turns a fullwidth solidus into ``/`` and a two-dot leader into
+    ``..``: folded as one string, ``<root>/\uff0f`` was the root's key, and its
+    purge interrupted every feed's writes and the export's."""
+    assert feed_dir_problem(tmp_path, name) is None
+    feed = ticket(tmp_path, tmp_path / "mdb-1")
+    export = ticket(tmp_path, tmp_path / EXPORT_DIR)
+    own = ticket(tmp_path, tmp_path / name)
+    purge_cache(tmp_path, name)
+    assert not feed.stale()
+    assert not export.stale()
+    assert own.stale()
+
+
 def test_a_purge_of_another_feed_leaves_a_ticket_valid(tmp_path: Path) -> None:
     held = ticket(tmp_path, tmp_path / "mdb-1")
     purge(tmp_path / "mdb-2", lambda: None)
