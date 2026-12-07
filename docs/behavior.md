@@ -84,8 +84,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `no-cache` is still `no-cache`; one without `Date` is dated on arrival;
   one without `Age` keeps the stored `Age` — and freshness is recomputed
   from the merged headers. A stored copy answers only requests matching
-  the request headers its `Vary` names: a cookie the producer set since,
-  or a changed session default header, means asking again, without the
+  the request headers its `Vary` names (as the request carries them when
+  it goes out, after any fetch of the same URL it waited for): a cookie the
+  producer set since, or a changed session default header, means asking
+  again, without the
   stored copy's validators (they identify another variant, so the new
   request is unconditional, as a static download's is); `Vary: *` is never
   stored, and a session with client middlewares can add headers no

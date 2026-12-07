@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import aiohttp
 import pytest
+from aiohttp import web
 from google.transit import gtfs_realtime_pb2
 
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
@@ -465,6 +466,102 @@ async def test_a_cookie_set_since_changes_the_request_vary_cookie_names(
         assert await _t1_delay(handle) == 120  # asked: now with the cookie
         assert await _t1_delay(handle) == 120  # the same request: fresh
     hits = _rt_hits(mock_api)
+    assert len(hits) == 2
+    assert "Cookie" not in hits[0]
+    assert hits[1]["Cookie"] == "region=west"
+
+
+async def _until_a_second_fetch_waits(locks: dict[str, asyncio.Lock]) -> None:
+    async with asyncio.timeout(10):
+        while not any(getattr(lock, "_waiters", None) for lock in locks.values()):  # noqa: ASYNC110
+            await asyncio.sleep(0)
+
+
+async def test_a_cookie_set_while_a_call_waited_changes_its_request(
+    mock_api: MockApi,
+) -> None:
+    """A call waiting behind another fetch of the URL predicts its request
+    once it may send: the cookie that fetch's answer set goes with it, so
+    the copy drawn without the cookie is not its answer under Vary: Cookie.
+    """
+    _mock_transit(mock_api)
+    headers = {"Cache-Control": "max-age=600", "Vary": "Cookie"}
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.Response(
+            body=_t1_delayed(60, timestamp=100),
+            content_type=PB,
+            headers={**headers, "Set-Cookie": "region=west"},
+        )
+
+    mock_api.get(RT, respond=respond)
+    mock_api.get(
+        RT, body=_t1_delayed(120, timestamp=200), content_type=PB, headers=headers
+    )
+    async with (
+        aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as session,
+        MobilityFeedsClient(
+            "test-refresh-token", session, base_url=mock_api.url()
+        ) as client,
+    ):
+        handle = await client.get_transit_feed("mdb-100")
+        first = asyncio.ensure_future(_t1_delay(handle))
+        async with asyncio.timeout(10):
+            await reached.wait()
+        second = asyncio.ensure_future(_t1_delay(handle))
+        await _until_a_second_fetch_waits(handle._rt_cache._locks)
+        release.set()
+        async with asyncio.timeout(10):
+            assert await first == 60
+            assert await second == 120  # asked, with the cookie
+    hits = _rt_hits(mock_api)
+    assert len(hits) == 2
+    assert "Cookie" not in hits[0]
+    assert hits[1]["Cookie"] == "region=west"
+    assert "If-None-Match" not in hits[1]
+
+
+async def test_gbfs_a_cookie_set_while_a_call_waited_changes_its_request(
+    mock_api: MockApi,
+) -> None:
+    """As for realtime: a GBFS document call waiting behind another fetch
+    of its URL predicts its request once it may send."""
+    _mock_gbfs(mock_api)
+    vary = {"Cache-Control": "max-age=600", "Vary": "Cookie"}
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: web.Request) -> web.StreamResponse:
+        reached.set()
+        await release.wait()
+        return web.json_response(
+            _info(ttl=600, name="East Bikes"),
+            headers={**vary, "Set-Cookie": "region=west"},
+        )
+
+    async with (
+        aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as session,
+        MobilityFeedsClient(
+            "test-refresh-token", session, base_url=mock_api.url()
+        ) as client,
+    ):
+        handle = await client.get_gbfs_feed("gbfs-300")
+        mock_api.get(INFO, respond=respond)
+        mock_api.get(INFO, payload=_info(ttl=600, name="West Bikes"), headers=vary)
+        first = asyncio.ensure_future(handle.get_system_info())
+        async with asyncio.timeout(10):
+            await reached.wait()
+        second = asyncio.ensure_future(handle.get_system_info())
+        await _until_a_second_fetch_waits(handle._docs._locks)
+        release.set()
+        async with asyncio.timeout(10):
+            assert (await first).name == "East Bikes"
+            assert (await second).name == "West Bikes"  # asked, with the cookie
+    hits = _info_hits(mock_api)
     assert len(hits) == 2
     assert "Cookie" not in hits[0]
     assert hits[1]["Cookie"] == "region=west"

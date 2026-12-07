@@ -1047,6 +1047,71 @@ async def test_a_stored_response_answers_only_requests_its_vary_matches() -> Non
     assert producer.seen[2] is None
 
 
+async def test_predict_runs_again_once_a_waited_for_fetch_has_ended() -> None:
+    """A call waiting behind another fetch of the key predicts its request
+    once it may send: a cookie that fetch's answer set goes with it, so the
+    copy drawn without it doesn't answer it under Vary: Cookie."""
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    jar: dict[str, tuple[str, ...]] = {}
+    gate = asyncio.Event()
+    seen: list[Validators | None] = []
+
+    async def setting_a_cookie(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        await gate.wait()
+        jar["cookie"] = ("region=west",)  # its Set-Cookie
+        return _sent("a", VARY_COOKIE)
+
+    async def answering_west(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        return _sent("w", VARY_COOKIE)
+
+    first = asyncio.ensure_future(
+        cache.get("u", setting_a_cookie, predict=lambda: dict(jar))
+    )
+    await _until_waiting()
+    second = asyncio.ensure_future(
+        cache.get("u", answering_west, predict=lambda: dict(jar))
+    )
+    await _until_waiting()
+    gate.set()
+    assert await first == "a"
+    assert await second == "w"
+    assert seen == [None, None]  # asked, unconditionally
+    # Stored as answering the request with the cookie.
+    assert await cache.get("u", answering_west, predict=lambda: dict(jar)) == "w"
+    assert len(seen) == 2
+
+
+async def test_predict_runs_again_before_an_unconditional_retry() -> None:
+    """A 304 that doesn't identify the stored copy is asked again: the
+    retry carries what the request now would (a cookie the 304 set), and
+    its answer is stored as answering that request."""
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    jar: dict[str, tuple[str, ...]] = {}
+    stale = {**VARY_COOKIE, "Cache-Control": "max-age=0"}
+    queue = [
+        _sent("a", stale),
+        _sent(None, {"ETag": '"2"'}),  # identifies another response
+        _sent("w", VARY_COOKIE),
+    ]
+    seen: list[Validators | None] = []
+
+    async def producer(*, validators: Validators | None) -> Response[str]:
+        seen.append(validators)
+        response = queue.pop(0)
+        if response.value is None:
+            jar["cookie"] = ("region=west",)  # the 304's Set-Cookie
+        return response
+
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "a"
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "w"
+    assert seen[1] is not None
+    assert seen[2] is None  # re-asked unconditionally
+    assert await cache.get("u", producer, predict=lambda: dict(jar)) == "w"
+    assert len(seen) == 3  # the retry's answer answers the cookie's request
+
+
 @pytest.mark.parametrize(
     ("upcoming", "conditional"),
     [

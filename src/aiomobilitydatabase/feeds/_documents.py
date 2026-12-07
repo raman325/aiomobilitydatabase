@@ -18,6 +18,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from ._freshness import (
+    Fields,
     FreshnessCache,
     Response,
     Validators,
@@ -71,11 +72,20 @@ async def cached_document[T](
     return await cache.get(
         url,
         fetch,
-        request_fields=request_fields(
-            client._get_session(),  # deliberate friend access
-            url,
-            headers,
-        ),
+        # Predicted again before each request: a fetch of ``url`` this call
+        # waited for may have set a cookie.
+        predict=partial(_predicted, client, url, headers),
+    )
+
+
+def _predicted(
+    client: MobilityFeedsClient, url: str, headers: Mapping[str, str]
+) -> Fields | None:
+    """Predict the controlled fields a GET of ``url`` would carry now."""
+    return request_fields(
+        client._get_session(),  # deliberate friend access
+        url,
+        headers,
     )
 
 

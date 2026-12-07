@@ -1062,16 +1062,31 @@ class FreshnessCache[T]:
         )
 
     async def get(
-        self, key: str, fetch: Fetch[T], *, request_fields: Fields | None = _NONE
+        self,
+        key: str,
+        fetch: Fetch[T],
+        *,
+        request_fields: Fields | None = _NONE,
+        predict: Callable[[], Fields | None] | None = None,
     ) -> T:
         """Return the value for ``key``, fetching only when it is not fresh.
 
         ``request_fields`` are the predicted header fields ``fetch``'s
         request will carry (see :func:`request_fields`; default none; None:
-        unknown), which a stored response's Vary must match. A fetch holds
-        the key's lock, so awaiting ``get`` for the same key from inside
-        ``fetch`` deadlocks.
+        unknown), which a stored response's Vary must match. ``predict``,
+        when given, predicts them instead -- now, and again before each
+        request is sent, under the key's lock: a fetch this call waited
+        for may have changed them (a cookie its answer set), and the fields
+        the request actually carries decide whether a stored response
+        answers it, whether its validators go with it, and what the answer
+        is stored as answering. Callers join a fetch by the fields they
+        predicted on arrival. ``predict`` may raise, ending the fetch for
+        every caller sharing it, as ``fetch`` may. A fetch holds the key's
+        lock, so awaiting ``get`` for the same key from inside ``fetch``
+        deadlocks.
         """
+        if predict is not None:
+            request_fields = predict()
         entry = self._entries.get(key)
         if entry is not None and self._fresh(entry, request_fields):
             return entry.value
@@ -1079,7 +1094,9 @@ class FreshnessCache[T]:
         slot = (key, _frozen(request_fields))
         task = self._in_flight.get(slot)
         if task is None:
-            task = asyncio.ensure_future(self._refresh(slot, fetch, request_fields))
+            task = asyncio.ensure_future(
+                self._refresh(slot, fetch, request_fields, predict)
+            )
             # An eager task factory can run the request -- or all of it --
             # inside ensure_future: one already sent must never be joined.
             if not task.done() and task not in self._sent:
@@ -1209,7 +1226,11 @@ class FreshnessCache[T]:
         )
 
     async def _refresh(
-        self, slot: _Slot, fetch: Fetch[T], upcoming: Fields | None
+        self,
+        slot: _Slot,
+        fetch: Fetch[T],
+        upcoming: Fields | None,
+        predict: Callable[[], Fields | None] | None,
     ) -> T:
         key = slot[0]
         try:
@@ -1217,6 +1238,10 @@ class FreshnessCache[T]:
             if lock is None:
                 lock = self._locks[key] = asyncio.Lock()
             async with lock:
+                if predict is not None:
+                    # A fetch this one waited for may have changed what
+                    # its request carries (a cookie its answer set).
+                    upcoming = predict()
                 # Another fetch for this key may have stored what this
                 # request needs while it waited.
                 entry = self._entries.get(key)
@@ -1230,20 +1255,19 @@ class FreshnessCache[T]:
                     self._sent.add(current)
                 if self._in_flight.get(slot) is current:
                     del self._in_flight[slot]
-                return await self._revalidate(key, fetch, upcoming)
+                return await self._revalidate(key, fetch, upcoming, predict)
         finally:
             if self._in_flight.get(slot) is asyncio.current_task():
                 del self._in_flight[slot]
 
     async def _revalidate(
-        self, key: str, fetch: Fetch[T], upcoming: Fields | None
+        self,
+        key: str,
+        fetch: Fetch[T],
+        upcoming: Fields | None,
+        predict: Callable[[], Fields | None] | None,
     ) -> T:
         entry = self._entries.get(key)
-        # A request carrying no-store: no part of any response to it may be
-        # stored (RFC 9111 section 5.2.1.5) -- a 304 updates nothing either.
-        # (The other request directives are advisory, section 5.2.1.)
-        asked = (upcoming or {}).get("cache-control", ())
-        keep = "no-store" not in _directives(asked)[0]
         # Only a stored response that answers this request may make it
         # conditional: one drawn by other Vary-nominated fields -- or by
         # fields unknown, as a copy seeded from disk -- is another variant,
@@ -1269,10 +1293,19 @@ class FreshnessCache[T]:
         ):
             # A 304 that doesn't identify the stored response -- or comes
             # from another resource, a redirect having moved -- can't update
-            # it (RFC 9111 section 4.3.4): ask again, unconditionally.
+            # it (RFC 9111 section 4.3.4): ask again, unconditionally --
+            # with what that request carries, the 304 having perhaps set a
+            # cookie.
+            if predict is not None:
+                upcoming = predict()
             validators = None
             requested = self._clock()
             response = await fetch(validators=None)
+        # A request carrying no-store: no part of any response to it may be
+        # stored (RFC 9111 section 5.2.1.5) -- a 304 updates nothing either.
+        # (The other request directives are advisory, section 5.2.1.)
+        asked = (upcoming or {}).get("cache-control", ())
+        keep = "no-store" not in _directives(asked)[0]
         fields = _received(response.fields, response.received_at)
         if response.value is None:
             if entry is None or validators is None:

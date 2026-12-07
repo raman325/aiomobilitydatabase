@@ -41,6 +41,7 @@ from ..models import (
 )
 from ._cache_dirs import DirectoryPurgedError, Ticket, feed_dir_problem, run, ticket
 from ._freshness import (
+    Fields,
     FreshnessCache,
     Response,
     Validators,
@@ -3719,7 +3720,22 @@ class TransitFeedHandle:
             and (remembered := memo.failures.get(failed_as)) is not None
         ):
             return remembered
-        predicted_on = self._client._get_session()
+
+        def predict() -> Fields | None:
+            # Before each request, once any fetch of ``url`` it waited for
+            # has ended: that fetch's answer may have set a cookie.
+            if closing is not None and closing.is_set():
+                # Closed meanwhile: a closed client's owned session doesn't
+                # reopen for a request that won't go out.
+                raise _HandleClosedError
+            return feed_request_fields(
+                self._client._get_session(),
+                url,
+                auth_type=source.authentication_type,
+                api_key_name=source.api_key_parameter_name,
+                api_key=self._api_key,
+                headers=self._headers,
+            )
 
         async def fetch(
             *, validators: Validators | None
@@ -3741,18 +3757,7 @@ class TransitFeedHandle:
             )
 
         try:
-            message = await self._rt_cache.get(
-                url,
-                fetch,
-                request_fields=feed_request_fields(
-                    predicted_on,
-                    url,
-                    auth_type=source.authentication_type,
-                    api_key_name=source.api_key_parameter_name,
-                    api_key=self._api_key,
-                    headers=self._headers,
-                ),
-            )
+            message = await self._rt_cache.get(url, fetch, predict=predict)
         except _HandleClosedError:
             if closing is None:
                 # A query that joined a refresh's fetch the close stopped:
