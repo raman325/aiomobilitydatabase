@@ -28,7 +28,9 @@ the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
 `SourceConnectionError` for an unreachable or failing source passes; one
 refusing a URL before any request -- a malformed `urls.latest`,
 `hosted_url` or producer URL, or an `api_key_parameter_name` no key can go
-under -- lasts until the catalog changes. A `SourceAuthenticationError`
+under -- lasts until the catalog changes. One refusing a malformed GBFS
+URL before any request lasts too, until the source that gave it changes:
+the catalog, or the feed's discovery document (`gbfs.json`). A `SourceAuthenticationError`
 with `credentials_sent` True lasts until your credentials change; with
 `credentials_sent` False, until the source changes its access rule (or you
 give credentials it accepts).
