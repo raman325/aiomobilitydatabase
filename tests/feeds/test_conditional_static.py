@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 import sqlite3
 import threading
@@ -30,7 +31,12 @@ from aiomobilitydatabase.feeds._freshness import (
     revalidates,
     validators_to_keep,
 )
-from aiomobilitydatabase.feeds.static_index import DatasetValidators, StaticIndex
+from aiomobilitydatabase.feeds.static_index import (
+    DatasetValidators,
+    StaticIndex,
+    load_validators,
+    save_validators,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _direct_cache_key
 
 from tests.feeds.fixtures import (
@@ -49,6 +55,8 @@ ELSEWHERE_PATH = "/elsewhere/gtfs.zip"
 MODIFIED = "Thu, 30 Jul 2026 00:00:00 GMT"
 LATER = "Fri, 31 Jul 2026 00:00:00 GMT"
 WEAK = 'W/"w1"'
+# A strong 304 selects a kept strong tag whatever else either carries.
+STRONG = '"s1"'
 NOW = datetime(2026, 8, 1, tzinfo=UTC)
 FIXTURE_STOPS = {"S1", "S2", "S3", "ST1"}
 
@@ -59,6 +67,11 @@ def _gets(mock_api: MockApi, path: str = STATIC_PATH) -> list[RecordedRequest]:
         for request in mock_api.requests
         if request.method == "GET" and request.path == path
     ]
+
+
+def _sidecar(tmp_path: Path, url: str) -> Path:
+    """Where validators are kept beside a direct URL's cached index."""
+    return tmp_path / _direct_cache_key(url) / "static.validators.json"
 
 
 def _serve_zip(
@@ -244,16 +257,11 @@ async def test_an_open_sends_no_validators_kept_for_another_url(
     _serve_zip(mock_api, {"Last-Modified": MODIFIED})
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         (await client.get_transit_feed_from_urls(url)).close()
-    db = tmp_path / _direct_cache_key(url) / "static.db"
-    stored = StaticIndex.stored_dataset(db)
+    sidecar = _sidecar(tmp_path, url)
+    stored = load_validators(sidecar)
     assert stored is not None
     dataset_id, kept = stored
-    index = StaticIndex.open_cached(db, dataset_id)
-    assert index is not None
-    try:
-        index.store_validators(dataclasses.replace(kept, url_sha256="0" * 64))
-    finally:
-        index.close()
+    save_validators(sidecar, dataset_id, dataclasses.replace(kept, url_sha256="0" * 64))
     _serve_zip(mock_api)
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         (await client.get_transit_feed_from_urls(url)).close()
@@ -324,12 +332,11 @@ async def test_a_catalog_open_never_revalidates_another_dataset(
     dataset_id = handle._index.dataset_id
     handle.close()
     # A public-catalog handle on the same directory and URL kept validators.
-    index = StaticIndex.open_cached(tmp_path / "mdb-100" / "static.db", dataset_id)
-    assert index is not None
-    try:
-        index.store_validators(_no_vary(mock_api.url(ZIP_PATH)))
-    finally:
-        index.close()
+    save_validators(
+        tmp_path / "mdb-100" / "static.validators.json",
+        dataset_id,
+        _no_vary(mock_api.url(ZIP_PATH)),
+    )
     # The catalog names another dataset at the same URL: the cached index's
     # validators are another dataset's, so they don't stand for this one.
     (await feeds_client_cached.get_transit_feed("mdb-100")).close()
@@ -337,29 +344,41 @@ async def test_a_catalog_open_never_revalidates_another_dataset(
     assert "If-Modified-Since" not in second.headers
 
 
-def test_the_index_keeps_its_validators(tmp_path: Path) -> None:
-    zip_path = tmp_path / "gtfs.zip"
-    zip_path.write_bytes(build_gtfs_zip_bytes())
-    db = tmp_path / "static.db"
-    kept = DatasetValidators(WEAK, MODIFIED, "ab" * 32, ("accept",), "ef" * 32)
+def test_the_sidecar_keeps_validators_for_one_dataset(tmp_path: Path) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    kept = DatasetValidators(WEAK, MODIFIED, "ab" * 32, ("accept", "x-key"), "ef" * 32)
     replaced = DatasetValidators(None, LATER, "cd" * 32, (), "01" * 32)
-    index = StaticIndex.build(zip_path, str(db), "ds", None, validators=kept)
-    try:
-        assert index.validators == kept
-        assert StaticIndex.stored_dataset(db) == ("ds", kept)
-        index.store_validators(replaced)
-        assert index.validators == replaced
-    finally:
-        index.close()
-    reopened = StaticIndex.open_cached(db, "ds")
-    assert reopened is not None
-    try:
-        assert reopened.validators == replaced
-        reopened.store_validators(None)
-        assert reopened.validators is None
-    finally:
-        reopened.close()
-    assert StaticIndex.stored_dataset(db) is None
+    assert load_validators(sidecar) is None
+    save_validators(sidecar, "ds", kept)
+    assert load_validators(sidecar) == ("ds", kept)
+    save_validators(sidecar, "other", replaced)
+    assert load_validators(sidecar) == ("other", replaced)
+    save_validators(sidecar, "other", None)  # nothing to keep: no sidecar
+    assert not sidecar.exists()
+    save_validators(sidecar, "other", None)  # nor one to remove
+    assert list(tmp_path.iterdir()) == []  # no scratch file left behind
+
+
+async def test_validators_are_kept_beside_the_index_not_in_it(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"ETag": WEAK, "Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        dataset_id, served = handle._index.dataset_id, handle._index.validators
+        handle.close()
+    key = request_sha256((), None)
+    assert key is not None
+    assert served == DatasetValidators(
+        WEAK, MODIFIED, transit._url_sha256(url), (), key
+    )
+    assert load_validators(_sidecar(tmp_path, url)) == (dataset_id, served)
+    db = tmp_path / _direct_cache_key(url) / "static.db"
+    with sqlite3.connect(db) as conn:
+        keys = {key for (key,) in conn.execute("SELECT key FROM meta")}
+    conn.close()
+    assert keys == {"dataset_id", "schema_version", "timezone"}
 
 
 def test_no_stored_dataset_where_there_is_no_index(tmp_path: Path) -> None:
@@ -446,17 +465,17 @@ async def test_validators_that_cannot_be_written_still_open_the_index(
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         (await client.get_transit_feed_from_urls(url)).close()
 
-    def locked(_index: StaticIndex, _validators: object, **_options: Any) -> None:
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(StaticIndex, "store_validators", locked)
+    monkeypatch.setattr(transit, "save_validators", _refuse)
     _serve_zip(mock_api, {"ETag": WEAK})  # the same bytes, so the same dataset
     events: list[StaticBuildProgress] = []
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         again = await client.get_transit_feed_from_urls(url, on_progress=events.append)
         try:
             assert {stop.id for stop in again.stops} == FIXTURE_STOPS
-            assert again._index.validators is None
+            # From the response, not read back from the file.
+            served = again._index.validators
+            assert served is not None
+            assert served.etag == WEAK
         finally:
             again.close()
     # Downloaded, not built: the cached index was opened all the same.
@@ -508,31 +527,160 @@ def test_no_stored_dataset_for_another_schema(tmp_path: Path) -> None:
     zip_path = tmp_path / "gtfs.zip"
     zip_path.write_bytes(build_gtfs_zip_bytes())
     db = tmp_path / "static.db"
-    kept = DatasetValidators(WEAK, None, "ab" * 32, (), "ef" * 32)
-    StaticIndex.build(zip_path, str(db), "ds", None, validators=kept).close()
+    StaticIndex.build(zip_path, str(db), "ds", None).close()
+    assert StaticIndex.stored_dataset(db) == "ds"
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE meta SET value = '0' WHERE key = 'schema_version'")
     conn.close()
     assert StaticIndex.stored_dataset(db) is None
 
 
-def test_an_index_keeps_no_validators_without_etag_or_last_modified(
-    tmp_path: Path,
-) -> None:
+def _record(**changes: object) -> dict[str, object]:
+    """A sidecar's record; a change to ``...`` drops that key."""
+    record: dict[str, object] = {
+        "version": 1,
+        "dataset_id": "ds",
+        "etag": WEAK,
+        "last_modified": MODIFIED,
+        "url_sha256": "ab" * 32,
+        "vary": ["accept"],
+        "request_sha256": "ef" * 32,
+    }
+    record.update(changes)
+    return {key: value for key, value in record.items() if value is not ...}
+
+
+def test_no_stored_dataset_named_by_other_than_text(tmp_path: Path) -> None:
     zip_path = tmp_path / "gtfs.zip"
     zip_path.write_bytes(build_gtfs_zip_bytes())
     db = tmp_path / "static.db"
-    # Only the URL's hash, as a meta from elsewhere could hold: nothing to
-    # revalidate with.
-    bare = DatasetValidators(None, None, "ab" * 32, (), "ef" * 32)
-    StaticIndex.build(zip_path, str(db), "ds", None, validators=bare).close()
+    StaticIndex.build(zip_path, str(db), "ds", None).close()
+    with sqlite3.connect(db) as conn:
+        # A blob the TEXT column's affinity keeps as it is.
+        conn.execute("UPDATE meta SET value = X'6473' WHERE key = 'dataset_id'")
+    conn.close()
     assert StaticIndex.stored_dataset(db) is None
-    reopened = StaticIndex.open_cached(db, "ds")
-    assert reopened is not None
-    try:
-        assert reopened.validators is None
-    finally:
-        reopened.close()
+
+
+@pytest.mark.parametrize(
+    ("changes", "etag", "last_modified"),
+    [
+        ({}, WEAK, MODIFIED),
+        ({"etag": None}, None, MODIFIED),
+        ({"last_modified": ...}, WEAK, None),
+    ],
+)
+def test_a_sidecar_record_is_read_back(
+    tmp_path: Path,
+    changes: dict[str, object],
+    etag: str | None,
+    last_modified: str | None,
+) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    sidecar.write_text(json.dumps(_record(**changes)))
+    assert load_validators(sidecar) == (
+        "ds",
+        DatasetValidators(etag, last_modified, "ab" * 32, ("accept",), "ef" * 32),
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"version": 2},
+        {"version": True},  # equal to 1 in Python, not in JSON
+        {"version": 1.0},
+        {"version": "1"},
+        {"version": ...},
+        {"dataset_id": None},
+        {"dataset_id": 7},
+        {"etag": None, "last_modified": None},  # nothing to revalidate with
+        {"etag": ..., "last_modified": ...},
+        {"etag": 7},
+        {"etag": ""},
+        {"last_modified": ["x"]},
+        {"last_modified": ""},
+        {"url_sha256": None},
+        {"url_sha256": ...},
+        # Kept without a request key: what they may be sent with is unknown.
+        {"request_sha256": None},
+        {"request_sha256": ...},
+        {"vary": "accept"},
+        {"vary": [1]},
+        {"vary": ...},
+    ],
+)
+def test_a_sidecar_record_not_of_this_version_keeps_nothing(
+    tmp_path: Path, changes: dict[str, object]
+) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    sidecar.write_text(json.dumps(_record(**changes)))
+    assert load_validators(sidecar) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"{",
+        b"\xff\xfe",
+        b"[]",
+        b'"ds"',
+        b'{"version": 1, "version": 1}',
+        b"NaN",
+        # No sidecar is so big, even one whose start reads as a record.
+        json.dumps(_record()).encode() + b" " * (1 << 16) + b"}",
+    ],
+)
+def test_a_sidecar_that_is_no_record_keeps_nothing(tmp_path: Path, raw: bytes) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    sidecar.write_bytes(raw)
+    assert load_validators(sidecar) is None
+
+
+def test_a_sidecar_just_under_the_limit_is_read(tmp_path: Path) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    record = json.dumps(_record()).encode()
+    sidecar.write_bytes(b" " * ((1 << 16) - len(record)) + record)
+    assert load_validators(sidecar) is not None
+
+
+def test_no_sidecar_where_the_path_is_no_regular_file(tmp_path: Path) -> None:
+    (tmp_path / "dir").mkdir()
+    assert load_validators(tmp_path / "dir") is None
+    fifo = tmp_path / "static.validators.json"
+    os.mkfifo(fifo)
+    found: list[object] = []
+    # Opening a FIFO blocks until a writer comes: the thread turns a hang
+    # into a failure, and the writer opened after it releases the thread.
+    reader = threading.Thread(
+        target=lambda: found.append(load_validators(fifo)), daemon=True
+    )
+    reader.start()
+    reader.join(10)
+    if reader.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    assert found == [None]
+
+
+def test_no_sidecar_where_it_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sidecar = tmp_path / "static.validators.json"
+    save_validators(sidecar, "ds", _no_vary("http://x/"))
+
+    def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("not readable")
+
+    monkeypatch.setattr(Path, "open", refused)
+    assert load_validators(sidecar) is None
+    monkeypatch.undo()
+    monkeypatch.setattr(Path, "is_file", refused)  # a stat refused too
+    assert load_validators(sidecar) is None
+
+
+def _refuse(*_args: Any) -> None:
+    raise PermissionError("the cache is read-only")
 
 
 def _no_vary(url: str) -> DatasetValidators:
@@ -545,15 +693,8 @@ def _no_vary(url: str) -> DatasetValidators:
 def _store_in_file(
     tmp_path: Path, url: str, dataset_id: str, validators: DatasetValidators
 ) -> None:
-    """Keep ``validators`` in the cached index, as another handle would."""
-    index = StaticIndex.open_cached(
-        tmp_path / _direct_cache_key(url) / "static.db", dataset_id
-    )
-    assert index is not None
-    try:
-        index.store_validators(validators)
-    finally:
-        index.close()
+    """Keep ``validators`` beside the cached index, as another handle would."""
+    save_validators(_sidecar(tmp_path, url), dataset_id, validators)
 
 
 async def _passthrough(request: Any, handler: Any) -> Any:
@@ -690,6 +831,8 @@ async def test_a_refresh_without_served_validators_revalidates_the_cached_file(
             _store_in_file(tmp_path, url, handle._index.dataset_id, _no_vary(url))
             mock_api.get(STATIC_PATH, status=304, headers={"Last-Modified": MODIFIED})
             assert await handle.refresh_static() is False
+            # What the 304 confirmed is what the next refresh sends.
+            assert handle._index.validators == _no_vary(url)
         finally:
             handle.close()
     _first, revalidation = _gets(mock_api)
@@ -804,10 +947,17 @@ async def test_a_catalog_build_keeps_no_validators(
     mock_api.get("/v1/gtfs_feeds/mdb-100", payload=feed)
     mock_api.get("/v1/gtfs_feeds/mdb-100/gtfs_rt_feeds", payload=[])
     _serve_zip(mock_api, {"Last-Modified": MODIFIED}, path=ZIP_PATH)
-    (await feeds_client_cached.get_transit_feed("mdb-100")).close()
-    db = tmp_path / "mdb-100" / "static.db"
-    assert db.is_file()
-    assert StaticIndex.stored_dataset(db) is None
+    sidecar = tmp_path / "mdb-100" / "static.validators.json"
+    sidecar.parent.mkdir()
+    dataset_id = GTFS_FEED["latest_dataset"]["id"]
+    save_validators(sidecar, dataset_id, _no_vary(mock_api.url(ZIP_PATH)))
+    handle = await feeds_client_cached.get_transit_feed("mdb-100")
+    assert handle._index.dataset_id == dataset_id
+    assert handle._index.validators is None
+    handle.close()
+    # The index the build installed replaced what was kept beside it.
+    assert (tmp_path / "mdb-100" / "static.db").is_file()
+    assert not sidecar.exists()
 
 
 @pytest.mark.parametrize("now", [{"Cache-Control": "no-store"}, {"Vary": "*"}, {}])
@@ -823,10 +973,7 @@ async def test_a_matching_download_replaces_the_cached_validators(
     _serve_zip(mock_api, now)
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         (await client.get_transit_feed_from_urls(url)).close()
-    assert (
-        StaticIndex.stored_dataset(tmp_path / _direct_cache_key(url) / "static.db")
-        is None
-    )
+    assert load_validators(_sidecar(tmp_path, url)) is None
 
 
 async def test_a_matching_download_replaces_the_served_validators(
@@ -844,67 +991,6 @@ async def test_a_matching_download_replaces_the_served_validators(
             handle.close()
     _first, _second, third = _gets(mock_api)
     assert "If-Modified-Since" not in third.headers
-
-
-def test_a_best_effort_validator_write_waits_for_no_reader(tmp_path: Path) -> None:
-    zip_path = tmp_path / "gtfs.zip"
-    zip_path.write_bytes(build_gtfs_zip_bytes())
-    db = tmp_path / "static.db"
-    StaticIndex.build(zip_path, str(db), "ds", None).close()
-    index = StaticIndex.open_cached(db, "ds")
-    assert index is not None
-    reader = sqlite3.connect(db)
-    outcome: list[str] = []
-
-    def write() -> None:
-        try:
-            index.store_validators(_no_vary("http://x/"), busy_timeout_ms=0)
-            outcome.append("stored")
-        except sqlite3.OperationalError:
-            outcome.append("busy")
-
-    try:
-        reader.execute("BEGIN")
-        reader.execute("SELECT * FROM meta").fetchall()  # a reader holds it
-        writer = threading.Thread(target=write, daemon=True)
-        writer.start()
-        # Without the short timeout the write would wait for the reader
-        # (sqlite's 5 s default) and succeed once it is gone below.
-        writer.join(2)
-    finally:
-        reader.rollback()
-        reader.close()
-    writer.join(10)
-    try:
-        assert outcome == ["busy"]
-        assert index.validators is None
-        # The connection's own timeout is back for everything else.
-        assert index._conn.execute("PRAGMA busy_timeout").fetchone() == (5000,)
-    finally:
-        index.close()
-    assert StaticIndex.stored_dataset(db) is None
-
-
-async def test_a_cached_open_writes_validators_on_a_short_timeout(
-    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    url = mock_api.url(STATIC_PATH)
-    _serve_zip(mock_api)
-    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
-        (await client.get_transit_feed_from_urls(url)).close()
-    timeouts: list[int | None] = []
-
-    def recording(
-        _index: StaticIndex, _validators: object, *, busy_timeout_ms: int | None = None
-    ) -> None:
-        timeouts.append(busy_timeout_ms)
-
-    monkeypatch.setattr(StaticIndex, "store_validators", recording)
-    _serve_zip(mock_api, {"ETag": WEAK})
-    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
-        (await client.get_transit_feed_from_urls(url)).close()
-    assert timeouts == [transit._BEST_EFFORT_BUSY_MS]
-    assert transit._BEST_EFFORT_BUSY_MS <= 100
 
 
 async def test_a_weak_304_revalidates_a_kept_strong_etag(mock_api: MockApi) -> None:
@@ -966,20 +1052,6 @@ async def test_a_refresh_with_unsendable_served_validators_uses_the_cached_file(
             handle.close()
     _first, revalidation = _gets(mock_api)
     assert revalidation.headers["If-Modified-Since"] == MODIFIED
-
-
-def test_validators_kept_without_a_request_key_are_none(tmp_path: Path) -> None:
-    # As an index written before the key was kept: what its validators
-    # may be sent with is unknown, so they are not sent.
-    zip_path = tmp_path / "gtfs.zip"
-    zip_path.write_bytes(build_gtfs_zip_bytes())
-    db = tmp_path / "static.db"
-    kept = DatasetValidators(WEAK, None, "ab" * 32, (), "ef" * 32)
-    StaticIndex.build(zip_path, str(db), "ds", None, validators=kept).close()
-    with sqlite3.connect(db) as conn:
-        conn.execute("DELETE FROM meta WHERE key = 'http_request_sha256'")
-    conn.close()
-    assert StaticIndex.stored_dataset(db) is None
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -1104,9 +1176,7 @@ async def test_a_304_that_adds_a_vary_rekeys_the_cached_validators(
     _serve_zip(mock_api, {"Last-Modified": MODIFIED, "Vary": "Accept"})
     async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
         (await client.get_transit_feed_from_urls(url)).close()
-        stored = StaticIndex.stored_dataset(
-            tmp_path / _direct_cache_key(url) / "static.db"
-        )
+        stored = load_validators(_sidecar(tmp_path, url))
         assert stored is not None
         assert stored[1].vary == ("accept",)
         # Another Accept now asks anew: the kept copy may be another variant.
@@ -1135,8 +1205,7 @@ async def test_a_304_that_forbids_reuse_drops_the_cached_validators(
             assert {stop.id for stop in again.stops} == FIXTURE_STOPS
         finally:
             again.close()
-    db = tmp_path / _direct_cache_key(url) / "static.db"
-    assert StaticIndex.stored_dataset(db) is None
+    assert not _sidecar(tmp_path, url).exists()
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -1165,8 +1234,7 @@ async def test_a_304_that_forbids_reuse_drops_the_served_validators(
     assert revalidation.headers["If-Modified-Since"] == MODIFIED
     assert "If-Modified-Since" not in unconditional.headers
     if cached:
-        db = tmp_path / _direct_cache_key(url) / "static.db"
-        assert StaticIndex.stored_dataset(db) is None
+        assert not _sidecar(tmp_path, url).exists()
 
 
 def test_what_a_matching_304_updates() -> None:
@@ -1195,6 +1263,15 @@ def test_what_a_matching_304_updates() -> None:
         == kept
     )  # no Vary to key: unknown fields don't matter
     assert transit._revalidated(kept, {"Vary": "Accept"}, NOW, None) is None
+    strong = DatasetValidators('"a"', None, "ab" * 32, (), key)
+    # A weak 304 selects a kept strong tag (weak comparison), and its ETag
+    # replaces the stored one; a Last-Modified it adds is kept.
+    assert transit._revalidated(
+        strong, {"ETag": 'W/"a"'}, NOW, {}
+    ) == dataclasses.replace(strong, etag='W/"a"')
+    assert transit._revalidated(
+        strong, {"ETag": '"a"', "Last-Modified": MODIFIED}, NOW, {}
+    ) == dataclasses.replace(strong, last_modified=MODIFIED)
     assert transit._revalidated(kept, {"Vary": "*"}, NOW, {}) is None
     assert transit._revalidated(kept, {"Cache-Control": "no-store"}, NOW, {}) is None
 
@@ -1208,23 +1285,28 @@ def test_what_a_response_keyed_by_unknown_fields_keeps() -> None:
     assert transit._to_keep({"Last-Modified": MODIFIED}, NOW, url, None) is not None
 
 
-def test_validators_are_replaced_only_in_the_dataset_named(tmp_path: Path) -> None:
+def test_validators_are_kept_only_beside_the_dataset_named(tmp_path: Path) -> None:
     zip_path = tmp_path / "gtfs.zip"
     zip_path.write_bytes(build_gtfs_zip_bytes())
     db = tmp_path / "static.db"
+    sidecar = tmp_path / "static.validators.json"
     StaticIndex.build(zip_path, str(db), "ds", None).close()
     kept = _no_vary("http://x/")
-    assert StaticIndex.replace_validators(db, "other", kept) is False
-    assert StaticIndex.stored_dataset(db) is None
-    assert StaticIndex.replace_validators(db, "ds", kept, busy_timeout_ms=0) is True
-    assert StaticIndex.stored_dataset(db) == ("ds", kept)
-    assert StaticIndex.replace_validators(db, "ds", None) is True
-    assert StaticIndex.stored_dataset(db) is None
-    # No index there, or none that can be read: nothing kept, nothing raised.
-    assert StaticIndex.replace_validators(tmp_path / "missing.db", "ds", kept) is False
-    junk = tmp_path / "junk.db"
-    junk.write_bytes(b"not a database")
-    assert StaticIndex.replace_validators(junk, "ds", kept) is False
+    transit._replace_kept(db, "other", kept)
+    assert not sidecar.exists()
+    transit._replace_kept(db, "ds", kept)
+    assert load_validators(sidecar) == ("ds", kept)
+    transit._replace_kept(db, "ds", None)
+    assert not sidecar.exists()
+    # No index there (a directory purged too), or none that can be read:
+    # nothing kept, nothing raised.
+    transit._replace_kept(tmp_path / "gone" / "static.db", "ds", kept)
+    assert not (tmp_path / "gone").exists()
+    junk = tmp_path / "junk"
+    junk.mkdir()
+    (junk / "static.db").write_bytes(b"not a database")
+    transit._replace_kept(junk / "static.db", "ds", kept)
+    assert not (junk / "static.validators.json").exists()
 
 
 async def test_a_purge_while_a_304_updates_the_cached_validators(
@@ -1239,15 +1321,15 @@ async def test_a_purge_while_a_304_updates_the_cached_validators(
     ):
         handle = await client.get_transit_feed_from_urls(url)
         try:
-            replace = StaticIndex.replace_validators
+            replace = transit._replace_kept
             entered, release = threading.Event(), threading.Event()
 
-            def held(*args: Any, **kwargs: Any) -> bool:
+            def held(*args: Any) -> None:
                 entered.set()
                 assert release.wait(10)
-                return replace(*args, **kwargs)
+                replace(*args)
 
-            monkeypatch.setattr(StaticIndex, "replace_validators", held)
+            monkeypatch.setattr(transit, "_replace_kept", held)
             mock_api.get(
                 STATIC_PATH,
                 status=304,
@@ -1265,3 +1347,175 @@ async def test_a_purge_while_a_304_updates_the_cached_validators(
         finally:
             handle.close()
     assert not feed_dir.exists()
+
+
+@pytest.mark.parametrize("left", ["missing", "other dataset", "torn"])
+async def test_an_index_without_its_validators_beside_it_is_asked_unconditionally(
+    mock_api: MockApi, tmp_path: Path, left: str
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (await client.get_transit_feed_from_urls(url)).close()
+    sidecar = _sidecar(tmp_path, url)
+    stored = load_validators(sidecar)
+    assert stored is not None
+    if left == "missing":
+        # As a crash between the index's install and the write leaves it.
+        sidecar.unlink()
+    elif left == "other dataset":
+        # As a crash leaves the previous dataset's beside a new index.
+        save_validators(sidecar, "sha256:" + "0" * 64, stored[1])
+    else:
+        sidecar.write_bytes(json.dumps(_record())[:20].encode())
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    events: list[StaticBuildProgress] = []
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        (
+            await client.get_transit_feed_from_urls(url, on_progress=events.append)
+        ).close()
+    _first, again = _gets(mock_api)
+    assert "If-Modified-Since" not in again.headers
+    # The same bytes: the cached index opened, and what the response
+    # offered is kept beside it again.
+    assert {event.phase for event in events} == {StaticBuildPhase.DOWNLOAD}
+    assert load_validators(sidecar) == stored
+
+
+async def test_a_build_another_overtook_keeps_its_validators_for_neither(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    build = StaticIndex.build.__func__  # type: ignore[attr-defined]
+    theirs = "sha256:" + "1" * 64
+
+    def overtaken(
+        cls: type[StaticIndex],
+        zip_path: Path,
+        db_target: str,
+        _ours: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        # Another build of the target installs its dataset over ours.
+        return build(cls, zip_path, db_target, theirs, *args, **kwargs)
+
+    monkeypatch.setattr(StaticIndex, "build", classmethod(overtaken))
+    _serve_zip(mock_api, {"Last-Modified": MODIFIED})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            assert handle._index.dataset_id == theirs
+            # This response's validators are not the other dataset's.
+            assert handle._index.validators is None
+        finally:
+            handle.close()
+    assert not _sidecar(tmp_path, url).exists()
+
+
+async def test_an_open_from_the_cache_leaves_the_kept_validators(
+    mock_api: MockApi, feeds_client_cached: MobilityFeedsClient, tmp_path: Path
+) -> None:
+    feed = with_base(GTFS_FEED, mock_api.url())
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    for _ in range(2):
+        mock_api.get("/v1/feeds/mdb-100", payload=feed)
+        mock_api.get("/v1/gtfs_feeds/mdb-100", payload=feed)
+        mock_api.get("/v1/gtfs_feeds/mdb-100/gtfs_rt_feeds", payload=[])
+    _serve_zip(mock_api, path=ZIP_PATH)
+    handle = await feeds_client_cached.get_transit_feed("mdb-100")
+    dataset_id = handle._index.dataset_id
+    handle.close()
+    sidecar = tmp_path / "mdb-100" / "static.validators.json"
+    kept = _no_vary(mock_api.url(ZIP_PATH))
+    save_validators(sidecar, dataset_id, kept)
+    # Opened from the cache, nothing asked: no response to keep any from.
+    (await feeds_client_cached.get_transit_feed("mdb-100")).close()
+    assert len(_gets(mock_api, ZIP_PATH)) == 1
+    assert load_validators(sidecar) == (dataset_id, kept)
+
+
+async def test_a_304_to_the_served_validators_rewrites_the_kept_ones(
+    mock_api: MockApi, tmp_path: Path
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"ETag": STRONG})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            mock_api.get(
+                STATIC_PATH,
+                status=304,
+                headers={"ETag": STRONG, "Last-Modified": MODIFIED},
+            )
+            assert await handle.refresh_static() is False
+            dataset_id, served = handle._index.dataset_id, handle._index.validators
+        finally:
+            handle.close()
+    assert served is not None
+    assert (served.etag, served.last_modified) == (STRONG, MODIFIED)
+    assert load_validators(_sidecar(tmp_path, url)) == (dataset_id, served)
+
+
+async def test_validators_the_cache_cannot_keep_still_serve_the_handle(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    monkeypatch.setattr(transit, "save_validators", _refuse)
+    _serve_zip(mock_api, {"ETag": STRONG})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            built = handle._index.validators
+            assert built is not None  # from the response that was built
+            mock_api.get(
+                STATIC_PATH,
+                status=304,
+                headers={"ETag": STRONG, "Last-Modified": MODIFIED},
+            )
+            assert await handle.refresh_static() is False
+            mock_api.get(STATIC_PATH, status=304, headers={"ETag": STRONG})
+            assert await handle.refresh_static() is False
+        finally:
+            handle.close()
+    _first, revalidation, again = _gets(mock_api)
+    assert revalidation.headers["If-None-Match"] == STRONG
+    assert "If-Modified-Since" not in revalidation.headers
+    # What the first 304 added, kept on the handle though not on disk.
+    assert again.headers["If-Modified-Since"] == MODIFIED
+    assert not _sidecar(tmp_path, url).exists()
+
+
+@pytest.mark.parametrize("fails", ["ticket", "write"])
+async def test_a_304_whose_validators_the_cache_cannot_take_still_updates_the_handle(
+    mock_api: MockApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    url = mock_api.url(STATIC_PATH)
+    _serve_zip(mock_api, {"ETag": STRONG})
+    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+        handle = await client.get_transit_feed_from_urls(url)
+        try:
+            if fails == "ticket":
+                taken = transit.ticket
+                calls: list[object] = []
+
+                def unreachable(*paths: Path) -> Any:
+                    calls.append(paths)
+                    if len(calls) > 1:  # the acquisition's, then the write's
+                        raise OSError("the cache directory is unreachable")
+                    return taken(*paths)
+
+                monkeypatch.setattr(transit, "ticket", unreachable)
+            else:
+                monkeypatch.setattr(transit, "save_validators", _refuse)
+            mock_api.get(
+                STATIC_PATH,
+                status=304,
+                headers={"ETag": STRONG, "Last-Modified": MODIFIED},
+            )
+            assert await handle.refresh_static() is False
+            served = handle._index.validators
+            assert served is not None
+            assert served.last_modified == MODIFIED
+        finally:
+            handle.close()

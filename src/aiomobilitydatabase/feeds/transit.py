@@ -58,7 +58,7 @@ from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
     redact,
 )
-from .const import STATIC_DB_FILENAME
+from .const import STATIC_DB_FILENAME, STATIC_VALIDATORS_FILENAME
 from .exceptions import (
     FeedParseError,
     MobilityFeedsError,
@@ -142,7 +142,9 @@ from .static_index import (
     TripInstanceCalls,
     TripSummary,
     gtfs_time_offset,
+    load_validators,
     repetition_trip_id,
+    save_validators,
 )
 
 if TYPE_CHECKING:
@@ -564,14 +566,59 @@ class _Closing:
 
 
 class _Unchanged(Enum):
-    """``keep``'s default: leave the validators an index keeps as they are."""
+    """``keep``'s default: no response offered validators (see :func:`_open_loaded`)."""
 
     TOKEN = 0
 
 
-# How long a best-effort validator write waits for another connection's
-# lock on a shared index: briefly, as failing costs only a later download.
-_BEST_EFFORT_BUSY_MS = 100
+def _sidecar(db_path: Path) -> Path:
+    """Return where the validators of the index at ``db_path`` are kept."""
+    return db_path.with_name(STATIC_VALIDATORS_FILENAME)
+
+
+def _keep_validators(
+    index: StaticIndex, db_path: Path | None, validators: DatasetValidators | None
+) -> None:
+    """Make ``validators`` what ``index``'s dataset revalidates with (worker thread).
+
+    On the index, as the response offered them, and in the sidecar beside
+    ``db_path`` (none for an index in memory), None included: what was
+    kept no longer stands. The write is best effort, under the feed
+    directory's ticket: an index whose sidecar can't be written is still
+    the dataset. A later open then finds what was kept before -- for
+    another dataset, so nothing (see :func:`_kept_for`), or an earlier
+    response's validators for this same one -- or no sidecar at all.
+    """
+    index.validators = validators
+    if db_path is not None:
+        with suppress(OSError):
+            save_validators(_sidecar(db_path), index.dataset_id, validators)
+
+
+def _kept_for(db_path: Path) -> tuple[str, DatasetValidators] | None:
+    """Return the validators kept beside the index at ``db_path``, with its dataset.
+
+    Only those the sidecar keeps for the dataset the index holds: one a
+    crash, a failed write or another writer left beside another dataset's
+    index is none. Worker thread, under the feed directory's ticket.
+    """
+    kept = load_validators(_sidecar(db_path))
+    if kept is None or StaticIndex.stored_dataset(db_path) != kept[0]:
+        return None
+    return kept
+
+
+def _replace_kept(
+    db_path: Path, dataset_id: str, validators: DatasetValidators | None
+) -> None:
+    """Keep ``validators`` beside the index at ``db_path`` if it holds ``dataset_id``.
+
+    An index another acquisition installed meanwhile keeps its own (see
+    :func:`save_validators` for None). Raises ``OSError`` when the sidecar
+    can't be written. Worker thread, under the feed directory's ticket.
+    """
+    if StaticIndex.stored_dataset(db_path) == dataset_id:
+        save_validators(_sidecar(db_path), dataset_id, validators)
 
 
 def _open_loaded(
@@ -588,21 +635,18 @@ def _open_loaded(
     than failing every open. Damage only a later query reads is that
     query's FeedParseError.
 
-    ``keep``: what a download that matched this index offered to keep
-    (None: nothing), replacing what its meta keeps. Best effort, waiting
-    only briefly for a reader of the shared file: an index whose meta
-    can't be written is still the dataset, and the next open revalidates
-    with what it kept before (validators of an earlier response that
-    delivered these same bytes), or asks unconditionally.
+    ``keep``: what a response that matched this index offered to keep
+    (None: nothing), see :func:`_keep_validators`. By default no response
+    did: the index revalidates with nothing, and the sidecar is left as
+    it is.
     """
     index = StaticIndex.open_cached(db_path, dataset_id)
     if index is None:
         return None
     try:
         snapshot = _Snapshot.of(index)
-        if not isinstance(keep, _Unchanged) and keep != index.validators:
-            with suppress(sqlite3.Error):
-                index.store_validators(keep, busy_timeout_ms=_BEST_EFFORT_BUSY_MS)
+        if not isinstance(keep, _Unchanged):
+            _keep_validators(index, db_path, keep)
     except DamagedIndexError:
         index.close()
         return None
@@ -783,9 +827,11 @@ class _StaticSource:
     ETag, else the sha256 of its bytes.
 
     ``revalidate``, set by a refresh, makes the GET conditional on the
-    served index's validators; an open, or a refresh whose served index
-    has none that may be sent, revalidates with the cached index's own
-    instead (see :meth:`TransitFeedHandle._revalidation`).
+    served index's validators. An open, or a refresh whose served index
+    has none for this URL, revalidates with those kept beside the cached
+    index instead (see :meth:`TransitFeedHandle._revalidation`). Validators
+    for this URL whose Vary doesn't match the request go unsent: the GET
+    is then unconditional, with no fallback.
     """
 
     url: str
@@ -795,8 +841,8 @@ class _StaticSource:
     headers: Mapping[str, str] | None
     direct: bool = False
     # A refresh's: the served index's validators. A 304 identifying them
-    # means the handle is current (_NotModifiedError); without any, the
-    # cached index's are used, as for an open.
+    # means the handle is current (_NotModifiedError); without any for
+    # this URL, those kept beside the cached index are used, as for an open.
     revalidate: DatasetValidators | None = None
 
 
@@ -3142,8 +3188,8 @@ class TransitFeedHandle:
                 and db_path is not None
                 and held is not None
             ):
-                # What this response offered replaces what the index kept,
-                # None included: those validators no longer stand.
+                # What this response offered replaces what was kept beside
+                # the index, None included: those validators no longer stand.
                 cached = await cls._open_cached(
                     db_path, dataset_id, held, keep=download.validators
                 )
@@ -3176,20 +3222,19 @@ class TransitFeedHandle:
         A refresh's are the served index's (``source.revalidate``; no id:
         a 304 means the handle is current). When it keeps none for
         ``source.url``, and for an open, a direct source with a cache uses
-        the cached index's, read under the feed directory's ticket (a 304
-        then opens that index, whichever dataset it holds). Either only
-        when kept for ``source.url`` itself. Whether the request may carry
-        them is decided as it is sent (see :meth:`_get_dataset`). (None,
-        None): ask unconditionally.
+        those kept beside the cached index for the dataset it holds, read
+        under the feed directory's ticket (see :func:`_kept_for`; a 304
+        then opens that index, if it still holds that dataset). Either
+        only when kept for ``source.url`` itself. Whether the request may
+        carry them is decided as it is sent (see :meth:`_get_dataset`).
+        (None, None): ask unconditionally.
         """
         url_sha256 = _url_sha256(source.url)
         if source.revalidate is not None and source.revalidate.url_sha256 == url_sha256:
             return None, source.revalidate
         if not source.direct or db_path is None or held is None:
             return None, None
-        stored = await asyncio.to_thread(
-            run, held, partial(StaticIndex.stored_dataset, db_path)
-        )
+        stored = await asyncio.to_thread(run, held, partial(_kept_for, db_path))
         if stored is None or stored[1].url_sha256 != url_sha256:
             return None, None
         return stored
@@ -3206,8 +3251,8 @@ class TransitFeedHandle:
 
         One worker step (see :func:`_open_loaded`) under the feed
         directory's ticket: an index it opens is closed if its awaiter was
-        cancelled or a purge came meanwhile. ``keep``: validators to keep
-        in its meta, None included (default: leave them).
+        cancelled or a purge came meanwhile. ``keep``: validators a
+        matching response offered, None included (default: no response).
         """
         return await _worker(
             partial(_open_loaded, db_path, dataset_id, keep), _close_loaded, held=held
@@ -3415,7 +3460,9 @@ class TransitFeedHandle:
         ``held``; an index finished after its awaiter left, or under a
         purge, is closed. ``scratch`` holds the zip, which the build reads
         as one of its readers: if the awaiter leaves, the build's thread
-        removes it once done. ``validators`` are kept in the index's meta.
+        removes it once done. ``validators``, what the response offered,
+        are kept for the index (see :func:`_keep_validators`) when it holds
+        this dataset -- not when another build installed its own meanwhile.
         """
         build_progress: Callable[[int, int | None], None] | None = None
         if on_progress is not None:
@@ -3440,13 +3487,15 @@ class TransitFeedHandle:
                 timezone_name,
                 build_progress,
                 cancelled=cancelled,
-                validators=validators,
             )
             try:
-                return _Loaded(index, _Snapshot.of(index))
+                loaded = _Loaded(index, _Snapshot.of(index))
+                if index.dataset_id == dataset_id:
+                    _keep_validators(index, db_path, validators)
             except BaseException:
                 index.close()
                 raise
+            return loaded
 
         return await _worker(build, _close_loaded, scratch, held=held)
 
@@ -5343,9 +5392,11 @@ class TransitFeedHandle:
         identification).
 
         The GET is conditional on the served index's validators: a 304
-        identifying them returns False with nothing downloaded. When the
-        served index keeps none that may be sent, a cached index's are
-        used (a 304 opens it, and its dataset is compared as above).
+        identifying them returns False with nothing downloaded. Only when
+        the served index keeps none for this URL are those kept beside the
+        cached index used (a 304 opens it, and its dataset is compared as
+        above); ones for this URL that the request's Vary fields rule out
+        make the GET unconditional.
         """
         probed = await self._probe_direct_dataset_id(self._client, direct)
         if probed is not None and probed == self._index.dataset_id:
@@ -5379,27 +5430,28 @@ class TransitFeedHandle:
     ) -> None:
         """Keep what a 304 made of the served index's validators.
 
-        On the handle, and in its cached index file when it still holds the
-        served dataset: best effort, under the feed directory's ticket, as
-        a cached open keeps them (see :func:`_open_loaded`); a purge
-        meanwhile leaves nothing to keep them in.
+        On the handle, as the 304 left them, and beside its cached index
+        when that still holds the served dataset (see :func:`_replace_kept`):
+        best effort, under the feed directory's ticket, as a cached open
+        keeps them (see :func:`_keep_validators`). A purge meanwhile leaves
+        nothing to keep them in; a cache that can't be reached or written
+        leaves them on the handle only.
         """
         self._index.validators = validators
         root = self._client.cache_dir
         if root is None:
             return
         feed_dir = root / self._feed_key
-        held = await asyncio.to_thread(ticket, root, feed_dir)
-        with suppress(DirectoryPurgedError):
+        with suppress(DirectoryPurgedError, OSError):
+            held = await asyncio.to_thread(ticket, root, feed_dir)
             await asyncio.to_thread(
                 run,
                 held,
                 partial(
-                    StaticIndex.replace_validators,
+                    _replace_kept,
                     feed_dir / STATIC_DB_FILENAME,
                     self._index.dataset_id,
                     validators,
-                    busy_timeout_ms=_BEST_EFFORT_BUSY_MS,
                 ),
             )
 

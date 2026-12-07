@@ -6,9 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import re
-import tempfile
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -27,6 +25,7 @@ from ..exceptions import MobilityDatabaseNotFoundError
 from ..models import BoundingBox, BoundingFilterMethod, EntityType
 from ._bounds import Box, matches
 from ._cache_dirs import EXPORT_DIR, DirectoryPurgedError, Ticket, run, ticket
+from ._cache_dirs import replace_file as _replace
 from ._catalog_csv import (
     CatalogFormatError,
     CatalogRows,
@@ -768,18 +767,6 @@ def _copy_paths(root: Path, url: str) -> tuple[Path, Path]:
     name = hashlib.sha256(url.encode()).hexdigest()[:16]
     directory = root / EXPORT_DIR
     return directory / f"{name}.csv", directory / f"{name}.json"
-
-
-def _replace(path: Path, data: bytes) -> None:
-    """Write ``data`` to ``path`` atomically: a scratch file, then a rename."""
-    fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".part")
-    try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(data)
-        Path(scratch).replace(path)
-    except BaseException:
-        Path(scratch).unlink(missing_ok=True)
-        raise
 
 
 def _copyable(stored: Stored[_Export]) -> bool:

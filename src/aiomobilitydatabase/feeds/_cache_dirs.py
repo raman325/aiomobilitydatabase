@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import threading
 import unicodedata
 from collections.abc import Callable
@@ -260,6 +261,24 @@ def purge_cache(root: Path, feed_id: str | None) -> None:
     if not root.exists():
         return  # nothing cached yet: the directory is made on first use
     purge(root, lambda: _remove_children(root))
+
+
+def replace_file(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically: a scratch file, then a rename.
+
+    The scratch file sits beside ``path`` (``<name><random>.part``), so the
+    rename never crosses filesystems: a reader finds the old bytes or the
+    new, never a part. Raises ``OSError`` when it can't be written; the
+    scratch file is removed then.
+    """
+    fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        Path(scratch).replace(path)
+    except BaseException:
+        Path(scratch).unlink(missing_ok=True)
+        raise
 
 
 def _gone(_function: object, _path: object, exc: BaseException) -> None:
