@@ -15,7 +15,8 @@ import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
-from aiomobilitydatabase._geo import _EARTH_RADIUS_M
+from aiomobilitydatabase import BoundingBox
+from aiomobilitydatabase._geo import _EARTH_RADIUS_M, distance_to_box_m
 from aiomobilitydatabase.feeds import geo
 from aiomobilitydatabase.feeds.geo import (
     Circle,
@@ -1568,3 +1569,58 @@ def test_distance_helpers_are_exported_from_the_package() -> None:
     assert feeds.great_circle_m is geo.great_circle_m
     assert feeds.in_circle is geo.in_circle
     assert {"great_circle_m", "in_circle"} <= set(feeds.__all__)
+
+
+def _equivalent_longitude(longitude: float) -> float:
+    """The longitude in [-180, 180) naming the same meridian, exactly."""
+    turn = Fraction(longitude) % 360
+    return float(turn if turn < 180 else turn - 360)
+
+
+# Far past 180, where a float's spacing (2**-7 degrees at 3.6e13, 2 degrees
+# at 1.1e16) dwarfs a metre.
+_FAR_LONGITUDES = [3.6e13, 3.6e13 + 45.5, 1.1e16, -1.1e16, 1.1e16 + 6]
+_OFFSETS = [0.3, 0.7, 1.1, -0.3, -0.7, -1.1]  # degrees east of the centre
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+@pytest.mark.parametrize("offset", _OFFSETS)
+def test_a_polygon_meets_a_far_centre_as_its_in_range_equivalent(
+    longitude: float, offset: float
+) -> None:
+    centre = _equivalent_longitude(longitude)
+    west, east = sorted((centre + offset, centre + offset + math.copysign(0.2, offset)))
+    polygon = FlexPolygon(
+        exterior=(
+            (9.99, west),
+            (9.99, east),
+            (10.01, east),
+            (10.01, west),
+            (9.99, west),
+        ),
+        holes=(),
+    )
+    reach = abs(offset) * 111_000 * math.cos(math.radians(10.0))
+    for radius in (0.0, reach * 0.98, reach * 1.02, reach + 30_000):
+        far, near = Circle(10.0, longitude, radius), Circle(10.0, centre, radius)
+        assert polygon_overlaps_circle(polygon, far) == polygon_overlaps_circle(
+            polygon, near
+        )
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+@pytest.mark.parametrize("offset", _OFFSETS)
+def test_a_feed_box_is_as_far_from_a_far_centre_as_from_its_equivalent(
+    longitude: float, offset: float
+) -> None:
+    centre = _equivalent_longitude(longitude)
+    west, east = sorted((centre + offset, centre + offset + math.copysign(0.2, offset)))
+    box = BoundingBox(
+        minimum_latitude=9.99,
+        maximum_latitude=10.01,
+        minimum_longitude=west,
+        maximum_longitude=east,
+    )
+    assert distance_to_box_m(Circle(10.0, longitude, 0.0), box) == distance_to_box_m(
+        Circle(10.0, centre, 0.0), box
+    )

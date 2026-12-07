@@ -6,6 +6,7 @@ import io
 import math
 import zipfile
 from collections.abc import AsyncGenerator
+from fractions import Fraction
 
 import pytest
 from hypothesis import given, settings
@@ -305,6 +306,70 @@ def test_a_centre_past_or_near_180_finds_points_across_the_antimeridian(
     held = [i for i, point in enumerate(points) if in_circle(zone, *point)]
     assert held == [len(far), len(far) + 1, len(far) + 2]
     assert set(held) <= set(candidates)
+
+
+def _equivalent(longitude: float) -> float:
+    """The longitude in [-180, 180) naming the same meridian, exactly."""
+    turn = Fraction(longitude) % 360
+    return float(turn if turn < 180 else turn - 360)
+
+
+# Far past 180, where a float's spacing (2**-7 degrees at 3.6e13, 2 degrees
+# at 1.1e16) dwarfs a metre: each names an in-range meridian exactly.
+_FAR_LONGITUDES = [
+    3.6e13,
+    3.6e13 + 45.5,
+    1.1e16,
+    -1.1e16,
+    360.0 * 30_555_555_555_555 + 120.0,
+]
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+@pytest.mark.parametrize("radius", [0.0, 50.0, 5_000.0])
+def test_a_centre_far_past_180_holds_what_its_in_range_equivalent_does(
+    longitude: float, radius: float
+) -> None:
+    """The circle is its in-range equivalent's: in_circle and the grid hold
+    the same points as for that circle, its own centre included."""
+    equivalent = _equivalent(longitude)
+    zone = Circle(10.0, longitude, radius)
+    same = Circle(10.0, equivalent, radius)
+    assert great_circle_m(10.0, longitude, 10.0, equivalent) == 0.0
+    step = max(radius, 1.0) / _M_PER_DEG_LAT / 10  # across and around it
+    offsets = range(-30, 31, 3)
+    near = [(10.0 + i * step, equivalent + j * step) for i in offsets for j in offsets]
+    far = [
+        (float(lat), float(lon))
+        for lat in range(-60, 61, 10)
+        for lon in range(-170, 171, 20)
+    ]
+    points = [*far, *near]
+    candidates = PointGrid(points).candidates(zone)
+    assert candidates is not None
+    held = [i for i, point in enumerate(points) if in_circle(zone, *point)]
+    assert held == [i for i, point in enumerate(points) if in_circle(same, *point)]
+    assert len(far) + near.index((10.0, equivalent)) in held
+    assert set(held) <= set(candidates)
+
+
+@pytest.mark.parametrize("longitude", _FAR_LONGITUDES)
+def test_a_point_far_past_180_is_a_candidate_of_a_circle_holding_it(
+    longitude: float,
+) -> None:
+    """A point's longitude far past 180 is wrapped onto its column exactly,
+    as the circle's centre is."""
+    zone = Circle(10.0, _equivalent(longitude), 50.0)
+    far = [
+        (float(lat), float(lon))
+        for lat in range(-60, 61, 10)
+        for lon in range(-170, 171, 20)
+    ]
+    points = [*far, (10.0, longitude)]
+    assert in_circle(zone, 10.0, longitude)
+    candidates = PointGrid(points).candidates(zone)
+    assert candidates is not None
+    assert len(far) in candidates
 
 
 _latitudes = st.one_of(

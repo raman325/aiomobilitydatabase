@@ -113,6 +113,23 @@ def test_the_centre_s_longitude_is_normalized() -> None:
 
 
 @pytest.mark.parametrize(
+    ("longitude", "equivalent"),
+    [
+        # 1.1e11 turns: spaced 8 degrees apart, where adding a half turn
+        # before the modulo would round the centre off its meridian.
+        (360.0 * 111_111_111_111_112, 0.0),
+        (360.0 * 111_111_111_111_112 + 120.0, 120.0),
+        (-360.0 * 111_111_111_111_112 - 40.0, -40.0),
+    ],
+)
+def test_a_centre_far_past_180_has_its_in_range_equivalent_s_boxes(
+    longitude: float, equivalent: float
+) -> None:
+    zone = Circle(10.0, longitude, 1000.0)
+    assert zone.bounding_boxes() == Circle(10.0, equivalent, 1000.0).bounding_boxes()
+
+
+@pytest.mark.parametrize(
     "zone",
     [
         Circle(math.nan, 0.0, 1000.0),

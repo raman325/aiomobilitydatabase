@@ -81,9 +81,7 @@ class Circle:
         dlon_deg = _longitude_half_width(self.latitude, padded_m)
         if dlon_deg is None:
             return [box(-_HALF_TURN_DEG, _HALF_TURN_DEG)]
-        # A modulo that rounds up to 360 puts the centre at +180: still the
-        # antimeridian, and split below like any other.
-        centre = (self.longitude + _HALF_TURN_DEG) % _FULL_TURN_DEG - _HALF_TURN_DEG
+        centre = _wrapped_longitude(self.longitude)
         west, east = centre - dlon_deg, centre + dlon_deg
         if west < -_HALF_TURN_DEG:
             return [
@@ -98,6 +96,25 @@ class Circle:
         return [box(west, east)]
 
 
+def _wrapped_longitude(longitude: float) -> float:
+    """Return ``longitude`` wrapped onto [-180, 180), exactly.
+
+    One already there is returned as it is, as is one that isn't finite.
+    ``math.fmod`` is exact, and so is the one turn then added or taken (its
+    operands are within a factor of two of each other), so a longitude far
+    past 180 -- where a float's spacing dwarfs a metre -- lands on the very
+    meridian it names, which ``(x + 180) % 360 - 180`` rounds.
+    """
+    if -_HALF_TURN_DEG <= longitude < _HALF_TURN_DEG or not math.isfinite(longitude):
+        return longitude
+    wrapped = math.fmod(longitude, _FULL_TURN_DEG)
+    if wrapped >= _HALF_TURN_DEG:
+        return wrapped - _FULL_TURN_DEG
+    if wrapped < -_HALF_TURN_DEG:
+        return wrapped + _FULL_TURN_DEG
+    return wrapped
+
+
 def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in meters.
 
@@ -109,9 +126,13 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     triangle inequality. The atan2 form is conditioned well at both ends
     of the range, costs the same, and agrees with haversine to float
     precision over the short distances this library actually queries.
+    A longitude past 180, however far, is its meridian: each is wrapped
+    exactly (see :func:`_wrapped_longitude`) before the difference.
     """
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dlambda = math.radians(lon2 - lon1)
+    # Each wrapped first, exactly: a longitude far past 180 is still its
+    # meridian, which the difference of two such floats would round away.
+    dlambda = math.radians(_wrapped_longitude(lon2) - _wrapped_longitude(lon1))
     sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
     cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
     cos_phi2, sin_phi2 = math.cos(phi2), math.sin(phi2)
@@ -234,8 +255,11 @@ def _distance_m(latitude: float, longitude: float, box: _Box) -> float:
     A pole is on every meridian (measured from it, the trigonometry would
     leave a box reaching the pole a rounding residue away).
     Otherwise the nearest point is on a meridian side, the one nearer in
-    longitude by the same argument (both are measured).
+    longitude by the same argument (both are measured). A longitude far
+    past 180 is its meridian: wrapped exactly first (see
+    :func:`_wrapped_longitude`).
     """
+    longitude = _wrapped_longitude(longitude)
     if (
         abs(latitude) == _QUARTER_TURN_DEG  # a pole: on every meridian
         or (longitude - box.west) % _FULL_TURN_DEG <= box.east - box.west

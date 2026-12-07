@@ -666,7 +666,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   and `in_circle` are exported for your own distances, and
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's
-  `dataset_latitudes`/`dataset_longitudes` filters. To find every feed
+  `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,
+  however far, names the meridian it is equivalent to, exactly, wherever a
+  zone or a point is measured: these, the stop grid, GTFS-Flex zones and
+  feeds' boxes. To find every feed
   whose box meets a zone, use `get_gtfs_feeds_in(zone)` or
   `get_gbfs_feeds_in(zone)` on the catalog client or the public catalog
   (see [Catalog client](catalog.md)): the API client's `get_gtfs_feeds_in`
