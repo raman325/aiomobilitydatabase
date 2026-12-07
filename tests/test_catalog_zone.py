@@ -449,6 +449,11 @@ _PAGED: dict[str, tuple[str, str, Callable[..., dict[str, Any]]]] = {
     "GBFS": ("get_gbfs_feeds_in", GBFS_PATH, gbfs),
 }
 
+# The offsets read before a repeat raises: the GTFS list counts feeds, so its
+# first repeated full page is the error; a GBFS system's tail page may repeat
+# its versions, so GBFS reads one more.
+_REPEAT_OFFSETS = {"GTFS": ["0", "2"], "GBFS": ["0", "2", "4"]}
+
 
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
 async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
@@ -458,8 +463,8 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
     kind: str,
 ) -> None:
     """Each page the same full one: reading on would only repeat it, so
-    the paging stops with an error at the second page in a row adding
-    nothing."""
+    the paging stops with an error (GTFS at the first page adding nothing,
+    GBFS at the second in a row)."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -471,7 +476,7 @@ async def test_a_server_ignoring_the_offset_is_an_error_not_a_loop(
         match=rf"^API repeated a page of {kind} feeds$",
     ):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == _REPEAT_OFFSETS[kind]
 
 
 @pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
@@ -492,7 +497,7 @@ async def test_a_repeated_page_without_ids_is_an_error_too(
         mock_api.get(path, payload=page)
     with pytest.raises(MobilityDatabaseConnectionError):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == _REPEAT_OFFSETS[kind]
 
 
 def _versioned(feed: dict[str, Any], *versions: str) -> dict[str, Any]:
@@ -665,8 +670,7 @@ async def test_a_reordered_repeat_is_an_error_too(
     kind: str,
 ) -> None:
     """A server ignoring ``offset`` that shuffles its page each time still
-    adds nothing: the paging stops with an error at the second page in a
-    row adding nothing."""
+    adds nothing: the paging stops with an error, as for a plain repeat."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -678,7 +682,7 @@ async def test_a_reordered_repeat_is_an_error_too(
         match=rf"^API repeated a page of {kind} feeds$",
     ):
         await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
-    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", "2", "4"]
+    assert [q["offset"] for q in _sent(mock_api, path)] == _REPEAT_OFFSETS[kind]
 
 
 async def test_a_repeat_with_versions_reordered_is_an_error_too(

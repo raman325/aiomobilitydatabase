@@ -564,21 +564,24 @@ def _without_notices(reports: GtfsFeedValidationReports) -> GtfsFeedValidationRe
     )
 
 
-# Pages in a row adding no row that end a paging run as a loop (see _Paging).
-_IDLE_PAGES = 2
+# Pages in a row adding no row that end a paging run as a loop (see _Paging):
+# the GTFS list counts feeds, so a full page repeating only feeds already read
+# is a server ignoring ``offset``; a GBFS system's tail page may repeat it.
+_IDLE_PAGES = {"GTFS": 1, "GBFS": 2}
 
 
 class _Paging:
     """One paging run's rows (see :func:`_rows`), to tell progress from a loop.
 
     A server ignoring ``offset`` answers its first page every time, in
-    whatever order: reading on would never end, so two pages in a row
-    adding no row to those this run read are an invalid answer. One is
-    allowed: an older deployment applies ``limit`` to GBFS systems joined
-    with their versions but loads each system's versions in full, so a
-    system split across two pages comes whole on both, and the tail page
-    adds nothing -- an empty page or new systems follow it. A page adding
-    a row starts the count again.
+    whatever order: reading on would never end, so a full GTFS page adding
+    no feed to those this run read is an invalid answer, as are two GBFS
+    pages in a row adding no row. One GBFS page is allowed: an older
+    deployment applies ``limit`` to GBFS systems joined with their versions
+    but loads each system's versions in full, so a system split across two
+    pages comes whole on both, and the tail page adds nothing -- an empty
+    page or new systems follow it. A page adding a row starts the count
+    again.
     """
 
     def __init__(self, kind: str) -> None:
@@ -587,11 +590,11 @@ class _Paging:
         self._idle = 0
 
     def note(self, page: Iterable[BasicFeed]) -> None:
-        """Note a continuing page's rows, or raise at the second idle page."""
+        """Note a continuing page's rows, or raise at the last idle page allowed."""
         rows = set().union(*(_rows(feed) for feed in page))
         if rows <= self._seen:
             self._idle += 1
-            if self._idle == _IDLE_PAGES:
+            if self._idle == _IDLE_PAGES[self._kind]:
                 raise MobilityDatabaseConnectionError(
                     f"API repeated a page of {self._kind} feeds"
                 )
@@ -891,11 +894,11 @@ class MobilityDatabaseClient:
         Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
-        request at a time; a feed found more than once is one feed. Two
-        full pages in a row adding nothing to the feeds their query has
-        given (a server ignoring ``offset`` repeats its first page, in any
-        order) raise :class:`MobilityDatabaseConnectionError` rather than
-        reading on; an error from a page is raised as
+        request at a time; a feed found more than once is one feed. A full
+        page adding nothing to the feeds its query has given (a server
+        ignoring ``offset`` repeats its first page, in any order) raises
+        :class:`MobilityDatabaseConnectionError` rather than reading on;
+        an error from a page is raised as
         :meth:`get_gtfs_feeds` raises it.
         """
         found: dict[object, GtfsFeed] = {}
