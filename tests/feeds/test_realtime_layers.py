@@ -599,7 +599,7 @@ async def test_a_query_on_a_closed_handle_raises_before_any_request(
 
 
 async def test_a_close_while_a_query_s_fetch_waits_stops_it_for_a_refresh_too(
-    mock_api: MockApi,
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A query leading a fetch that waits for the URL (the cache runs one at
     a time), joined by a refresh: a close meanwhile sends nothing -- the
@@ -617,22 +617,39 @@ async def test_a_close_while_a_query_s_fetch_waits_stops_it_for_a_refresh_too(
         handle = await _handle(mock_api, client, skip=True, vehicles=True)
         mock_api.get(TU_PATH, status=500)
         mock_api.get(VP_PATH, respond=respond)
+        vp_url = mock_api.url(VP_PATH)
         # A first query holds the vehicle URL.
         first = asyncio.ensure_future(handle.get_vehicles())
         async with asyncio.timeout(10):
             await reached.wait()
         # A second query leads the next fetch, waiting for the URL ...
         leader = asyncio.ensure_future(handle.get_vehicles())
-        lock = handle._rt_cache._locks[mock_api.url(VP_PATH)]
+        lock = handle._rt_cache._locks[vp_url]
         async with asyncio.timeout(10):
             while not getattr(lock, "_waiters", None):  # noqa: ASYNC110
                 await asyncio.sleep(0)
-        # ... and the refresh joins it rather than leading one of its own.
         (waiting,) = handle._rt_cache._in_flight.values()
+        # ... and the refresh, past its TripUpdates layer, asks the cache for
+        # the vehicle URL: it runs on to wait for the leader's fetch at once.
+        asked = asyncio.Event()
+        cache_get = handle._rt_cache.get
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key == vp_url and asyncio.current_task() is refresh:
+                asked.set()
+            return await cache_get(key, *args, **kwargs)
+
+        monkeypatch.setattr(handle._rt_cache, "get", get)
         refresh = asyncio.ensure_future(handle.refresh_realtime())
-        for _ in range(5):
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            await asked.wait()
+        assert isinstance(
+            handle.realtime_errors[EntityType.TRIP_UPDATES], SourceConnectionError
+        )
+        # It joined the leader's fetch rather than leading one of its own,
+        # which would have replaced (or sat beside) the leader's in flight.
         assert list(handle._rt_cache._in_flight.values()) == [waiting]
+        assert not refresh.done()
         handle.close()
         release.set()
         async with asyncio.timeout(10):
