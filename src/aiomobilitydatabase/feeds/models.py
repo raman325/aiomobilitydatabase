@@ -392,8 +392,9 @@ class ArrivalsQuery:
     stop headsigns.
     ``limit``
     caps the merged, filtered result for this query as a whole,
-    nearest effective departure first; zero asks for an empty board and
-    ``None`` means unlimited (only allowed with an explicit ``end``).
+    nearest effective departure first; zero asks for an empty board
+    (answered without a read, as an empty filter is) and ``None`` means
+    unlimited (only allowed with an explicit ``end``).
     """
 
     stop_ids: Sequence[str]

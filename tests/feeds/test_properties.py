@@ -3485,12 +3485,16 @@ def _expected_rt_fetches(queries: list[ArrivalsQuery]) -> int:
 
     One per CALL, never per query -- except that a batch whose every query
     matches nothing (an empty stop, route or headsign list: None is no
-    filter) short-circuits to empty boards before any fetch.
+    filter) or asks for no row (``limit=0``) short-circuits to empty boards
+    before any fetch.
     """
     return (
         1
         if any(
-            query.stop_ids and query.route_ids != () and query.headsigns != ()
+            query.stop_ids
+            and query.route_ids != ()
+            and query.headsigns != ()
+            and query.limit != 0
             for query in queries
         )
         else 0

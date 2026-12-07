@@ -35,8 +35,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   required (`None` is a `TypeError`); for the optional filters --
   `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and
   `route_ids`, and the GTFS-Flex methods' `route_ids` -- `None` is no
-  filter. A board that matches nothing is `[]`, answered with no read
-  and no request, and it neither widens nor narrows the other boards in
+  filter. A board that matches nothing, or asks for no row (`limit=0`),
+  is `[]`, answered with no read and no request, and it neither widens nor narrows the other boards in
   its batch. A `grace` window (default one hour)
   keeps a delayed trip listed past its scheduled time until its prediction
   passes, while a schedule-only departure still drops at its scheduled time.

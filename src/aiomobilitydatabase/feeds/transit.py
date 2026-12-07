@@ -2184,10 +2184,15 @@ def _matches_nothing(query: ArrivalsQuery) -> bool:
     """Whether a query's board is empty whatever the feed holds.
 
     An empty ``stop_ids``, ``route_ids`` or ``headsigns`` matches no row
-    (a filter's None is no filter; ``stop_ids`` is never None), so such a
-    board needs no read at all.
+    (a filter's None is no filter; ``stop_ids`` is never None), and
+    ``limit=0`` asks for none, so such a board needs no read at all.
     """
-    return query.stop_ids == () or query.route_ids == () or query.headsigns == ()
+    return (
+        query.limit == 0
+        or query.stop_ids == ()
+        or query.route_ids == ()
+        or query.headsigns == ()
+    )
 
 
 def _past_ceiling(ceiling: datetime | None, horizon: datetime) -> bool:

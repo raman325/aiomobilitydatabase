@@ -530,8 +530,9 @@ async def test_a_batch_of_empty_filters_reads_nothing(
     feeds_client: MobilityFeedsClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Boards that can match nothing are answered with no realtime fetch
-    and no schedule read, as an empty ``stop_ids`` is."""
+    """Boards that can match nothing, or ask for no row (``limit=0``), are
+    answered with no realtime fetch and no schedule read, as an empty
+    ``stop_ids`` is."""
     _mock_catalog(mock_api, rt=True)
     mock_api.get("/rt/all", body=ADDED_TRIPS_S1, content_type=PB)
     handle = await feeds_client.get_transit_feed("mdb-100")
@@ -545,11 +546,39 @@ async def test_a_batch_of_empty_filters_reads_nothing(
         ArrivalsQuery(["S1"], route_ids=[]),
         ArrivalsQuery(["S1"], headsigns=[]),
         ArrivalsQuery([], ["R1"]),
+        ArrivalsQuery(["S1"], limit=0),
     ]
     requests = len(mock_api.requests)
-    assert await handle.get_arrivals(queries, start=NOW) == [[], [], []]
-    assert await handle.get_scheduled_departures(queries, start=NOW) == [[], [], []]
+    assert await handle.get_arrivals(queries, start=NOW) == [[], [], [], []]
+    assert await handle.get_scheduled_departures(queries, start=NOW) == [
+        [],
+        [],
+        [],
+        [],
+    ]
     assert len(mock_api.requests) == requests
+
+
+async def test_a_limit_zero_board_neither_widens_nor_narrows_its_batch(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``limit=0`` board is ``[]`` and reads nothing: the batch reads only
+    the other boards' stops and routes, and their answers are unchanged."""
+    _mock_catalog(mock_api, rt=False)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    window = {"start": NOW, "end": NOW + timedelta(hours=1)}
+    route_r1 = ArrivalsQuery(["S1"], ["R1"], limit=None)
+    [alone] = await handle.get_scheduled_departures([route_r1], **window)
+    assert alone  # non-vacuous
+    ceilings, reads = _record_schedule_reads(handle, monkeypatch)
+    boards = await handle.get_scheduled_departures(
+        [route_r1, ArrivalsQuery(["S1", "S2"], limit=0)], **window
+    )
+    assert boards == [alone, []]
+    assert ceilings == [(["S1"], ["R1"], None)]
+    assert reads and all(read == (["S1"], ["R1"], None) for read in reads)
 
 
 async def test_scheduled_departures_take_an_empty_filter_list_as_nothing(
