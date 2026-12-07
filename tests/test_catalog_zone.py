@@ -12,8 +12,10 @@ from aiohttp import web
 from aiomobilitydatabase import client as client_module
 from aiomobilitydatabase.client import MobilityDatabaseClient
 from aiomobilitydatabase.exceptions import (
+    MobilityDatabaseApiError,
     MobilityDatabaseAuthenticationError,
     MobilityDatabaseConnectionError,
+    MobilityDatabaseRateLimitError,
 )
 from aiomobilitydatabase.feeds import Circle
 from aiomobilitydatabase.feeds._bounds import Box, matches
@@ -583,8 +585,8 @@ async def test_feeds_without_ids_from_a_server_honouring_offset_are_read_on(
     kind: str,
 ) -> None:
     """A full page of feeds without ids shows no progress, so the server is
-    asked one feed far past the end: answering none, it honours ``offset``,
-    and every page is read, the server not asked again."""
+    asked one feed far past the end, at each such page: answering none, it
+    honours ``offset``, and every page is read."""
     method, path, make = _PAGED[kind]
     monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
@@ -595,9 +597,9 @@ async def test_feeds_without_ids_from_a_server_honouring_offset_are_read_on(
         feed.pop("id")
         feed["provider"] = name
         loose.append(feed)
-    pages = [loose[:2], [], loose[2:4], loose[4:]]  # the second: the probe
+    pages = [loose[:2], [], loose[2:4], [], loose[4:]]  # each []: a probe
     if kind == "GBFS":
-        pages.append([])
+        pages += [[], []]  # the probe after the last page, then the end
     for page in pages:
         mock_api.get(path, payload=page)
     if kind == "GTFS":
@@ -607,7 +609,9 @@ async def test_feeds_without_ids_from_a_server_honouring_offset_are_read_on(
         ["one", "two", "three", "four", "five"]
     )
     sent = _sent(mock_api, path)
-    expected = ["0", PROBE, "2", "4"] + (["6"] if kind == "GBFS" else ["0"])
+    expected = ["0", PROBE, "2", PROBE, "4"] + (
+        [PROBE, "6"] if kind == "GBFS" else ["0"]
+    )
     assert [q["offset"] for q in sent] == expected
     assert sent[1]["limit"] == "1"
     if kind == "GTFS":
@@ -648,7 +652,7 @@ async def test_a_split_tail_then_systems_without_ids_are_read_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A split system's tail page, then a page of systems without ids: the
-    server is asked once, at the tail, and the rest is read."""
+    server is asked at each, and the rest is read."""
     monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
     box = _box(-1, 1, -1, 1)
@@ -659,7 +663,7 @@ async def test_a_split_tail_then_systems_without_ids_are_read_on(
         feed.pop("id")
         feed["provider"] = name
         loose.append(feed)
-    for page in ([a, b], [b], [], loose, [c], []):  # the third: the probe
+    for page in ([a, b], [b], [], loose, [], [c], []):  # each []: a probe
         mock_api.get(GBFS_PATH, payload=page)
     feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
     assert sorted(feed.id or feed.provider or "" for feed in feeds) == [
@@ -674,6 +678,7 @@ async def test_a_split_tail_then_systems_without_ids_are_read_on(
         "2",
         PROBE,
         "4",
+        PROBE,
         "6",
         "8",
     ]
@@ -743,14 +748,13 @@ async def test_a_page_adding_nothing_then_new_systems_is_read_on(
     client: MobilityDatabaseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A page adding no row, then one adding systems: progress resumes; the
-    server, asked once and found to honour ``offset``, is not asked again
-    at a later split tail."""
+    """A page adding no row, then one adding systems: progress resumes, and
+    a later split tail asks the server again."""
     monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
     box = _box(-1, 1, -1, 1)
     a, b, c, d = (gbfs(f"gbfs-{name}", box) for name in "abcd")
-    for page in ([a, b], [b], [], [c, d], [d], []):  # the third: the probe
+    for page in ([a, b], [b], [], [c, d], [d], [], []):  # [] after a tail: probes
         mock_api.get(GBFS_PATH, payload=page)
     feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
     assert sorted(_ids(feeds)) == ["gbfs-a", "gbfs-b", "gbfs-c", "gbfs-d"]
@@ -760,6 +764,7 @@ async def test_a_page_adding_nothing_then_new_systems_is_read_on(
         PROBE,
         "4",
         "6",
+        PROBE,
         "8",
     ]
 
@@ -931,3 +936,131 @@ async def test_gbfs_systems_without_boxes_are_in_no_zone(
     serve_gbfs(mock_api, [[gbfs("gbfs-a", None), gbfs("gbfs-b", None)]])
     assert await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0)) == []
     assert _sent(mock_api, GBFS_PATH) == [_gbfs_query(0), _gbfs_query(500)]
+
+
+def _without_ids(make: Callable[..., dict[str, Any]], *names: str) -> list[dict]:
+    """Feeds without an id, told apart by their ``provider``."""
+    feeds = []
+    for name in names:
+        feed = make("x", _box(-1, 1, -1, 1))
+        feed.pop("id")
+        feed["provider"] = name
+        feeds.append(feed)
+    return feeds
+
+
+async def test_each_gtfs_query_asks_the_server_with_its_own_filter(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The partially- and completely-enclosed queries each ask the server,
+    each with its own bounding filter method."""
+    monkeypatch.setattr(client_module, "_GTFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    full = _without_ids(gtfs, "a", "b")
+    for page in (full, [], [], full, [], []):  # [] after a full page: a probe
+        mock_api.get(GTFS_PATH, payload=page)
+    await client.get_gtfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    sent = _sent(mock_api, GTFS_PATH)
+    assert [q["offset"] for q in sent] == ["0", PROBE, "2", "0", PROBE, "2"]
+    assert [q["bounding_filter_method"] for q in sent] == [
+        "partially_enclosed",
+        "partially_enclosed",
+        "partially_enclosed",
+        "completely_enclosed",
+        "completely_enclosed",
+        "completely_enclosed",
+    ]
+
+
+_PROBE_ERRORS: dict[int, type[Exception]] = {
+    401: MobilityDatabaseAuthenticationError,
+    429: MobilityDatabaseRateLimitError,
+    500: MobilityDatabaseApiError,
+}
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+@pytest.mark.parametrize("status", sorted(_PROBE_ERRORS))
+async def test_an_error_asking_the_server_is_raised_as_a_page_s(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    status: int,
+) -> None:
+    """The request asking the server about ``offset`` goes through the list
+    call: a 401 refreshes the token once, and an error is raised as the
+    list call raises it."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    mock_api.get(path, payload=_without_ids(make, "a", "b"))
+    mock_api.get(path, status=status, body="no")
+    if status == 401:
+        _token(mock_api)
+        mock_api.get(path, status=401, body="no")
+    error = _PROBE_ERRORS[status]
+    with pytest.raises(error) as raised:
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert type(raised.value) is error
+    probes = [PROBE, PROBE] if status == 401 else [PROBE]
+    assert [q["offset"] for q in _sent(mock_api, path)] == ["0", *probes]
+
+
+async def test_a_refreshed_token_lets_the_server_be_asked_again(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 401 to the request asking the server refreshes the token and asks
+    again; its answer of none reads on."""
+    monkeypatch.setattr(client_module, "_GBFS_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    mock_api.get(GBFS_PATH, payload=_without_ids(gbfs, "a", "b"))
+    mock_api.get(GBFS_PATH, status=401, body="expired")
+    _token(mock_api)
+    mock_api.get(GBFS_PATH, payload=[])  # the probe, asked again
+    mock_api.get(GBFS_PATH, payload=[])
+    feeds = await client.get_gbfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    assert sorted(feed.provider or "" for feed in feeds) == ["a", "b"]
+    assert [q["offset"] for q in _sent(mock_api, GBFS_PATH)] == [
+        "0",
+        PROBE,
+        PROBE,
+        "2",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["GTFS", "GBFS"])
+async def test_a_server_that_stops_honouring_offset_is_caught_at_the_next_repeat(
+    mock_api: MockApi,
+    client: MobilityDatabaseClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Honouring ``offset`` when first asked does not end the asking: a
+    server that then ignores it (another backend, a redeploy) is caught at
+    its next page adding nothing."""
+    method, path, make = _PAGED[kind]
+    monkeypatch.setattr(client_module, f"_{kind}_FEEDS_MAX_LIMIT", 2)
+    _token(mock_api)
+    box = _box(-1, 1, -1, 1)
+    a, b, c, d = (make(f"feed-{name}", box) for name in "abcd")
+    # [a, b]; a repeat honoured ([] to the probe); [c, d]; then [c, d] for good.
+    for page in ([a, b], [a, b], [], [c, d], [c, d], [c, d]):
+        mock_api.get(path, payload=page)
+    with pytest.raises(
+        MobilityDatabaseConnectionError,
+        match=rf"^API repeated a page of {kind} feeds$",
+    ):
+        await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
+    assert [q["offset"] for q in _sent(mock_api, path)] == [
+        "0",
+        "2",
+        PROBE,
+        "4",
+        "6",
+        PROBE,
+    ]

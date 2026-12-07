@@ -580,13 +580,14 @@ class _Paging:
     versions but loads each system's versions in full, so a split system's
     tail page repeats it; a feed added to the catalog between two requests
     shifts the next page back over feeds already read; and nothing tells a
-    feed without an id from one read before. So the first such page asks
-    the server directly, with ``probe`` (one feed at :data:`_PROBE_OFFSET`):
-    a server honouring ``offset`` answers no feed, and its paging ends at
-    its catalog's end; a server ignoring ``offset`` answers its first page
+    feed without an id from one read before. So each such page asks the
+    server directly, with ``probe`` (one feed at :data:`_PROBE_OFFSET`): a
+    server honouring ``offset`` answers no feed, and its paging ends at its
+    catalog's end; a server ignoring ``offset`` answers its first page
     every time, in whatever order, and reading on would never end, so the
-    run raises :class:`MobilityDatabaseConnectionError`. The server is
-    asked once a run.
+    run raises :class:`MobilityDatabaseConnectionError`. Such pages are
+    rare from a server honouring ``offset``, so asking at each costs little,
+    and a server that stops honouring it mid-run is caught at the next.
     """
 
     def __init__(
@@ -597,7 +598,6 @@ class _Paging:
         self._kind = kind
         self._probe = probe
         self._seen: set[object] = set()
-        self._honours_offset = False
 
     async def note(self, page: Iterable[BasicFeed]) -> None:
         """Note a continuing page's rows; raise if it shows ``offset`` ignored."""
@@ -605,13 +605,10 @@ class _Paging:
         if not rows <= self._seen:
             self._seen |= rows
             return
-        if self._honours_offset:
-            return
         if await self._probe():
             raise MobilityDatabaseConnectionError(
                 f"API repeated a page of {self._kind} feeds"
             )
-        self._honours_offset = True
 
 
 class MobilityDatabaseClient:
@@ -905,16 +902,15 @@ class MobilityDatabaseClient:
         Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
         with both ``partially_enclosed`` and ``completely_enclosed`` (each
         alone misses some feeds), reading every page of each in turn, one
-        request at a time; a feed found more than once is one feed. At the
-        first full page adding no feed id to those its query has given,
-        the query is asked once for one feed far past any catalog's end: a
-        server answering with feeds ignores ``offset`` (it repeats its
-        first page, in any order), and reading on would never end, so
+        request at a time; a feed found more than once is one feed. At a
+        full page adding no feed id to those its query has given, the query
+        is asked for one feed far past any catalog's end: a server
+        answering with feeds ignores ``offset`` (it repeats its first page,
+        in any order), and reading on would never end, so
         :class:`MobilityDatabaseConnectionError` is raised; one answering
-        none is read to the end (a feed added between two requests shifts
-        a page back; feeds without an id, which are kept, show no
-        progress);
-        an error from a page is raised as
+        none is read on (a feed added between two requests shifts a page
+        back; feeds without an id, which are kept, show no progress). An
+        error from a page or that request is raised as
         :meth:`get_gtfs_feeds` raises it.
         """
         found: dict[object, GtfsFeed] = {}
@@ -1051,16 +1047,16 @@ class MobilityDatabaseClient:
         rows joined with each system's versions, so a short page need not
         be the last and a system split across two pages is one system, with
         the versions of both (a version is its name and source; one on both
-        pages is as the later page has it). At the first page adding no
-        system id or version of one to those read, the list is asked once
-        for one system far past any catalog's end: a server answering with
-        systems ignores ``offset`` (it repeats its first page, in any
-        order, whatever timestamps change), and reading on would never
-        end, so :class:`MobilityDatabaseConnectionError` is raised; one
-        answering none is read to the end (a split system's tail page
-        repeats its versions; systems without an id, which are kept, show
-        no progress); an error from a page is raised as
-        :meth:`get_gbfs_feeds` raises it.
+        pages is as the later page has it). At a page adding no system id
+        or version of one to those read, the list is asked for one system
+        far past any catalog's end: a server answering with systems ignores
+        ``offset`` (it repeats its first page, in any order, whatever
+        timestamps change), and reading on would never end, so
+        :class:`MobilityDatabaseConnectionError` is raised; one answering
+        none is read on (a split system's tail page repeats its versions;
+        systems without an id, which are kept, show no progress). An error
+        from a page or that request is raised as :meth:`get_gbfs_feeds`
+        raises it.
         """
         if not zone.bounding_boxes():
             return []
