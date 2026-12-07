@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -2429,8 +2431,9 @@ async def test_a_redirect_that_may_not_be_stored_keeps_nothing() -> None:
 
 async def test_request_fields_merge_as_aiohttp_sends() -> None:
     """A handle header replaces the session's whatever its case, a later
-    spelling replaces an earlier one, and cookies -- explicit, then the
-    jar's -- are sorted by name, stably.
+    spelling replaces an earlier one, and cookies are sorted by name: the
+    explicit header parsed, with the jar's replacing a same-named one (as
+    aiohttp rewrites it).
     """
     url = "http://feed.example/rt"
     async with aiohttp.ClientSession(
@@ -2446,8 +2449,71 @@ async def test_request_fields_merge_as_aiohttp_sends() -> None:
             session, url, CIMultiDict([("X-Tag", "a"), ("X-Tag", "b")])
         )
     assert fields["x-api-key"] == ("last",)
-    assert fields["cookie"] == ("a=0", "a=2", "z=1")
+    assert fields["cookie"] == ("a=2", "z=1")
     assert repeated["x-tag"] == ("a", "b")
+
+
+_PLAIN = ("a=1", "z=1")
+
+
+@pytest.mark.parametrize(
+    ("explicit", "jar", "expected"),
+    [
+        # The jar's cookie replaces the explicit one of its name.
+        ([("Cookie", "z=1; a=0")], {"a": "1"}, _PLAIN),
+        ([("Cookie", "a=0; z=1")], {}, ("a=0", "z=1")),
+        ([], {"a": "1", "z": "1"}, _PLAIN),
+        # A repeated name keeps its last value once rewritten...
+        ([("Cookie", "a=0; a=1")], {"z": "1"}, _PLAIN),
+        # ...and both when nothing rewrites the header.
+        ([("Cookie", "a=0; a=1")], {}, ("a=0", "a=1")),
+        # aiohttp rewrites only the first of repeated explicit headers...
+        ([("Cookie", "a=1"), ("Cookie", "b=2")], {"z": "1"}, _PLAIN),
+        # ...and a later spelling replaces an earlier one.
+        ([("Cookie", "b=2"), ("cookie", "a=1")], {"z": "1"}, _PLAIN),
+        ([("Cookie", "")], {"a": "1", "z": "1"}, _PLAIN),
+        ([("Cookie", "a=1;; z=0")], {"z": "1"}, _PLAIN),
+        # aiohttp's versions read these differently: unknown.
+        ([("Cookie", "path=/x; a=1")], {"z": "1"}, None),
+        ([("Cookie", "$Version=1; a=1")], {"z": "1"}, None),
+        ([("Cookie", 'a="1"')], {"z": "1"}, None),
+        ([("Cookie", "flag; a=1")], {"z": "1"}, None),
+        ([("Cookie", "a = 1")], {"z": "1"}, None),
+        ([("Cookie", "a=1 2")], {"z": "1"}, None),
+    ],
+)
+async def test_predicted_cookies_are_the_ones_aiohttp_sends(
+    explicit: list[tuple[str, str]],
+    jar: dict[str, str],
+    expected: tuple[str, ...] | None,
+) -> None:
+    """The prediction is what goes on the wire, in this aiohttp: a stored
+    response varying by Cookie must never answer a request sending others.
+    """
+    sent: list[list[str]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        sent.append(request.headers.getall("Cookie", []))
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_get("/rt", record)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/rt"))
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True)
+        ) as session:
+            session.cookie_jar.update_cookies(jar, URL(url))
+            headers = CIMultiDict(explicit)
+            fields = freshness_module.request_fields(session, url, headers)
+            async with session.get(url, headers=headers):
+                pass
+    if expected is None:
+        assert fields is None
+        return
+    assert fields is not None
+    assert fields.get("cookie", ()) == expected
+    assert freshness_module._cookie_pairs(sent[0]) == expected
 
 
 async def test_a_304_from_another_resource_selects_nothing() -> None:

@@ -441,6 +441,51 @@ def _cookie_pairs(values: Iterable[str]) -> tuple[str, ...]:
     )
 
 
+# An explicit Cookie header aiohttp parses alike in every supported
+# version: plain ``name=value`` pairs (RFC 6265 tokens and cookie-octets).
+# Before 3.12 it reads the header with ``SimpleCookie.load``, which takes
+# attribute names (``path``, ``expires``...) as attributes, skips ``$`` names
+# and stops at a bare name; later versions read it leniently.
+_COOKIE_NAME = re.compile(r"[!#%&'*+\-.^_`|~0-9A-Za-z][!#$%&'*+\-.^_`|~0-9A-Za-z]*")
+_COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*")
+_COOKIE_ATTRIBUTES = frozenset(
+    {
+        "comment",
+        "domain",
+        "expires",
+        "httponly",
+        "max-age",
+        "partitioned",
+        "path",
+        "samesite",
+        "secure",
+        "version",
+    }
+)
+
+
+def _parsed_cookie_header(value: str) -> dict[str, str] | None:
+    """Return the cookies aiohttp reads from ``value``, the last of a name kept.
+
+    None (unknown) when any pair isn't plain ``name=value`` (see
+    ``_COOKIE_NAME``): the versions aiohttp supports read those differently.
+    """
+    cookies: dict[str, str] = {}
+    for part in value.split(";"):
+        if not (pair := part.strip(_OWS)):
+            continue
+        name, equals, cookie = pair.partition("=")
+        if (
+            not equals
+            or not _COOKIE_NAME.fullmatch(name)
+            or name.lower() in _COOKIE_ATTRIBUTES
+            or not _COOKIE_VALUE.fullmatch(cookie)
+        ):
+            return None
+        cookies[name] = cookie
+    return cookies
+
+
 def request_fields(
     session: aiohttp.ClientSession, url: str, headers: Mapping[str, str]
 ) -> dict[str, tuple[str, ...]] | None:
@@ -449,8 +494,10 @@ def request_fields(
     The session's default headers merged with ``headers`` as aiohttp merges
     them (a request header replaces the defaults' same-named one, whatever
     its case; a later spelling of one name replaces an earlier one), and
-    the cookies sent: explicit Cookie headers, then the session jar's for
-    ``url``, canonical (see :func:`_cookie_pairs`), and the session's
+    the cookies sent, canonical (see :func:`_cookie_pairs`): the explicit
+    Cookie headers as given when the session jar holds none for ``url``,
+    else the first of them parsed with the jar's replacing same-named ones
+    (as aiohttp rewrites it), and the session's
     ``auth`` as the Authorization it sends when nothing sets one. aiohttp's
     automatic headers are left out: unless set here, they are fixed for the
     process. A stored response's Vary is matched against them: the
@@ -459,7 +506,9 @@ def request_fields(
 
     None (unknown) when the session has client middlewares (aiohttp 3.12+)
     or trace configs: those can add a header the prediction can't see, so
-    any response with a Vary is revalidated rather than matched.
+    any response with a Vary is revalidated rather than matched. None too
+    when aiohttp would rewrite an explicit Cookie header that isn't plain
+    ``name=value`` pairs, which its versions read differently.
     """
     if getattr(session, "_middlewares", ()) or getattr(session, "trace_configs", ()):
         return None
@@ -475,9 +524,16 @@ def request_fields(
             added.add(key)
     explicit = fields.pop("cookie", [])
     jar = session.cookie_jar.filter_cookies(URL(url))
-    pairs = _cookie_pairs(
-        [*explicit, *(f"{morsel.key}={morsel.coded_value}" for morsel in jar.values())]
-    )
+    if not jar:
+        pairs = _cookie_pairs(explicit)  # aiohttp sends them as given
+    else:
+        # aiohttp rewrites the Cookie header then: the first explicit one,
+        # parsed, with the jar's cookies replacing same-named ones.
+        merged = _parsed_cookie_header(explicit[0]) if explicit else {}
+        if merged is None:
+            return None
+        merged.update((morsel.key, morsel.coded_value) for morsel in jar.values())
+        pairs = tuple(f"{name}={value}" for name, value in sorted(merged.items()))
     # Deprecated in aiohttp 3.14 (and gone in 4), but still sent while set.
     auth = getattr(session, "auth", None)
     if auth is not None and "authorization" not in fields:
