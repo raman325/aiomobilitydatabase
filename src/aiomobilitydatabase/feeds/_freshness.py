@@ -941,7 +941,9 @@ class FreshnessCache[T]:
     those its Vary nominates (RFC 9111 section 4.1): ``get`` takes the
     controlled fields the next request would carry (see
     :func:`request_fields`) and fetches whenever they differ from the
-    stored response's -- a cookie the producer set since, say. A
+    stored response's -- a cookie the producer set since, say -- and then
+    unconditionally: the stored validators identify another variant, which
+    a 304 matching only its Last-Modified would wrongly stand for. A
     selecting 304 makes the stored response the answer to the request that
     drew it. Concurrent ``get`` calls for one key with the same request
     fields share one fetch -- callers that joined before it was sent, which
@@ -1057,9 +1059,10 @@ class FreshnessCache[T]:
         For a response kept elsewhere (on disk): stale, so the next
         :meth:`get` revalidates it with the validators in ``fields``, and a
         selecting 304 makes it fresh as any stored response. Its request
-        fields are unknown (None), which only matters once a 304 has
-        replaced them. ``url`` is the resource that answered, which alone
-        may be asked with its validators.
+        fields are unknown (None): with a Vary in ``fields`` no request can
+        be shown to match it, so it is asked for unconditionally. ``url`` is
+        the resource that answered, which alone may be asked with its
+        validators.
 
         Not stored when a response is stored already, or ``fields`` forbid
         storing it (``no-store``, ``Vary: *``). Field names are read in any
@@ -1178,7 +1181,16 @@ class FreshnessCache[T]:
         # (The other request directives are advisory, section 5.2.1.)
         asked = (upcoming or {}).get("cache-control", ())
         keep = "no-store" not in _directives(asked)[0]
-        validators = Validators.from_fields(entry.fields, entry.url) if entry else None
+        # Only a stored response that answers this request may make it
+        # conditional: one drawn by other Vary-nominated fields -- or by
+        # fields unknown, as a copy seeded from disk -- is another variant,
+        # which a 304 matching its Last-Modified would wrongly stand for.
+        # As the static dataset GET decides (see transit._sendable).
+        validators = (
+            Validators.from_fields(entry.fields, entry.url)
+            if entry is not None and _entry_matches(entry, upcoming)
+            else None
+        )
         requested = self._clock()
         response = await fetch(validators=validators)
         if (

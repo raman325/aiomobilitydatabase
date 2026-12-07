@@ -1025,22 +1025,69 @@ VARY_COOKIE = {"Cache-Control": "max-age=600", "Vary": "Cookie", "ETag": '"1"'}
 
 async def test_a_stored_response_answers_only_requests_its_vary_matches() -> None:
     """RFC 9111 section 4.1: a cookie set since the response was drawn
-    changes the request it would stand in for -- so the cache asks, and a
-    selecting 304 makes it the answer for the new request too.
+    changes the request it would stand in for -- so the cache asks, without
+    the stored response's validators: they identify another variant (as the
+    static dataset GET decides).
     """
     cache: FreshnessCache[str] = FreshnessCache(_Clock())
     west = {"cookie": ("region=west",)}
-    producer = _Producer([_sent("a", VARY_COOKIE), _sent(None, {"ETag": '"1"'})])
+    producer = _Producer([_sent("a", VARY_COOKIE), _sent("w", VARY_COOKIE)])
     assert await cache.get("u", producer, request_fields={}) == "a"
     assert await cache.get("u", producer, request_fields={}) == "a"
     assert len(producer.seen) == 1  # same request: fresh
-    assert await cache.get("u", producer, request_fields=west) == "a"
-    assert producer.seen[1] == V1  # asked, with its validators
-    assert await cache.get("u", producer, request_fields=west) == "a"
-    assert len(producer.seen) == 2  # the 304 made it west's answer
+    assert await cache.get("u", producer, request_fields=west) == "w"
+    assert producer.seen[1] is None  # asked, unconditionally
+    assert await cache.get("u", producer, request_fields=west) == "w"
+    assert len(producer.seen) == 2  # now west's answer
     # Back to no cookie: that is no longer the request it answers.
     producer.queue.append(_sent("b", VARY_COOKIE))
     assert await cache.get("u", producer, request_fields={}) == "b"
+    assert producer.seen[2] is None
+
+
+@pytest.mark.parametrize(
+    ("upcoming", "conditional"),
+    [
+        ({"x-region": ("east",)}, True),  # the request it answers
+        ({"x-region": ("west",)}, False),  # another variant
+        (None, False),  # unknown: confirms nothing
+    ],
+)
+async def test_validators_go_only_with_a_request_the_stored_response_answers(
+    upcoming: dict[str, tuple[str, ...]] | None, conditional: bool
+) -> None:
+    # Last-Modified alone: variants built at the same instant share it, so
+    # a 304 for one would stand for the other.
+    clock = _Clock()
+    cache: FreshnessCache[str] = FreshnessCache(clock)
+    varying = {"Cache-Control": "max-age=10", "Vary": "X-Region"}
+    varying["Last-Modified"] = "Thu, 30 Jul 2026 00:00:00 GMT"
+    producer = _Producer([_raw("east", varying), _raw("other", varying)])
+    await cache.get("u", producer, request_fields={"x-region": ("east",)})
+    clock.now = 10.0
+    await cache.get("u", producer, request_fields=upcoming)
+    sent = producer.seen[1]
+    assert (sent is not None) is conditional
+    if sent is not None:
+        assert sent.last_modified == varying["Last-Modified"]
+
+
+async def test_a_copy_seeded_with_a_vary_is_asked_for_unconditionally() -> None:
+    # Its request fields are unknown: no request can be shown to match.
+    cache: FreshnessCache[str] = FreshnessCache(_Clock())
+    fields = header_fields(
+        {"Vary": "X-Region", "Last-Modified": "Thu, 30 Jul 2026 00:00:00 GMT"}
+    )
+    assert cache.seed("u", "kept", fields, "u")
+    producer = _Producer([_raw("new", {})])
+    assert await cache.get("u", producer, request_fields={}) == "new"
+    assert producer.seen == [None]
+    plain = FreshnessCache[str](_Clock())
+    plain_fields = header_fields({"Last-Modified": "Thu, 30 Jul 2026 00:00:00 GMT"})
+    assert plain.seed("u", "kept", plain_fields, "u")
+    plain_producer = _Producer([_raw("new", {})])
+    await plain.get("u", plain_producer, request_fields={})
+    assert plain_producer.seen[0] is not None  # no Vary: still revalidated
 
 
 @pytest.mark.parametrize(
@@ -1833,12 +1880,19 @@ class FreshnessMachine(RuleBasedStateMachine):
         self.log.append((validators, headers, doc))
         return self._response(doc, headers, now)
 
+    def _stored_matches(self) -> bool:
+        """Whether the stored copy answers the client's current request.
+
+        Only then may its validators make the request conditional.
+        """
+        return self.stored_vary is None or (
+            not self.stored_unknown and self.stored_region == self.region
+        )
+
     def _expect_fresh(self) -> bool:
         if self.stored is None:
             return False
-        if self.stored_vary is not None and (
-            self.stored_unknown or self.stored_region != self.region
-        ):
+        if not self._stored_matches():
             return False  # drawn for another region (or unknown): no match
         age = self.clock.now - self.stored_at
         if self.stored_lifetime is not None:
@@ -2052,6 +2106,7 @@ class FreshnessMachine(RuleBasedStateMachine):
             )
             if self.stored is not None
             and (self.stored_etag is not None or self.stored_lm is not None)
+            and self._stored_matches()
             else None
         )
         self.log = []

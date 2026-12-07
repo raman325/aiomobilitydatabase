@@ -80,10 +80,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one without `Age` keeps the stored `Age` — and freshness is recomputed
   from the merged headers. A stored copy answers only requests matching
   the request headers its `Vary` names: a cookie the producer set since,
-  or a changed session default header, means asking again (a `304` then
-  makes it the answer for the new request); `Vary: *` is never stored, and
-  a session with client middlewares can add headers no prediction sees, so
-  for such a session every response with a `Vary` is revalidated. A redirected
+  or a changed session default header, means asking again, without the
+  stored copy's validators (they identify another variant, so the new
+  request is unconditional, as a static download's is); `Vary: *` is never
+  stored, and a session with client middlewares can add headers no
+  prediction sees, so for such a session every response with a `Vary` is
+  asked for unconditionally. So is a copy of the public catalog export
+  read back from `cache_dir` whose response named a `Vary`: the request
+  that drew it is unknown. A redirected
   response answers its original URL only while every redirect may be
   reused too: the shortest lifetime of the chain, none when a redirect
   declares none. A 302, 303 or 307 without freshness of its own is asked
