@@ -208,7 +208,9 @@ Notes on direct mode:
 - `is_live(feed)` says whether the catalog still maintains a feed: its
   `status` unset or `active` and no redirect to a replacement (see
   [How it works](behavior.md)), for any catalog or public catalog feed
-  record.
+  record: `get_feeds()`' and `get_feed()`'s `Feed` and `BasicFeed`
+  included (a `BasicFeed`, like a GBFS record, has no status, so only a
+  redirect counts).
 - `group_stations(stops, parents=None)` groups boarding stops into
   `StationGroup`s by the rule `stations_in()` uses (see
   [How it works](behavior.md)), for stops you hold yourself (also

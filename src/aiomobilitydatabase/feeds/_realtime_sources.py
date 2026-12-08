@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from .._http import is_text, is_token
 from ..models import (
+    BasicFeed,
+    Feed,
     FeedStatus,
     GbfsFeed,
     GtfsFeed,
@@ -27,23 +29,23 @@ from ..models import (
 )
 from .models import PublicGbfsFeed, PublicGtfsFeed, PublicGtfsRtFeed
 
-# Every feed record the catalog API and the public catalog return.
+# Every feed record the catalog API and the public catalog return: the
+# API's are a Feed (GtfsFeed and GtfsRtFeed build on it) or, without a
+# status, a BasicFeed (GbfsFeed, and get_feeds()' GBFS records).
 type FeedRecord = (
-    GtfsFeed
+    Feed
+    | GtfsFeed
     | GtfsRtFeed
+    | BasicFeed
     | GbfsFeed
     | SearchFeedItemResult
     | PublicGtfsFeed
     | PublicGtfsRtFeed
     | PublicGbfsFeed
 )
-_WITH_STATUS = (
-    GtfsFeed,
-    GtfsRtFeed,
-    SearchFeedItemResult,
-    PublicGtfsFeed,
-    PublicGtfsRtFeed,
-)
+# Checked first: a Feed is a BasicFeed too.
+_WITH_STATUS = (Feed, SearchFeedItemResult, PublicGtfsFeed, PublicGtfsRtFeed)
+_REDIRECTS_ONLY = (BasicFeed, PublicGbfsFeed)
 
 AUTH_TYPE_QUERY_PARAM = 1
 AUTH_TYPE_HEADER = 2
@@ -121,15 +123,17 @@ def is_live(feed: FeedRecord) -> bool:
     status this library doesn't know reads as None: live. A GBFS record has
     no status, so only a redirect counts. This is the rule a transit handle
     picks the realtime siblings it fetches by. Takes any feed record of the
-    catalog API (``GtfsFeed``, ``GtfsRtFeed``, ``GbfsFeed``,
+    catalog API (``Feed`` and ``BasicFeed``, as ``get_feeds()`` and
+    ``get_feed()`` return them; ``GtfsFeed``, ``GtfsRtFeed``, ``GbfsFeed``;
     ``SearchFeedItemResult``) or of the public catalog (``PublicGtfsFeed``,
     ``PublicGtfsRtFeed``, ``PublicGbfsFeed``); anything else raises
-    ``TypeError``.
+    ``TypeError``. A ``BasicFeed`` has no status, so only a redirect
+    counts.
     """
     if isinstance(feed, _WITH_STATUS):
         if feed.status not in (None, FeedStatus.ACTIVE):
             return False
-    elif not isinstance(feed, (GbfsFeed, PublicGbfsFeed)):
+    elif not isinstance(feed, _REDIRECTS_ONLY):
         raise TypeError(f"feed must be a feed record, not {type(feed).__name__}")
     return not any(redirect.target_id for redirect in feed.redirects or ())
 

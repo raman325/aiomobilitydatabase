@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from aiomobilitydatabase import (
+    BasicFeed,
+    Feed,
     GbfsFeed,
     GtfsFeed,
     GtfsRtFeed,
@@ -106,6 +108,20 @@ def test_the_export_s_records_follow_the_same_rule(
     rows = read_catalog(export({**row, **cells}))
     (feed,) = rows.by_id.values()
     assert is_live(feed) is live
+
+
+@pytest.mark.parametrize(("status", "live"), _STATUSES)
+@pytest.mark.parametrize(("redirects", "unredirected"), _REDIRECTS)
+def test_a_get_feeds_record_follows_the_same_rule(
+    status: str | None, live: bool, redirects: object, unredirected: bool
+) -> None:
+    """``get_feeds()``/``get_feed()`` answer with ``Feed``, or ``BasicFeed``
+    for a GBFS feed (no status: only a redirect counts)."""
+    record = {"id": "mdb-1", "data_type": "gtfs", "redirects": redirects}
+    feed = Feed.from_dict({**record, "status": status})
+    assert is_live(feed) is (live and unredirected)
+    basic = BasicFeed.from_dict({**record, "data_type": "gbfs"})
+    assert is_live(basic) is unredirected
 
 
 @pytest.mark.parametrize("value", [None, "mdb-1", {"status": "active"}])
