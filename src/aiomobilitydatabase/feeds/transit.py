@@ -2928,7 +2928,7 @@ class TransitFeedHandle:
 
     @property
     def stops(self) -> tuple[Stop, ...]:
-        """Every stop in the indexed dataset; replaced atomically on refresh."""
+        """Every stop in the indexed dataset, by name then id; swaps on refresh."""
         return self._stops
 
     @property

@@ -36,6 +36,10 @@ _ROWS = (
     # the dataset's order (stops are read by name), "Ghost far", outside.
     "G2,Ghost far,0.0,0.6,GHOSTW,0\n"
     "G1,Ghost near,0.0,0.002,GHOSTW,0\n"
+    # Same-named platforms, far away, out of id order in the file.
+    "TS,Twin Station,,,,1\n"
+    "T2,Twin,10.0,10.0,TS,0\n"
+    "T1,Twin,10.0,10.001,TS,0\n"
 )
 AROUND_ORIGIN = Circle(0.0, 0.0, 5000.0)
 
@@ -82,6 +86,14 @@ async def test_is_group_stations_over_every_stop_in_its_order(
     whole = group_stations(handle.stops)
     assert list(handle.stations_by_id.values()) == whole
     assert list(handle.stations_by_id) == [station.id for station in whole]
+
+
+async def test_same_named_stops_come_by_id(handle: TransitFeedHandle) -> None:
+    """Stops are read by name, then id: same-named platforms are in id
+    order, whatever the file's."""
+    twins = [stop.id for stop in handle.stops if stop.name == "Twin"]
+    assert twins == ["T1", "T2"]
+    assert handle.stations_by_id["TS"].stop_ids == ("T1", "T2")
 
 
 async def test_is_read_only_and_one_map_per_dataset(handle: TransitFeedHandle) -> None:

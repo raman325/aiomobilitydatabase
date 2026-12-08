@@ -2688,7 +2688,7 @@ class StaticIndex:
         return rows
 
     def stops(self) -> list[Stop]:
-        """All stops (for pickers), with GTFS's parent inheritance applied.
+        """All stops (for pickers), by name then id, with parent inheritance.
 
         A stop whose ``wheelchair_boarding`` is 0 or empty "will inherit its
         wheelchair_boarding behavior from the parent station"; a stop with
@@ -2702,7 +2702,7 @@ class StaticIndex:
             "SELECT id, name, lat, lon, parent_station, location_type, "
             "stop_code, platform_code, wheelchair_boarding, "
             "description, url, zone_id, timezone "
-            "FROM stops ORDER BY name"
+            "FROM stops ORDER BY name, id"
         )
         by_id = {row[0]: row for row in rows}
         return [
