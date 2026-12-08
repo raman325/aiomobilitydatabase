@@ -663,7 +663,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   Deprecated, inactive, development and future feeds, and redirected
   ones, are left out of `rt_feeds`, `realtime_errors` and every query. A
   status the library doesn't know reads as unset in the export, so such a
-  feed counts as live. Liveness is decided when the handle is built:
+  feed counts as live. `is_live(feed)` is that rule, public, for any
+  catalog or export feed record (`GtfsFeed`, `GtfsRtFeed`, `GbfsFeed`,
+  `SearchFeedItemResult` and the `Public*` records; a GBFS record has no
+  status, so only a redirect counts), without a handle or the `feeds`
+  extra. Liveness is decided when the handle is built:
   `refresh_static()` doesn't re-read the siblings, so make a new handle to
   follow the catalog. `transit.realtime_layers` is the set of layers the
   handle can fetch at all (a layer outside it is always schedule only);

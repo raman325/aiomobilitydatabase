@@ -146,3 +146,9 @@ def test_group_stations_works_without_extra(feeds_without_extra: ModuleType) -> 
     assert feeds_without_extra.group_stations([stop]) == [
         feeds_without_extra.StationGroup(id="P1", name="Platform 1", stop_ids=("P1",))
     ]
+
+
+def test_is_live_works_without_extra(feeds_without_extra: ModuleType) -> None:
+    from aiomobilitydatabase import GbfsFeed  # noqa: PLC0415
+
+    assert feeds_without_extra.is_live(GbfsFeed.from_dict({"id": "x"})) is True

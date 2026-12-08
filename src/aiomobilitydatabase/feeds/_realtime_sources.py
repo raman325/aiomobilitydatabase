@@ -3,9 +3,11 @@
 One rule for both factories, the handle and consumers listing feeds; it
 needs no protobuf, so a GBFS-only install can import it.
 
-A sibling is *live* when the catalog still maintains it: its ``status`` is
+A feed is *live* when the catalog still maintains it: its ``status`` is
 unset or ``active`` (not deprecated, inactive, in development or planned
-for the future), and no redirect names a feed replacing it. A status word
+for the future), and no redirect names a feed replacing it. The rule is
+public (:func:`is_live`) for every catalog and public catalog feed record;
+GBFS records have no status, so only a redirect counts for them. A status word
 this library doesn't know reads as None in the export's model, so such a
 feed counts as live: an unknown word is no evidence the catalog stopped
 maintaining it. (The API's ``GtfsRtFeed`` refuses an unknown status when
@@ -16,8 +18,32 @@ that has a ``producer_url`` and declares entity types.
 from __future__ import annotations
 
 from .._http import is_text, is_token
-from ..models import FeedStatus, GtfsRtFeed
-from .models import PublicGtfsRtFeed
+from ..models import (
+    FeedStatus,
+    GbfsFeed,
+    GtfsFeed,
+    GtfsRtFeed,
+    SearchFeedItemResult,
+)
+from .models import PublicGbfsFeed, PublicGtfsFeed, PublicGtfsRtFeed
+
+# Every feed record the catalog API and the public catalog return.
+type FeedRecord = (
+    GtfsFeed
+    | GtfsRtFeed
+    | GbfsFeed
+    | SearchFeedItemResult
+    | PublicGtfsFeed
+    | PublicGtfsRtFeed
+    | PublicGbfsFeed
+)
+_WITH_STATUS = (
+    GtfsFeed,
+    GtfsRtFeed,
+    SearchFeedItemResult,
+    PublicGtfsFeed,
+    PublicGtfsRtFeed,
+)
 
 AUTH_TYPE_QUERY_PARAM = 1
 AUTH_TYPE_HEADER = 2
@@ -87,14 +113,24 @@ def key_name_problem(auth_type: int | None, api_key_name: str) -> str | None:
     return None
 
 
-def is_live(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
-    """Whether the catalog still maintains this realtime feed.
+def is_live(feed: FeedRecord) -> bool:
+    """Whether the catalog still maintains this feed.
 
-    Its status is unset or ``active``, and no redirect names a replacement.
-    An export status this library doesn't know is None: live.
+    Its ``status`` is unset or ``active``, and no redirect names a
+    replacement (a redirect without a ``target_id`` names none). An export
+    status this library doesn't know reads as None: live. A GBFS record has
+    no status, so only a redirect counts. This is the rule a transit handle
+    picks the realtime siblings it fetches by. Takes any feed record of the
+    catalog API (``GtfsFeed``, ``GtfsRtFeed``, ``GbfsFeed``,
+    ``SearchFeedItemResult``) or of the public catalog (``PublicGtfsFeed``,
+    ``PublicGtfsRtFeed``, ``PublicGbfsFeed``); anything else raises
+    ``TypeError``.
     """
-    if feed.status not in (None, FeedStatus.ACTIVE):
-        return False
+    if isinstance(feed, _WITH_STATUS):
+        if feed.status not in (None, FeedStatus.ACTIVE):
+            return False
+    elif not isinstance(feed, (GbfsFeed, PublicGbfsFeed)):
+        raise TypeError(f"feed must be a feed record, not {type(feed).__name__}")
     return not any(redirect.target_id for redirect in feed.redirects or ())
 
 

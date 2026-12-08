@@ -9,7 +9,7 @@ without it raises an ``ImportError`` naming the extra.
 from typing import TYPE_CHECKING, Any
 
 from . import _extra
-from ._realtime_sources import takes_api_key
+from ._realtime_sources import is_live, takes_api_key
 from ._stations import group_stations
 from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
@@ -160,5 +160,6 @@ __all__ = [
     "great_circle_m",
     "group_stations",
     "in_circle",
+    "is_live",
     "takes_api_key",
 ]
