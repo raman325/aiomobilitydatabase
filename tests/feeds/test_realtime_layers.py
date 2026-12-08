@@ -15,6 +15,7 @@ from aiohttp import web
 
 from aiomobilitydatabase import Circle, EntityType
 from aiomobilitydatabase.feeds import (
+    AlertsQuery,
     ArrivalsQuery,
     FeedClosedError,
     MobilityFeedsClient,
@@ -538,6 +539,10 @@ QUERIES: dict[str, Callable[[TransitFeedHandle], Awaitable[object]]] = {
     "get_vehicles": lambda handle: handle.get_vehicles(),
     "get_alerts": lambda handle: handle.get_alerts(),
     "get_alerts on a board": lambda handle: handle.get_alerts(stop_ids=["S1"]),
+    "get_board_alerts": lambda handle: handle.get_board_alerts(
+        [AlertsQuery(), AlertsQuery(["S1"])]
+    ),
+    "get_board_alerts of nothing": lambda handle: handle.get_board_alerts([]),
     # Schedule only, and answered without a read: still the closed handle's.
     "get_scheduled_departures": lambda handle: handle.get_scheduled_departures(
         [], **WINDOW

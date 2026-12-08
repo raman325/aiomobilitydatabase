@@ -43,7 +43,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_ids` and the `stop_ids` of `get_routes_serving_stops()` and
   `get_headsigns_serving_stops()` are required (`None` is a `TypeError`)
   and follow it, as a `TripQuery`'s stop sets do; the optional filters are
-  `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and `route_ids`,
+  `route_ids` and `headsigns`, `get_alerts()`' and an `AlertsQuery`'s
+  `stop_ids` and `route_ids`,
   `get_headsigns_serving_stops()`' `route_ids`, and the GTFS-Flex methods'
   `route_ids`. On
   `MobilityDatabaseClient`, `get_gtfs_rt_feeds()`' `entity_types` and
@@ -527,6 +528,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   answer is `[]` and TripUpdates cost no request). A failing TripUpdates
   source is recorded and raises, or with `skip_failed_realtime` is left
   out, as in a query. Without either argument every alert is returned, as before.
+  `get_board_alerts([AlertsQuery(stop_ids=..., route_ids=...), ...])`
+  answers several boards at once, shaped like `get_arrivals()`: one list
+  per query, in order, each exactly what `get_alerts()` gives for the same
+  filters (`AlertsQuery()` is the whole feed's alerts, an empty filter
+  `[]`), from one fetch of the alerts sources and at most one of the
+  TripUpdates, every board read from one dataset. `get_alerts()` is its
+  one-board form, on the same code path.
 - **GBFS exposes what the documents carry**: the full station surface
   (`is_installed` alongside `is_renting`/`is_returning` — a station removed
   from the street is not "operational"; disabled counts, address, region,

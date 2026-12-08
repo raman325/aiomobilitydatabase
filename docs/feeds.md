@@ -15,6 +15,7 @@ import asyncio
 from datetime import UTC, datetime
 
 from aiomobilitydatabase.feeds import (
+    AlertsQuery,
     ArrivalsQuery,
     Circle,
     MobilityFeedsClient,
@@ -93,6 +94,10 @@ async def main() -> None:
 
         vehicles = await transit.get_vehicles(zone=home)
         alerts = await transit.get_alerts()
+        # Several boards' alerts from one fetch, one list per query.
+        station_alerts, route_alerts = await transit.get_board_alerts(
+            [AlertsQuery(stations[0].stop_ids), AlertsQuery(route_ids=["10"])]
+        )
 
         # GTFS-Flex on-demand service: the next windows a ride can be
         # requested in around home (pickups only), and whether each can

@@ -428,6 +428,31 @@ class ArrivalsQuery:
 
 
 @dataclass(frozen=True)
+class AlertsQuery:
+    """One board inside a :meth:`TransitFeedHandle.get_board_alerts` batch.
+
+    ``stop_ids`` and ``route_ids`` describe the board as
+    :meth:`TransitFeedHandle.get_alerts` takes them: ``None``, their
+    default, is no filter, and an empty sequence matches nothing (the
+    board's alerts are ``[]``, by the library's one rule for id filters).
+    ``AlertsQuery()`` asks for every alert of the feed. A bare string is a
+    ``TypeError``.
+    """
+
+    stop_ids: Sequence[str] | None = None
+    route_ids: Sequence[str] | None = None
+
+    def __post_init__(self) -> None:
+        """Validate, then copy each id sequence into a tuple (see ArrivalsQuery)."""
+        for name in ("stop_ids", "route_ids"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise TypeError(f"{name} must be a sequence of ids, not a str")
+            if value is not None:
+                object.__setattr__(self, name, tuple(value))
+
+
+@dataclass(frozen=True)
 class TripQuery:
     """One origin->destination request in a ``get_upcoming_trips`` batch.
 
