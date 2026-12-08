@@ -96,6 +96,39 @@ def test_nameless_platform_with_absent_parent_uses_parent_id() -> None:
     assert groups == [StationGroup(id="ST1", name="ST1", stop_ids=("P1",))]
 
 
+def test_a_nameless_platform_first_doesn_t_hide_a_named_one() -> None:
+    """The dataset's stops come sorted by name, a missing or empty one
+    first: the station takes the first platform with a name, and its id
+    only when none has one -- for a parent that names no stop, one that
+    is no station, and a station without a name alike."""
+    parents = {
+        stop.id: stop
+        for stop in (
+            _stop("X", "Not a station", location_type=0),
+            _stop("ST", "", location_type=1),
+        )
+    }
+    groups = group_stations(
+        [
+            _stop("G1", None, parent="GHOST"),
+            _stop("X1", "", parent="X"),
+            _stop("S1", None, parent="ST"),
+            _stop("G2", "Main St", parent="GHOST"),
+            _stop("X2", "Oak Ave", parent="X"),
+            _stop("S2", "Pine Rd", parent="ST"),
+            _stop("N1", None, parent="NAMELESS"),
+            _stop("N2", "", parent="NAMELESS"),
+        ],
+        parents,
+    )
+    assert groups == [
+        StationGroup(id="GHOST", name="Main St", stop_ids=("G1", "G2")),
+        StationGroup(id="NAMELESS", name="NAMELESS", stop_ids=("N1", "N2")),
+        StationGroup(id="X", name="Oak Ave", stop_ids=("X1", "X2")),
+        StationGroup(id="ST", name="Pine Rd", stop_ids=("S1", "S2")),
+    ]
+
+
 def test_same_named_parentless_stops_stay_apart() -> None:
     """GTFS relates stops only through parent_station: two parentless stops
     sharing a name (one feed's "Main St" in two towns) are two stations."""

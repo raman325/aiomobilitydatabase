@@ -28,29 +28,32 @@ def group_stations(
     (every stop of the dataset, so the name doesn't depend on whether the
     station's own coordinates fall in a zone, or exist), or among
     ``stops`` when None; a parent not found there, not a station, or
-    without a name gives the first platform's name, else the parent id.
+    without a name gives the name of the first platform (in ``stops``'
+    order) with a name, else the parent id: a nameless platform coming
+    first doesn't hide a named one.
     """
     lookup = {stop.id: stop for stop in stops} if parents is None else parents
+    # The first name found for each group; a group finding none is named
+    # after its id.
     names: dict[str, str] = {}
     members: dict[str, list[str]] = {}
     for stop in stops:
         if stop.location_type is not StopLocationType.STOP:
             continue
-        if stop.parent_station:
-            key = stop.parent_station
-            parent = lookup.get(key)
-            if parent is not None and parent.location_type is StopLocationType.STATION:
-                name = parent.name or stop.name or key
-            else:
-                name = stop.name or key
-        else:
-            key = stop.id
-            name = stop.name or stop.id
-        names.setdefault(key, name)
+        key = stop.parent_station or stop.id
+        parent = lookup.get(key) if stop.parent_station else None
+        station_name = (
+            parent.name
+            if parent is not None and parent.location_type is StopLocationType.STATION
+            else None
+        )
+        name = station_name or stop.name
+        if name:
+            names.setdefault(key, name)
         members.setdefault(key, []).append(stop.id)
     return sorted(
         (
-            StationGroup(id=key, name=names[key], stop_ids=tuple(stop_ids))
+            StationGroup(id=key, name=names.get(key, key), stop_ids=tuple(stop_ids))
             for key, stop_ids in members.items()
         ),
         key=lambda group: (group.name, group.id),
