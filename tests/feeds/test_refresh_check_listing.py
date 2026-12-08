@@ -9,6 +9,8 @@ import pytest
 from aiomobilitydatabase.exceptions import MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import (
+    PublicCatalogParseError,
+    SourceAuthenticationError,
     SourceConnectionError,
     StaticDataUnavailableError,
     WrongFeedTypeError,
@@ -142,6 +144,39 @@ async def test_a_lasting_answer_raises_before_the_hosted_copy_is_asked(
         await public.refresh_static(check_listing=True)
     assert _gets(mock_api, LATEST_PATH, sent) == 0
     assert {stop.id for stop in public.stops} == {"S1", "S2", "S3", "ST1"}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error"),
+    [
+        pytest.param(500, "boom", SourceConnectionError, id="export-500"),
+        pytest.param(404, "gone", SourceConnectionError, id="export-404"),
+        pytest.param(403, "no", SourceAuthenticationError, id="export-403"),
+        pytest.param(
+            200, "<html>nope</html>", PublicCatalogParseError, id="unreadable-export"
+        ),
+    ],
+)
+async def test_a_listing_that_can_t_be_read_raises_its_passing_error(
+    mock_api: MockApi,
+    public: TransitFeedHandle,
+    status: int,
+    body: str,
+    error: type[Exception],
+) -> None:
+    """The export failing says nothing about the feed: its own (passing)
+    error, never a lasting one, and the hosted copy isn't asked."""
+    mock_api.get(CSV_PATH, status=status, body=body, content_type="text/csv")
+    sent = len(mock_api.requests)
+    with pytest.raises(error) as raised:
+        await public.refresh_static(check_listing=True)
+    assert not isinstance(
+        raised.value,
+        (MobilityDatabaseNotFoundError, StaticDataUnavailableError, WrongFeedTypeError),
+    )
+    assert _gets(mock_api, LATEST_PATH, sent) == 0
+    if isinstance(raised.value, SourceAuthenticationError):
+        assert raised.value.credentials_sent is False
 
 
 async def test_a_malformed_hosted_url_is_refused(
