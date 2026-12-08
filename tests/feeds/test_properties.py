@@ -5666,11 +5666,19 @@ def test_build_progress_fraction_saturates_beyond_float_precision() -> None:
 # --- station grouping properties (transit.group_stations) --------------------
 
 # Names drawn from a small pool with deliberate collisions, exact and by
-# case (plus None and the empty name), so same-named parentless stops --
+# case (plus None, the empty name and a blank one), so same-named parentless stops --
 # which must stay apart -- turn up on most examples.
 _GROUP_NAMES = (
     st.sampled_from(
-        ["Metro Center", "metro center", "METRO CENTER", "Union Sq", "union sq", ""]
+        [
+            "Metro Center",
+            "metro center",
+            "METRO CENTER",
+            "Union Sq",
+            "union sq",
+            "",
+            " ",
+        ]
     )
     | st.none()
 )
@@ -5710,7 +5718,7 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
     then id. Oracle restated from the drawn values: group key = parent
     station id, else the stop's own id -- names never group stops; group
     name = the parent station's name, else the first member with a name,
-    else the key.
+    else the key (a blank name is none).
     """
     stations = [
         _mk_stop(
@@ -5758,8 +5766,17 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
             members.setdefault(stop.parent_station or stop.id, []).append(stop)
     expected = {
         key: (
-            station_names.get(key)
-            or next((stop.name for stop in stops if stop.name), key),
+            next(
+                (
+                    name
+                    for name in (
+                        station_names.get(key),
+                        *(stop.name for stop in stops),
+                    )
+                    if name and name.strip()
+                ),
+                key,
+            ),
             [stop.id for stop in stops],
         )
         for key, stops in members.items()

@@ -129,6 +129,27 @@ def test_a_nameless_platform_first_doesn_t_hide_a_named_one() -> None:
     ]
 
 
+def test_a_blank_name_is_no_name() -> None:
+    """A blank name (kept as the feed gives it) sorts before every printable
+    one, and hides none: neither a platform's nor a station's."""
+    parents = {"ST": _stop("ST", " ", location_type=1)}
+    groups = group_stations(
+        [
+            _stop("G1", " ", parent="GHOST"),
+            _stop("S1", "\t", parent="ST"),
+            _stop("B1", " "),
+            _stop("G2", "Main St", parent="GHOST"),
+            _stop("S2", "Pine Rd", parent="ST"),
+        ],
+        parents,
+    )
+    assert groups == [
+        StationGroup(id="B1", name="B1", stop_ids=("B1",)),
+        StationGroup(id="GHOST", name="Main St", stop_ids=("G1", "G2")),
+        StationGroup(id="ST", name="Pine Rd", stop_ids=("S1", "S2")),
+    ]
+
+
 def test_same_named_parentless_stops_stay_apart() -> None:
     """GTFS relates stops only through parent_station: two parentless stops
     sharing a name (one feed's "Main St" in two towns) are two stations."""

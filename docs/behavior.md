@@ -214,8 +214,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   so its name doesn't change as the zone moves; a `parent_station` naming
   no stop, or a stop that isn't a station, leaves the name of the
   station's first platform with a name in the dataset (by name), inside
-  the zone or not, else the parent id, as does a parent station with an
-  empty `stop_name`.
+  the zone or not, else the parent id, as does a parent station with a
+  blank `stop_name` (empty or whitespace only: a blank name is no name,
+  for a platform too).
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
   run of a frequency trip (an `exact_times` 1 repetition by its own start;

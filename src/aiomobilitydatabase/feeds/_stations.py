@@ -30,7 +30,9 @@ def group_stations(
     ``stops`` when None; a parent not found there, not a station, or
     without a name gives the name of the first platform (in ``stops``'
     order) with a name, else the parent id: a nameless platform coming
-    first doesn't hide a named one.
+    first doesn't hide a named one. A blank name (empty, or whitespace
+    only) is no name, for a station and a platform alike; a stop with no
+    parent and no name is named after its id.
     """
     lookup = {stop.id: stop for stop in stops} if parents is None else parents
     # The first name found for each group; a group finding none is named
@@ -47,8 +49,12 @@ def group_stations(
             if parent is not None and parent.location_type is StopLocationType.STATION
             else None
         )
-        name = station_name or stop.name
-        if name:
+        # A blank name (kept as the feed gives it) is none.
+        name = next(
+            (name for name in (station_name, stop.name) if name and name.strip()),
+            None,
+        )
+        if name is not None:
             names.setdefault(key, name)
         members.setdefault(key, []).append(stop.id)
     return sorted(
