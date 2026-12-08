@@ -99,6 +99,12 @@ So does a feeds handle factory, for a caller input outside its allowlist:
 `api_key`; credentials in a URL you pass must be ones Basic auth can send
 (Latin-1 without a control character, and no colon in the user-id), and an
 `Authorization` header can't go beside them (a password alone counts).
+Credentials in a URL taken from data -- a GBFS file URL a discovery
+document lists, a catalog URL, a redirect's `Location` -- name the
+credentials for that resource: they go as Basic auth in place of a carried
+`Authorization` header, which then doesn't count as sent. An `api_key` the catalog places in
+an `Authorization` header is the exception: beside a producer URL with
+credentials, neither is sent, and the fetch raises `SourceConnectionError`.
 An injected session may carry no credential -- no `auth`, no
 `Authorization`, `Cookie` or `Proxy-Authorization` default, no cookie set
 without a domain (`ClientSession(cookies=...)`) -- since it would
@@ -119,7 +125,9 @@ redirect having left them behind (see below); it is
 what `skip_failed_realtime` decides by (see [How it works](behavior.md)). Every redirect is followed by the library, each target checked
 like the first URL (a `Location` with a scheme of its own is taken as
 written, RFC 3986 section 5.2.2, so `http:///x` names no host rather than
-the current one); a hop to another origin sheds the request's credentials.
+the current one); a hop to another origin sheds the request's credentials,
+and credentials in a `Location` (at its origin) replace a carried
+`Authorization` header.
 (Messages from a static build may quote the dataset's own cells: published
 feed data, not anything sent or received over HTTP.)
 

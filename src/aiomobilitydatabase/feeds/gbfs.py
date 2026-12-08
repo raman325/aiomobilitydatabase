@@ -598,7 +598,9 @@ class GbfsFeedHandle:
         Cookie and Proxy-Authorization go only to endpoints at the discovery
         URL's own origin: the endpoint URLs are the producer's data, and a
         credential addressed to one origin isn't sent to another (as on a
-        redirect, RFC 9110 section 15.4).
+        redirect, RFC 9110 section 15.4). An endpoint URL with credentials
+        of its own is fetched with them (Basic auth), in place of a carried
+        Authorization header, which then doesn't count as sent.
         """
         handle = cls(client, None, {}, headers=headers, discovery_url=discovery_url)
         await handle._endpoint_table()  # fetched now: a bad URL fails here
