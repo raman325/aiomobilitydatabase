@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from ..exceptions import MobilityDatabaseError
 
 
@@ -121,4 +123,15 @@ class WrongFeedTypeError(MobilityFeedsError, ValueError):
 
     A GBFS id given to a transit factory, for instance. Still a
     ``ValueError``, which it was before it had a type of its own.
+    """
+
+
+class FeedClosedError(MobilityFeedsError, sqlite3.ProgrammingError):
+    """A query was made on a transit handle after ``close()``.
+
+    Raised by every query (each ``get_*`` method of
+    ``TransitFeedHandle``) once the handle is closed: on entry, before any
+    request or read, or at the next index read or realtime request of one
+    already running. Still a ``sqlite3.ProgrammingError``, which is what
+    it was before it had a type of its own, with the same message.
     """

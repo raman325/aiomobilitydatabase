@@ -14,6 +14,7 @@ from ._stations import group_stations
 from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
 from .exceptions import (
+    FeedClosedError,
     FeedParseError,
     MobilityFeedsError,
     PublicCatalogParseError,
@@ -106,6 +107,7 @@ __all__ = [
     "Circle",
     "CongestionLevel",
     "EntitySelector",
+    "FeedClosedError",
     "FeedInfo",
     "FeedParseError",
     "FlexLocation",

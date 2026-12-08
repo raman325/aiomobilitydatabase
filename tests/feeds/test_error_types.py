@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from aiomobilitydatabase.feeds import (
+    FeedClosedError,
     FeedParseError,
     MobilityFeedsClient,
     MobilityFeedsError,
@@ -28,6 +31,11 @@ def test_wrong_feed_type_is_a_feeds_error_and_still_a_value_error() -> None:
 
 def test_interrupted_is_a_passing_kind_of_unavailable() -> None:
     assert issubclass(StaticDataInterruptedError, StaticDataUnavailableError)
+
+
+def test_a_closed_handle_is_a_feeds_error_and_still_sqlite3s() -> None:
+    assert issubclass(FeedClosedError, MobilityFeedsError)
+    assert issubclass(FeedClosedError, sqlite3.ProgrammingError)
 
 
 def test_an_unreadable_export_is_still_a_feed_parse_error() -> None:

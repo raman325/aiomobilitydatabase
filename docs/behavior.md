@@ -647,7 +647,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `transit.close()` releases a handle's SQLite connection — call it when you
   are done with a handle; the client's `close()` does not do it for you.
   After `close()`, every query (each `get_*` method) raises
-  `sqlite3.ProgrammingError`, and `refresh_static()` and
+  `FeedClosedError` (still a `sqlite3.ProgrammingError`), and `refresh_static()` and
   `refresh_realtime()` return quietly (`False`, and `realtime_errors`). A
   query called on a closed handle raises at once, before any request or
   read; one already running raises at its next index read or realtime

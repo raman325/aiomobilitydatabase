@@ -16,6 +16,7 @@ from aiohttp import web
 from aiomobilitydatabase import Circle, EntityType
 from aiomobilitydatabase.feeds import (
     ArrivalsQuery,
+    FeedClosedError,
     MobilityFeedsClient,
     SourceConnectionError,
     TripQuery,
@@ -471,7 +472,7 @@ async def test_a_query_sharing_a_fetch_a_close_stopped_raises_as_a_closed_handle
         async with asyncio.timeout(10):
             await asyncio.gather(first, return_exceptions=True)
             await refresh  # raises nothing
-            with pytest.raises(sqlite3.ProgrammingError):
+            with pytest.raises(FeedClosedError):
                 await joined
         assert _paths(mock_api, VP_PATH) == 1  # the first query's only
 
@@ -592,9 +593,11 @@ async def test_a_query_on_a_closed_handle_raises_before_any_request(
         sent = len(mock_api.requests)
         handle.close()
         with pytest.raises(
-            sqlite3.ProgrammingError, match="Cannot operate on a closed database"
-        ):
+            FeedClosedError, match="Cannot operate on a closed database"
+        ) as closed:
             await query(handle)
+        # Still the sqlite3 error 0.10.0 raised, for callers catching that.
+        assert isinstance(closed.value, sqlite3.ProgrammingError)
         assert len(mock_api.requests) == sent
 
 
@@ -655,6 +658,6 @@ async def test_a_close_while_a_query_s_fetch_waits_stops_it_for_a_refresh_too(
         async with asyncio.timeout(10):
             await asyncio.gather(first, return_exceptions=True)
             await refresh  # raises nothing
-            with pytest.raises(sqlite3.ProgrammingError):
+            with pytest.raises(FeedClosedError):
                 await leader
         assert _paths(mock_api, VP_PATH) == 1  # the first query's only

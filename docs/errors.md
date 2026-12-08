@@ -20,6 +20,7 @@ each define their own subtree beneath it, so you can catch broadly
 | `PublicCatalogParseError` | feeds | A `FeedParseError` for the public catalog export (`.url` is the export's): it is no export, it was released while being read (a race with its expiry, three times over), or, for a GBFS lookup, it carries no GBFS feeds at all. It passes |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
 | `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process), or concurrent builds of another dataset kept replacing its index. Retry |
+| `FeedClosedError` | feeds | A transit query (each `get_*` method) on a handle after `close()`: on entry, or at the next index read or realtime request of one already running. Also a `sqlite3.ProgrammingError`, with the closed connection's message, so code catching that keeps working. Lasts: the handle stays closed; make a new one |
 | `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
 
 **Lasting or passing.** From the catalog and the public catalog,
@@ -46,9 +47,9 @@ give credentials it accepts).
 **Cache I/O is raised as it is.** With a `cache_dir`, a filesystem or SQLite
 failure the library can't treat as a cache miss -- a directory it can't
 create or write, a full disk -- raises `OSError` or `sqlite3.Error`
-unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`; a
-query (each `get_*` method) after `close()` raises
-`sqlite3.ProgrammingError`. A damaged cached
+unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`. A
+query (each `get_*` method) after `close()` raises `FeedClosedError` (see
+the table), never the connection's bare error. A damaged cached
 index is a miss and is rebuilt; damage a query meets later is
 `FeedParseError`. The public export's disk copy and a static index's kept
 HTTP validators are best effort: failing to write them raises nothing.

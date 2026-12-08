@@ -64,6 +64,7 @@ from ._urls import (
 )
 from .const import STATIC_DB_FILENAME, STATIC_VALIDATORS_FILENAME
 from .exceptions import (
+    FeedClosedError,
     FeedParseError,
     MobilityFeedsError,
     SourceAuthenticationError,
@@ -497,8 +498,9 @@ def _stop_if(stopped: Callable[[], bool]) -> None:
         raise BuildCancelledError
 
 
-# What sqlite3 raises for a closed connection: a closed handle raises it
-# for every query, whether or not it reads the index.
+# What sqlite3 says for a closed connection: a closed handle's
+# FeedClosedError says it too, for every query, whether or not it reads the
+# index.
 _CLOSED_DATABASE = "Cannot operate on a closed database."
 
 
@@ -508,7 +510,7 @@ class _HandleClosedError(Exception):
     Raised inside the handle's cache, whoever leads the fetch, so it ends
     every caller sharing it; :meth:`TransitFeedHandle._fetch_source` turns
     it into a silent stop for a refresh, and a closed handle's
-    ``sqlite3.ProgrammingError`` for a query.
+    :class:`FeedClosedError` for a query.
     """
 
 
@@ -2680,14 +2682,14 @@ class TransitFeedHandle:
         self._flex = snapshot.flex
 
     def _require_open(self) -> None:
-        """Raise the closed connection's own error once :meth:`close` was called.
+        """Raise :class:`FeedClosedError` once :meth:`close` was called.
 
         Every query checks on entry, before any request or read, so one
         called on a closed handle raises whatever it would fetch or read;
         each index read checks again (see :meth:`_index_read`).
         """
         if self._closed:
-            raise sqlite3.ProgrammingError(_CLOSED_DATABASE)
+            raise FeedClosedError(_CLOSED_DATABASE)
 
     async def _index_read[T](
         self, fn: Callable[..., T], *args: object, **kwargs: object
@@ -2700,9 +2702,11 @@ class TransitFeedHandle:
         and a vehicles coordinator polling together) would read garbage.
         Shielded so a cancelled caller returns at once while the guard keeps
         waiting for the thread; see :meth:`_IndexGuard.track`. After
-        :meth:`close`, a read raises the closed connection's own
-        ``sqlite3.ProgrammingError`` at once, whether or not the close has
-        yet taken its turn.
+        :meth:`close`, a read raises :class:`FeedClosedError` at once,
+        whether or not the close has yet taken its turn -- and so does one
+        that passed this check but found the connection closed, the close
+        having taken its turn first (the connection's own
+        ``sqlite3.ProgrammingError``, converted).
         """
         self._require_open()
         worker = asyncio.ensure_future(
@@ -2711,7 +2715,14 @@ class TransitFeedHandle:
             )
         )
         self._guard.track(worker)
-        return await asyncio.shield(worker)
+        try:
+            return await asyncio.shield(worker)
+        except sqlite3.ProgrammingError as err:
+            if not self._closed or str(err) != _CLOSED_DATABASE:
+                raise
+        # The closed connection's error, raised outside the except so it
+        # doesn't ride along.
+        raise FeedClosedError(_CLOSED_DATABASE)
 
     @property
     def static_feed_id(self) -> str:
@@ -3742,8 +3753,8 @@ class TransitFeedHandle:
         would be, after any wait for another fetch of ``url`` (the cache
         runs one at a time), whoever leads the fetch -- and every caller
         sharing that fetch stops: a refresh (``closing`` given) gets None,
-        and a query (no ``closing``) raises ``sqlite3.ProgrammingError``, as
-        a query called on the closed handle does.
+        and a query (no ``closing``) raises :class:`FeedClosedError`, as a
+        query called on the closed handle does.
         """
         failed_as = _failure_key(source, url, self._api_key)
         if (
@@ -3796,7 +3807,7 @@ class TransitFeedHandle:
                 # A query whose fetch the close stopped: it raises as one
                 # called on the closed handle does (see close()) -- not
                 # schedule-only data.
-                raise sqlite3.ProgrammingError(_CLOSED_DATABASE) from None
+                raise FeedClosedError(_CLOSED_DATABASE) from None
             return None
         except MobilityFeedsError as err:
             if memo is not None:
@@ -6099,8 +6110,9 @@ class TransitFeedHandle:
         """Release the SQLite connection.
 
         One rule after the close: every query (each ``get_*`` method)
-        raises ``sqlite3.ProgrammingError``, while :meth:`refresh_static`
-        and :meth:`refresh_realtime` return quietly -- False, and
+        raises :class:`FeedClosedError` (a ``sqlite3.ProgrammingError``),
+        while :meth:`refresh_static` and :meth:`refresh_realtime` return
+        quietly -- False, and
         :attr:`realtime_errors`. A query called on the closed handle raises
         on entry, before any request or read; one already running raises
         at its next index read or realtime request, whoever's fetch that
