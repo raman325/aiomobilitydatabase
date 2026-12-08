@@ -49,6 +49,9 @@ async def main() -> None:
         stations = transit.stations_in(home)
         nearby_stops = transit.stops_in(home)
         routes = await transit.get_routes_serving_stops(stations[0].stop_ids)
+        # stations_in keeps the platforms inside the zone; the whole station,
+        # every platform, is stations_by_id[station.id].
+        whole = transit.stations_by_id[stations[0].id]
 
         # Scheduled arrivals merged with realtime (delays, cancellations,
         # new and replacement trips) when the feed publishes TripUpdates.

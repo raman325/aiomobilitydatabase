@@ -100,7 +100,10 @@ async def main() -> None:
             "mdb-247", skip_failed_realtime=True
         )
         try:
-            station = transit.stations_in(home)[0]
+            # The nearest station, whole: all its platforms, not only
+            # those inside the zone.
+            nearest = transit.stations_near(home, limit=1)[0]
+            station = transit.stations_by_id[nearest.station.id]
             [arrivals] = await transit.get_arrivals(
                 [ArrivalsQuery(station.stop_ids, limit=3)]
             )

@@ -2425,6 +2425,10 @@ class _Snapshot:
     # from ``located``, so two snapshots compare by their records alone.
     located: tuple[tuple[Stop, float, float], ...]
     grid: PointGrid = field(compare=False)
+    # Every station whole (group_stations over every stop, in its order),
+    # and each boarding stop's station id; both derived from ``stops``.
+    stations_by_id: Mapping[str, StationGroup] = field(compare=False)
+    station_of: Mapping[str, str] = field(compare=False)
 
     @classmethod
     def of(cls, index: StaticIndex) -> _Snapshot:
@@ -2436,16 +2440,26 @@ class _Snapshot:
             for stop in stops
             if stop.latitude is not None and stop.longitude is not None
         )
+        stops_by_id = MappingProxyType({stop.id: stop for stop in stops})
+        stations = group_stations(stops, stops_by_id)
         return cls(
             stops,
             routes,
             tuple(index.agencies()),
             index.feed_info(),
             _FlexRecords.of(index),
-            MappingProxyType({stop.id: stop for stop in stops}),
+            stops_by_id,
             MappingProxyType({route.id: route for route in routes}),
             located,
             PointGrid((lat, lon) for _stop, lat, lon in located),
+            MappingProxyType({station.id: station for station in stations}),
+            MappingProxyType(
+                {
+                    stop_id: station.id
+                    for station in stations
+                    for stop_id in station.stop_ids
+                }
+            ),
         )
 
 
@@ -2819,6 +2833,19 @@ class TransitFeedHandle:
     def routes_by_id(self) -> Mapping[str, Route]:
         """Every route by id, in :attr:`routes`' order (read-only; swaps on refresh)."""
         return self._snapshot.routes_by_id
+
+    @property
+    def stations_by_id(self) -> Mapping[str, StationGroup]:
+        """Every logical station by id, each with all its boarding stops.
+
+        :func:`group_stations` over every stop of the dataset, in its order
+        (by name, then id); read-only, built off the event loop with the
+        dataset and swapped with it on refresh. Its keys are the ids
+        :meth:`stations_in` and :meth:`stations_near` return, which keep
+        only a station's boarding stops inside the zone: the whole station
+        is ``stations_by_id[station.id]``.
+        """
+        return self._snapshot.stations_by_id
 
     @property
     def agencies(self) -> tuple[Agency, ...]:
@@ -5973,11 +6000,33 @@ class TransitFeedHandle:
         The presentation-ready companion to :meth:`stops_in`: station
         hierarchies collapse to one entry per station and entrances or
         pathway nodes never appear. A station is listed when one of its
-        boarding stops is inside the zone, and named after its parent
-        station wherever that station's own coordinates are (or without
-        any).
+        boarding stops is inside the zone, with those stops only (the whole
+        station is ``stations_by_id[station.id]``), and named as in
+        :attr:`stations_by_id`: after its parent station wherever that
+        station's own coordinates are (or without any), so the name doesn't
+        change with the zone.
         """
-        return group_stations(self.stops_in(zone), self._snapshot.stops_by_id)
+        return self._stations_among(stop for stop, _lat, _lon in self._located_in(zone))
+
+    def _stations_among(self, stops: Iterable[Stop]) -> list[StationGroup]:
+        """Group ``stops`` as :attr:`stations_by_id` does, keeping only them.
+
+        Each group keeps its whole station's id and name, and the given
+        boarding stops in their order; sorted by name, then id.
+        """
+        snapshot = self._snapshot
+        members: dict[str, list[str]] = {}
+        for stop in stops:
+            station_id = snapshot.station_of.get(stop.id)
+            if station_id is not None:
+                members.setdefault(station_id, []).append(stop.id)
+        groups = [
+            StationGroup(
+                station_id, snapshot.stations_by_id[station_id].name, tuple(ids)
+            )
+            for station_id, ids in members.items()
+        ]
+        return sorted(groups, key=lambda group: (group.name, group.id))
 
     def stations_near(
         self, zone: Circle, *, limit: int | None = None
@@ -5985,7 +6034,8 @@ class TransitFeedHandle:
         """Return the stations within a zone, nearest first (nearby stations).
 
         Membership as :meth:`stations_in`: boarding stops inside the zone,
-        grouped. Each station comes with its boarding stop nearest the
+        grouped (the whole station is ``stations_by_id[item.station.id]``).
+        Each station comes with its boarding stop nearest the
         zone's centre and that stop's great-circle distance (ties by stop
         id); stations are ordered by that distance, then by station id, and
         cut to ``limit`` (None: all). Synchronous and cheap: it reads the
@@ -5999,9 +6049,7 @@ class TransitFeedHandle:
             for stop, lat, lon in inside
         }
         near: list[NearbyStation] = []
-        stations = group_stations(
-            [stop for stop, _lat, _lon in inside], self._snapshot.stops_by_id
-        )
+        stations = self._stations_among(stop for stop, _lat, _lon in inside)
         for station in stations:
             stop_id = min(station.stop_ids, key=lambda sid: (distances[sid], sid))
             near.append(NearbyStation(station, stop_id, distances[stop_id]))

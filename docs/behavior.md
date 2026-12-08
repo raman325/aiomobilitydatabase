@@ -209,7 +209,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
   so its name doesn't change as the zone moves; a `parent_station` naming
-  no stop, or a stop that isn't a station, leaves the platform's name.
+  no stop, or a stop that isn't a station, leaves the name of the
+  station's first platform in the dataset (by name), inside the zone or
+  not.
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
   run of a frequency trip (an `exact_times` 1 repetition by its own start;
@@ -384,7 +386,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   every stop and route by id (the same records as `stops`/`routes`, in
   their order), read-only and built once per dataset: they swap with it on
   `refresh_static()`, so a map read before a refresh keeps describing the
-  old dataset. `await get_routes_serving_stops(stop_ids)` answers several
+  old dataset. `transit.stations_by_id` does the same for stations: every
+  `StationGroup` of the dataset (`group_stations` over every stop, by name
+  then id) with all its boarding stops. `stations_in` and `stations_near`
+  keep only a station's boarding stops inside the zone, under the same id
+  and name, so `transit.stations_by_id[station.id]` is the whole station
+  (its platforms just outside the circle included), with no scan of the
+  stops. `await get_routes_serving_stops(stop_ids)` answers several
   stops (a station's platforms) in one query: the routes with a scheduled
   call at any of them, each once, by id; an empty `stop_ids` is `[]` with
   no read.
