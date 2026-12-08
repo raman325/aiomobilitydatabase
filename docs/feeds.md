@@ -95,8 +95,10 @@ async def main() -> None:
         alerts = await transit.get_alerts()
 
         # GTFS-Flex on-demand service: the next windows a ride can be
-        # requested in around home, and whether each can still be booked.
-        for window in await transit.get_on_demand_windows(home, limit=3):
+        # requested in around home (pickups only), and whether each can
+        # still be booked.
+        windows = await transit.get_on_demand_windows(home, limit=3, pickup=True)
+        for window in windows:
             booking = window.pickup_booking  # None: no rule, or not placeable
             bookable = booking.is_open(datetime.now(UTC)) if booking else None
             print(window.service.route_id, window.window_start, bookable)

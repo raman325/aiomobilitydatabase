@@ -2177,6 +2177,16 @@ def _utc_window(
     return utc_start, utc_end
 
 
+def _passes(kind: PickupDropOffType | None, wanted: bool | None) -> bool:
+    """Whether a call's ``pickup_type``/``drop_off_type`` passes a filter.
+
+    ``wanted`` True keeps a call allowing it -- any type but NONE, an
+    unreadable one (None) being no evidence against -- False a call
+    forbidding it (NONE), None every call.
+    """
+    return wanted is None or (kind is not PickupDropOffType.NONE) is wanted
+
+
 def _datable(service: OnDemandService) -> DatableCall:
     """Return the fields :meth:`StaticIndex.on_demand_windows` dates a call by.
 
@@ -5890,7 +5900,12 @@ class TransitFeedHandle:
         ]
 
     async def get_on_demand_services(
-        self, zone: Circle, *, route_ids: Sequence[str] | None = None
+        self,
+        zone: Circle,
+        *,
+        route_ids: Sequence[str] | None = None,
+        pickup: bool | None = None,
+        drop_off: bool | None = None,
     ) -> list[OnDemandService]:
         """GTFS-Flex calls serving a circular zone -- schedule only, no network.
 
@@ -5902,6 +5917,12 @@ class TransitFeedHandle:
         when given (None: every route; empty: none, ``[]``; a bare string
         is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
         route, trip and stop_sequence.
+
+        ``pickup`` True keeps the calls a rider may be picked up at -- any
+        ``pickup_type`` but ``NONE``, an unknown one (None) counting as
+        allowing it -- and False those forbidding a pickup; ``drop_off``
+        does the same by ``drop_off_type``. None, their default, filters
+        nothing.
         """
         self._require_open()
         if isinstance(route_ids, str):
@@ -5909,10 +5930,14 @@ class TransitFeedHandle:
         if route_ids is not None and not route_ids:
             return []  # no route asked for: no call, and no read
         async with self._guard.reader():
-            return await self._on_demand_services(zone, route_ids)
+            return await self._on_demand_services(zone, route_ids, pickup, drop_off)
 
     async def _on_demand_services(
-        self, zone: Circle, route_ids: Sequence[str] | None
+        self,
+        zone: Circle,
+        route_ids: Sequence[str] | None,
+        pickup: bool | None,
+        drop_off: bool | None,
     ) -> list[OnDemandService]:
         """:meth:`get_on_demand_services`, under a reader guard the caller holds."""
         flex = self._flex
@@ -5964,7 +5989,9 @@ class TransitFeedHandle:
                 exact_times=row.exact_times,
             )
             for row in rows
-            if wanted is None or row.route_id in wanted
+            if (wanted is None or row.route_id in wanted)
+            and _passes(row.pickup_type, pickup)
+            and _passes(row.drop_off_type, drop_off)
         ]
         services.sort(
             key=lambda service: (
@@ -5983,26 +6010,30 @@ class TransitFeedHandle:
         end: datetime | None = None,
         limit: int | None = None,
         route_ids: Sequence[str] | None = None,
+        pickup: bool | None = None,
+        drop_off: bool | None = None,
     ) -> list[OnDemandWindow]:
         """Dated GTFS-Flex windows serving a circular zone -- schedule only.
 
-        Each :meth:`get_on_demand_services` call (same zone, same
-        ``route_ids``) placed on every GTFS service date its trip runs,
-        where the window overlaps ``[start, end]``: one under way at
-        ``start`` counts, as does one opening exactly at ``end``. Same time
-        rules as :meth:`get_scheduled_departures` (``start`` defaulting to
-        now, open-ended by default, ``ValueError`` for ``end=None`` without
-        a ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
-        ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01
-        00:00 UTC; ``end < start``, ``limit=0`` or an empty ``route_ids``
-        gives no windows). A call whose window is unknown (see
-        :class:`OnDemandService`), ends before it starts, or ends past year
-        9999 once placed on a date (garbage) has no dated window, and is
-        listed by :meth:`get_on_demand_services` alone; like
-        every scan, none opening after 9999-12-01 UTC is dated. Each window
-        carries its booking rules placed on it (:class:`BookingWindow`).
+        Each :meth:`get_on_demand_services` call (same zone, same ``route_ids``,
+        ``pickup`` and ``drop_off`` filters) placed on every GTFS service date
+        its trip runs, where the window overlaps ``[start, end]``: one under way
+        at ``start`` counts, as does one opening exactly at ``end``. Same time
+        rules as :meth:`get_scheduled_departures` (``start`` defaulting to now,
+        open-ended by default, ``ValueError`` for ``end=None`` without a
+        ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
+        ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01 00:00
+        UTC; ``end < start``, ``limit=0`` or an empty ``route_ids`` gives no
+        windows). A call whose window is unknown (see :class:`OnDemandService`),
+        ends before it starts, or ends past year 9999 once placed on a date
+        (garbage) has no dated window, and is listed by
+        :meth:`get_on_demand_services` alone; like every scan, none opening
+        after 9999-12-01 UTC is dated. Each window carries its booking rules
+        placed on it (:class:`BookingWindow`).
 
-        Sorted by window start, trip and stop_sequence, cut to ``limit``.
+        Sorted by window start, trip and stop_sequence, cut to ``limit``:
+        the filters apply first, so a limited answer is full of calls that
+        pass them.
         """
         self._require_open()
         if isinstance(route_ids, str):
@@ -6020,7 +6051,9 @@ class TransitFeedHandle:
         async with self._guard.reader():
             services = [
                 service
-                for service in await self._on_demand_services(zone, route_ids)
+                for service in await self._on_demand_services(
+                    zone, route_ids, pickup, drop_off
+                )
                 if service.start_pickup_drop_off_window is not None
                 and service.end_pickup_drop_off_window is not None
                 # Service "becomes available" then "ends": a window ending

@@ -432,19 +432,24 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
   record). `route_ids` follows the filter rule above (an empty one: `[]`).
+  `pickup=True` keeps the calls a rider may be picked up at (any
+  `pickup_type` but `NONE`; an unknown one counts as allowing it) and
+  `pickup=False` those forbidding a pickup; `drop_off` does the same by
+  `drop_off_type`; None, the default, filters nothing.
   Schedule only, no network. Meant for circles of up to a few
   hundred kilometres that do not reach a pole, as `locations_in` measures
   zones on a plane (`stops_in`, which measures on the sphere, takes any
   circle, a pole's included).
 - **On-demand windows on dates, with booking**: `await
   get_on_demand_windows(zone, start=..., end=..., limit=...,
-  route_ids=...)` places each of those calls on every GTFS service date its
+  route_ids=..., pickup=..., drop_off=...)` places each of those calls on every GTFS service date its
   trip runs, as an `OnDemandWindow` (`window_start`/`window_end` instants,
   measured from noon minus 12 hours like every GTFS time), where the window
   overlaps `[start, end]` -- one under way at `start` counts. Same time
   rules as `get_scheduled_departures()`: open-ended by default, an
-  open-ended query needs a `limit`; sorted by window start; `route_ids` as
-  in `get_on_demand_services()`. A call whose
+  open-ended query needs a `limit`; sorted by window start; `route_ids`,
+  `pickup` and `drop_off` as in `get_on_demand_services()`, applied before
+  `limit`. A call whose
   window is unknown, ends before it starts, or ends past year 9999 once
   placed on a date (garbage) has no dated window.
   `pickup_booking`/`drop_off_booking` place the call's booking rules on the
