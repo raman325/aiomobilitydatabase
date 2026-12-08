@@ -11,9 +11,9 @@ from aiomobilitydatabase import BoundingBox
 from aiomobilitydatabase.client import MobilityDatabaseClient
 from aiomobilitydatabase.feeds import (
     Circle,
-    FeedParseError,
     MobilityFeedsClient,
     PublicCatalog,
+    PublicCatalogParseError,
 )
 
 from tests.feeds.public_catalog_data import GBFS_ROW, GTFS_ROW, box, export
@@ -137,7 +137,7 @@ async def test_gbfs_feeds_in_need_the_exports_gbfs_section(
 ) -> None:
     """As get_gbfs_feeds: an export without GBFS can't say none is there."""
     serve(mock_api, GTFS_ROW)
-    with pytest.raises(FeedParseError, match="carries no GBFS feeds"):
+    with pytest.raises(PublicCatalogParseError, match="carries no GBFS feeds"):
         await public.get_gbfs_feeds_in(Circle(40.7, -74.0, 10_000.0))
 
 

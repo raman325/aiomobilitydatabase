@@ -82,6 +82,19 @@ class FeedParseError(MobilityFeedsError):
         self.url = url
 
 
+class PublicCatalogParseError(FeedParseError):
+    """The public catalog export couldn't answer: it was unreadable.
+
+    Raised by :class:`~.public_catalog.PublicCatalog` lookups (and the
+    client's ``public_catalog`` factories) when the export fetched is no
+    export, when it was released while being read (a race with its
+    expiry, three times over), and, for a GBFS lookup, when it carries no
+    GBFS feeds at all. ``url`` is the export's. It passes: nothing about
+    the feed asked for is wrong, and MobilityData republishes the export,
+    so a later attempt can succeed. Still a :class:`FeedParseError`.
+    """
+
+
 class StaticDataUnavailableError(MobilityFeedsError):
     """The feed has no usable hosted static dataset.
 

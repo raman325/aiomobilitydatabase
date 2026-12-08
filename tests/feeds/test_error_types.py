@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 
 from aiomobilitydatabase.feeds import (
+    FeedParseError,
     MobilityFeedsClient,
     MobilityFeedsError,
+    PublicCatalogParseError,
     StaticDataInterruptedError,
     StaticDataUnavailableError,
     WrongFeedTypeError,
@@ -26,6 +28,12 @@ def test_wrong_feed_type_is_a_feeds_error_and_still_a_value_error() -> None:
 
 def test_interrupted_is_a_passing_kind_of_unavailable() -> None:
     assert issubclass(StaticDataInterruptedError, StaticDataUnavailableError)
+
+
+def test_an_unreadable_export_is_still_a_feed_parse_error() -> None:
+    assert issubclass(PublicCatalogParseError, FeedParseError)
+    err = PublicCatalogParseError("unreadable", url="https://example.com/x.csv")
+    assert err.url == "https://example.com/x.csv"
 
 
 async def test_a_gbfs_id_from_the_api_is_the_wrong_feed_type(

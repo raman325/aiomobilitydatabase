@@ -53,7 +53,7 @@ from ._freshness import Fields, FreshnessCache, Stored, Validators
 from ._realtime_sources import is_live
 from ._urls import redact, require_caller_inputs
 from .exceptions import (
-    FeedParseError,
+    PublicCatalogParseError,
     StaticDataUnavailableError,
     WrongFeedTypeError,
 )
@@ -156,10 +156,11 @@ class PublicCatalog:
     (401/403; ``credentials_sent`` when the credentials of the
     ``public_catalog_url`` given went with it),
     :class:`SourceConnectionError` when it can't be fetched otherwise
-    (with the ``status`` of an error answer), :class:`FeedParseError` when
-    it is no export -- or carries no GBFS feeds at all, for a GBFS lookup,
-    which then can't say whether a system exists (MobilityData's carries
-    none until mobility-feed-api #1888 is deployed). An id no feed of the asked
+    (with the ``status`` of an error answer), :class:`PublicCatalogParseError`
+    (a :class:`FeedParseError`) when it is no export, was released while
+    being read, or carries no GBFS feeds at all, for a GBFS lookup, which
+    then can't say whether a system exists (MobilityData's carries none
+    until mobility-feed-api #1888 is deployed). An id no feed of the asked
     type has is :class:`MobilityDatabaseNotFoundError`, as in the API.
     """
 
@@ -247,7 +248,7 @@ class PublicCatalog:
             return rows
         # Reached only if the export is released, and its copy unusable,
         # between each of three fetches and this check.
-        raise FeedParseError(
+        raise PublicCatalogParseError(
             "Public catalog export was released while being read; try again",
             url=redact(self._url),
         )
@@ -758,7 +759,7 @@ class PublicCatalog:
         """Get the GBFS feeds whose bounding box meets the zone.
 
         As :meth:`get_gtfs_feeds_in`, on the system's box. As
-        :meth:`get_gbfs_feeds`, :class:`FeedParseError` when the export
+        :meth:`get_gbfs_feeds`, :class:`PublicCatalogParseError` when the export
         carries no GBFS feeds at all: it can't say none is in the zone.
         """
         if not zone.bounding_boxes():
@@ -770,7 +771,7 @@ class PublicCatalog:
 
 
 async def _read(raw: bytes, shown: str | None) -> _Export:
-    """Read the export off the event loop; FeedParseError if it is none."""
+    """Read the export off the event loop; PublicCatalogParseError if it is none."""
     try:
         parsed: tuple[CatalogRows, str] | None = await asyncio.to_thread(_parsed, raw)
     except CatalogFormatError as err:
@@ -778,7 +779,9 @@ async def _read(raw: bytes, shown: str | None) -> _Export:
         parsed = None
     if parsed is None:
         # Outside the except: nothing of the parse rides along.
-        raise FeedParseError(f"Public catalog unreadable: {problem}", url=shown)
+        raise PublicCatalogParseError(
+            f"Public catalog unreadable: {problem}", url=shown
+        )
     rows, digest = parsed
     return _Export(rows, digest, raw=raw)
 
@@ -1006,14 +1009,14 @@ def _gtfs_rt_feeds_of(
     return list(rows.gtfs_rt_by_static.get(key, ()))
 
 
-def _no_gbfs(url: str) -> FeedParseError:
+def _no_gbfs(url: str) -> PublicCatalogParseError:
     """Return the error for an export carrying no GBFS feeds at all.
 
     An export without a GBFS section (one written before mobility-feed-api
     exported GBFS) can't tell whether a system exists: neither an empty
     list nor NotFound would be true.
     """
-    return FeedParseError(
+    return PublicCatalogParseError(
         "Public catalog export carries no GBFS feeds", url=redact(url)
     )
 

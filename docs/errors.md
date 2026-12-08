@@ -16,7 +16,8 @@ each define their own subtree beneath it, so you can catch broadly
 | `MobilityFeedsError` | feeds | Base class for all feeds errors (subclasses `MobilityDatabaseError`) |
 | `SourceConnectionError` | feeds | Producer/GBFS endpoint or public catalog export unreachable or errored (`.status` when HTTP, `.url`) |
 | `SourceAuthenticationError` | feeds | A producer, GBFS endpoint or the public catalog export's host answered 401/403 -- to a realtime fetch, a static download (open or `refresh_static()`), a GBFS document or the export (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or credentials in a URL you passed). Not a `SourceConnectionError` |
-| `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
+| `FeedParseError` | feeds | An unreadable public catalog export (the subclass below), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
+| `PublicCatalogParseError` | feeds | A `FeedParseError` for the public catalog export (`.url` is the export's): it is no export, it was released while being read (a race with its expiry, three times over), or, for a GBFS lookup, it carries no GBFS feeds at all. It passes |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
 | `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process), or concurrent builds of another dataset kept replacing its index. Retry |
 | `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
@@ -24,7 +25,11 @@ each define their own subtree beneath it, so you can catch broadly
 **Lasting or passing.** From the catalog and the public catalog,
 `MobilityDatabaseNotFoundError` and `StaticDataUnavailableError` last until
 the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
-`StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass. A
+`StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass,
+as does `PublicCatalogParseError` (catch it before `FeedParseError`: an
+export that can't be read says nothing about the feed, and MobilityData
+republishes it), where a `FeedParseError` for a feed's own data lasts
+until the producer publishes a readable one. A
 `SourceConnectionError` for an unreachable or failing source passes; one
 refusing a URL before any request -- a malformed `urls.latest`,
 `hosted_url` or producer URL, or an `api_key_parameter_name` no key can go

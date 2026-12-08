@@ -16,6 +16,7 @@ from .client import MobilityFeedsClient
 from .exceptions import (
     FeedParseError,
     MobilityFeedsError,
+    PublicCatalogParseError,
     SourceAuthenticationError,
     SourceConnectionError,
     StaticDataInterruptedError,
@@ -129,6 +130,7 @@ __all__ = [
     "OnDemandWindow",
     "PickupDropOffType",
     "PublicCatalog",
+    "PublicCatalogParseError",
     "PublicGbfsFeed",
     "PublicGtfsFeed",
     "PublicGtfsRtFeed",
