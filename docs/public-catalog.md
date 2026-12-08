@@ -32,7 +32,12 @@ one's `authentication_type` says. The schedule is the catalog's hosted copy
 of the latest dataset (the export's `urls.latest`). The export records no
 dataset ids, so the dataset is identified as for a direct URL (a strong
 ETag, else a sha256), cached under the catalog feed id, and
-`static_dataset` is `None`.
+`static_dataset` is `None`. `refresh_static()` revalidates that hosted
+copy alone; `refresh_static(check_listing=True)` re-reads the export's
+listing first, raising `MobilityDatabaseNotFoundError`,
+`WrongFeedTypeError` or `StaticDataUnavailableError` when the feed is no
+longer listed, is listed as another kind of feed, or has no hosted copy,
+and following a hosted copy listed at a new `urls.latest`.
 
 `get_gtfs_feeds_in(zone)` and `get_gbfs_feeds_in(zone)` return the feeds
 whose bounding box meets a `Circle`, nearest first, then by id: the catalog

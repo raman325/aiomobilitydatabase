@@ -566,7 +566,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   only after it's built, so lookups never see a half-built database, and it is
   safe to call while queries are in flight: the swap waits for in-flight reads
   to finish, and two overlapping refreshes run back to back rather than
-  double-building). A corrupt or unreadable cache is treated as a cache miss
+  double-building). `refresh_static(check_listing=True)` also asks
+  whether the feed is still listed and raises the lasting answers: a
+  public-catalog handle re-reads the export's listing first (as the
+  client's `public_catalog` holds it, revalidated once stale) and raises
+  `MobilityDatabaseNotFoundError` for a feed no longer listed,
+  `WrongFeedTypeError` for an id now listed as GBFS or GTFS Realtime, and
+  `StaticDataUnavailableError` for one listed without a hosted copy, each
+  before the hosted copy is asked; a copy listed at a new `urls.latest` is
+  revalidated there, from then on. A catalog-API handle re-reads its
+  catalog record on every refresh anyway, and with the flag one without a
+  hosted dataset raises `StaticDataUnavailableError`, as opening it would.
+  A direct-URL handle has no listing: the flag changes nothing. Without
+  it (the default) a refresh only revalidates the dataset. A corrupt or unreadable cache is treated as a cache miss
   and rebuilt rather than raising: as a cached index is opened, SQLite checks
   every page (`PRAGMA quick_check`) and its schema is compared with the
   library's, so one damaged page anywhere is a miss. That check reads pages,

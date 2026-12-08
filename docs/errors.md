@@ -21,11 +21,12 @@ each define their own subtree beneath it, so you can catch broadly
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
 | `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process), or concurrent builds of another dataset kept replacing its index. Retry |
 | `FeedClosedError` | feeds | A transit query (each `get_*` method) on a handle after `close()`: on entry, or at the next index read or realtime request of one already running. Also a `sqlite3.ProgrammingError`, with the closed connection's message, so code catching that keeps working. Lasts: the handle stays closed; make a new one |
-| `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
+| `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`), or a public-catalog handle's feed id listed as GBFS or GTFS Realtime at a `refresh_static(check_listing=True)`; also a `ValueError` |
 
 **Lasting or passing.** From the catalog and the public catalog,
 `MobilityDatabaseNotFoundError` and `StaticDataUnavailableError` last until
-the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
+the catalog changes (from `refresh_static(check_listing=True)` too, as does
+its `WrongFeedTypeError`); `StaticDataInterruptedError` (catch it first: it is a
 `StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass,
 as does `PublicCatalogParseError` (catch it before `FeedParseError`: an
 export that can't be read says nothing about the feed, and MobilityData

@@ -5729,7 +5729,7 @@ class TransitFeedHandle:
             for (stop_ids, route_ids), calls in zip(boards, board_calls, strict=True)
         ]
 
-    async def refresh_static(self) -> bool:
+    async def refresh_static(self, *, check_listing: bool = False) -> bool:
         """Re-check the dataset's identity; rebuild the index only on change.
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
@@ -5741,6 +5741,23 @@ class TransitFeedHandle:
         realtime feeds. Returns True if the index was rebuilt.
         Stale-while-revalidate: the old index keeps serving until the new
         one is ready, then swaps.
+
+        ``check_listing=True`` also asks whether the feed is still listed,
+        and raises when the listing's answer is a lasting one. A
+        public-catalog handle first reads the export's listing (as
+        :attr:`MobilityFeedsClient.public_catalog` holds it, revalidated
+        once stale): a feed no longer listed raises
+        :class:`MobilityDatabaseNotFoundError`, one listed as GBFS or GTFS
+        Realtime :class:`WrongFeedTypeError`, and one listed without a
+        hosted copy :class:`StaticDataUnavailableError`, each before the
+        hosted copy is asked; a hosted copy listed at a new ``urls.latest``
+        is revalidated there, from then on. A catalog-API handle re-reads
+        its catalog record on every refresh anyway (a feed gone raises
+        :class:`MobilityDatabaseNotFoundError`); with the flag, a record
+        without a hosted dataset raises :class:`StaticDataUnavailableError`,
+        as opening it would, where it is otherwise no change. A direct-URL
+        handle has no listing: the flag changes nothing. The default,
+        False, refreshes as 0.10.0 did.
 
         A :meth:`close` before the new index is published makes the
         refresh return False, publishing nothing: it stops before any
@@ -5774,8 +5791,13 @@ class TransitFeedHandle:
                 return False
             try:
                 if self._direct is not None:
+                    if check_listing and self._direct.cache_key is not None:
+                        # A public-catalog handle: its feed id is the key.
+                        await self._check_public_listing(self._direct.cache_key)
+                        if self._closing.is_set():
+                            return False  # closed while the listing was read
                     return await self._refresh_static_direct(self._direct)
-                return await self._refresh_static_catalog()
+                return await self._refresh_static_catalog(check_listing)
             except MobilityDatabaseError:
                 # Closed meanwhile: whatever failed since (the stopped
                 # build, a source's answer, the client closed after the
@@ -5812,10 +5834,31 @@ class TransitFeedHandle:
             await self._fetch_entity_messages(entity_type, memo, closing=self._closing)
         return self.realtime_errors
 
-    async def _refresh_static_catalog(self) -> bool:
-        """Catalog strategy: compare the latest dataset ID against ours."""
+    async def _check_public_listing(self, feed_id: str) -> None:
+        """Re-read the export's listing of ``feed_id``; follow a moved copy.
+
+        Raises the listing's lasting errors (see :meth:`refresh_static`).
+        """
+        latest_url = await self._client.public_catalog._latest_url(feed_id)
+        _require_http_url(latest_url, "hosted GTFS dataset URL")
+        assert self._direct is not None
+        if latest_url != self._direct.static_url:
+            self._direct = _DirectUrls(
+                static_url=latest_url, headers=None, cache_key=feed_id
+            )
+
+    async def _refresh_static_catalog(self, check_listing: bool) -> bool:
+        """Catalog strategy: compare the latest dataset ID against ours.
+
+        ``check_listing``: a record without a hosted dataset raises, as
+        opening the feed would (see :meth:`_ensure_index`).
+        """
         fresh = await self._client.catalog.get_gtfs_feed(self.static_feed_id)
         dataset = fresh.latest_dataset
+        if check_listing and (
+            dataset is None or not dataset.id or not dataset.hosted_url
+        ):
+            raise StaticDataUnavailableError("The feed has no hosted static dataset")
         if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
             return False
         loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
