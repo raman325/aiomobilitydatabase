@@ -5764,7 +5764,15 @@ class TransitFeedHandle:
         Realtime :class:`WrongFeedTypeError`, and one listed without a
         hosted copy :class:`StaticDataUnavailableError`, each before the
         hosted copy is asked; a hosted copy listed at a new ``urls.latest``
-        is revalidated there, from then on. A catalog-API handle re-reads
+        is revalidated there, from then on. An export that can't be read
+        raises its own passing error instead -- :class:`SourceConnectionError`,
+        :class:`SourceAuthenticationError` or
+        :class:`PublicCatalogParseError` -- and the hosted copy isn't asked
+        either. The listing read is the client's public catalog's, shared
+        with its other callers, so a :meth:`close` doesn't abort an export
+        download under way: it ends with its answer or the request timeout,
+        and the refresh then returns False, sending nothing more. A
+        catalog-API handle re-reads
         its catalog record on every refresh anyway (a feed gone raises
         :class:`MobilityDatabaseNotFoundError`); with the flag, a record
         without a hosted dataset raises :class:`StaticDataUnavailableError`,

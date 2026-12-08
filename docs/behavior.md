@@ -214,7 +214,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   so its name doesn't change as the zone moves; a `parent_station` naming
   no stop, or a stop that isn't a station, leaves the name of the
   station's first platform in the dataset (by name), inside the zone or
-  not.
+  not, as does a parent station with an empty `stop_name`.
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
   run of a frequency trip (an `exact_times` 1 repetition by its own start;
@@ -575,7 +575,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `WrongFeedTypeError` for an id now listed as GBFS or GTFS Realtime, and
   `StaticDataUnavailableError` for one listed without a hosted copy, each
   before the hosted copy is asked; a copy listed at a new `urls.latest` is
-  revalidated there, from then on. A catalog-API handle re-reads its
+  revalidated there, from then on. An export that can't be read raises its
+  own passing error instead (`SourceConnectionError`,
+  `SourceAuthenticationError` or `PublicCatalogParseError`), and the
+  hosted copy isn't asked. The listing read is the client's public
+  catalog's, shared with its other callers, so a `close()` doesn't abort
+  an export download under way: it ends with its answer or the request
+  timeout, then the refresh returns False with nothing more sent. A catalog-API handle re-reads its
   catalog record on every refresh anyway, and with the flag one without a
   hosted dataset raises `StaticDataUnavailableError`, as opening it would.
   A direct-URL handle has no listing: the flag changes nothing. Without

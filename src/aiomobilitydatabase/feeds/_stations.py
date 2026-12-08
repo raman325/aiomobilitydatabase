@@ -27,8 +27,8 @@ def group_stations(
     A group is named after its parent station, looked up in ``parents``
     (every stop of the dataset, so the name doesn't depend on whether the
     station's own coordinates fall in a zone, or exist), or among
-    ``stops`` when None; a parent not found there, or not a station, gives
-    the first platform's name, else the parent id.
+    ``stops`` when None; a parent not found there, not a station, or
+    without a name gives the first platform's name, else the parent id.
     """
     lookup = {stop.id: stop for stop in stops} if parents is None else parents
     names: dict[str, str] = {}
