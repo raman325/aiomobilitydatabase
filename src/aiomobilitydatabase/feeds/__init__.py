@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import _extra
 from ._realtime_sources import takes_api_key
+from ._stations import group_stations
 from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
 from .exceptions import (
@@ -153,6 +154,7 @@ __all__ = [
     "WrongFeedTypeError",
     "feed_url_problem",
     "great_circle_m",
+    "group_stations",
     "in_circle",
     "takes_api_key",
 ]

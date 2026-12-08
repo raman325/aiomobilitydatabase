@@ -5,8 +5,9 @@ from __future__ import annotations
 from hypothesis import given
 from hypothesis import strategies as st
 
+from aiomobilitydatabase import feeds
+from aiomobilitydatabase.feeds import group_stations
 from aiomobilitydatabase.feeds.models import StationGroup, Stop, StopLocationType
-from aiomobilitydatabase.feeds.transit import group_stations
 
 
 def _stop(
@@ -178,3 +179,11 @@ def test_groups_follow_parent_station_alone(stops: list[Stop]) -> None:
     for group in group_stations(stops):
         for stop_id in group.stop_ids:
             assert (by_id[stop_id].parent_station or stop_id) == group.id
+
+
+def test_group_stations_is_exported_and_keeps_its_old_path() -> None:
+    """Exported from the package; the 0.10.0 import path still works."""
+    from aiomobilitydatabase.feeds import transit  # noqa: PLC0415
+
+    assert "group_stations" in feeds.__all__
+    assert transit.group_stations is group_stations

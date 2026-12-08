@@ -180,5 +180,9 @@ Notes on direct mode:
   request (an http(s) URL that parses, with a host, and credentials Basic
   auth can carry) and returns why it would be refused, or None: for
   validating a URL in a config flow before making a handle. The reason
-  never contains the URL. It, `takes_api_key`, `great_circle_m` and
-  `in_circle` work without the `feeds` extra.
+  never contains the URL. It, `takes_api_key`, `group_stations`,
+  `great_circle_m` and `in_circle` work without the `feeds` extra.
+- `group_stations(stops, parents=None)` groups boarding stops into
+  `StationGroup`s by the rule `stations_in()` uses (see
+  [How it works](behavior.md)), for stops you hold yourself (also
+  importable from `aiomobilitydatabase.feeds.transit`).
