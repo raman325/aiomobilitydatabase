@@ -338,16 +338,48 @@ class _Scratch:
         shutil.rmtree(self.path, ignore_errors=True)
 
 
+def _off_loop(
+    call: Callable[[], object], name: str, *, daemon: bool
+) -> asyncio.Future[object] | None:
+    """Run blocking ``call`` off the loop; return its future, if it has one.
+
+    On the running loop's default executor, which loop shutdown
+    (``shutdown_default_executor``: ``asyncio.run``, an application's
+    teardown) waits for, as it waits for the work itself; a failure is
+    reported to the loop's exception handler, since nobody is left to
+    raise it to. Without a running loop (a call from another thread), or
+    with its executor already shut down, on a thread named ``name``
+    instead (None: no future), whose failure ``threading.excepthook``
+    reports.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, call)
+    except RuntimeError:
+        threading.Thread(target=call, name=name, daemon=daemon).start()
+        return None
+    future.add_done_callback(partial(_report_failure, name))
+    return future
+
+
+def _report_failure(name: str, future: asyncio.Future[object]) -> None:
+    """Report an off-loop call's failure to the loop (see :func:`_off_loop`)."""
+    if future.cancelled() or (failure := future.exception()) is None:
+        return
+    future.get_loop().call_exception_handler(
+        {"message": f"{name} failed", "exception": failure, "future": future}
+    )
+
+
 class _Handoff[T]:
     """A worker's result, for its awaiter or, once the awaiter left, ``discard``.
 
     The thread and the awaiter both take the lock, so exactly one of them
     discards an abandoned result: the thread when it lands after the
     awaiter left, the awaiter when it leaves with the result already
-    there -- on a thread of its own, since the awaiter is on the loop and
-    a discard (closing an index) blocks. That last discard runs outside
-    the purge ticket and scratch reader the work ran under (see
-    :func:`_worker`).
+    there -- off the loop (see :meth:`leave`), since a discard (closing an
+    index) blocks. That last discard runs outside the purge ticket and
+    scratch reader the work ran under (see :func:`_worker`).
     """
 
     def __init__(self, discard: Callable[[T], None]) -> None:
@@ -367,24 +399,30 @@ class _Handoff[T]:
             self._discard(result)
         return result
 
-    def leave(self) -> None:
+    def leave(self) -> list[asyncio.Future[object]]:
         """Mark the awaiter gone (loop); discard a result already landed.
 
-        The discard runs on a short-lived thread, off the loop, and not a
-        daemon one: interpreter exit waits for the close rather than
-        dropping it. A discard that fails there is reported by
-        ``threading.excepthook``: nobody is left to raise it to.
+        The discard runs off the loop (see :func:`_off_loop`): on the
+        loop's default executor, whose future is returned for the awaiter
+        to wait on, so loop shutdown waits for the close as for the work;
+        else on a short-lived thread, not a daemon one: interpreter exit
+        waits for the close rather than dropping it.
         """
         with self._lock:
             self._left = True
             landed, self._landed = self._landed, []
-        for result in landed:
-            threading.Thread(
-                target=self._discard,
-                args=(result,),
-                name="aiomobilitydatabase-discard",
-                daemon=False,
-            ).start()
+        return [
+            future
+            for result in landed
+            if (
+                future := _off_loop(
+                    partial(self._discard, result),
+                    "aiomobilitydatabase-discard",
+                    daemon=False,
+                )
+            )
+            is not None
+        ]
 
 
 def _once[T](discard: Callable[[T], None]) -> Callable[[T], None]:
@@ -420,9 +458,11 @@ async def _worker[T](
     with ``asyncio.wait``, which never cancels the thread's task (and,
     unlike ``shield``, logs nothing when the thread fails after the
     awaiter left). An abandoned result is discarded by :class:`_Handoff`:
-    on the worker thread when it lands after the awaiter left, else on a
-    thread the leaving awaiter starts. The loop only starts that thread;
-    nothing it must still do can be lost to a loop shutting down meanwhile.
+    on the worker thread when it lands after the awaiter left, else on the
+    loop's default executor (see :meth:`_Handoff.leave`), and the cancelled
+    awaiter ends only once that discard is done -- a second cancel ends
+    its wait early, not the discard. Either way loop shutdown waits for
+    the discard, as it does for the work.
 
     With ``held``, the work and a discard made on its thread run as one
     write under that purge ticket (:func:`run`): a purge deletes only once
@@ -434,10 +474,12 @@ async def _worker[T](
     That order holds only for a discard on the worker thread: a result
     landing after its awaiter left, or one a purge overtook. A result that
     landed just before its awaiter was cancelled is discarded by
-    :meth:`_Handoff.leave` on a thread of its own, after the work left the
-    ticket and the reader, so a purge or the scratch removal may run before
-    that close (on Windows the purge then raises ``PermissionError``, or
-    the removal leaves the file behind). Keeping both until the awaiter
+    :meth:`_Handoff.leave` off the worker thread, after the work left the
+    ticket and the reader, so a purge may run before that close (on
+    Windows it then raises ``PermissionError``). The scratch removal, made
+    by the cancelled caller once this returns, comes after the close --
+    unless a second cancel ended the wait for it (the removal may then
+    leave the file behind). Keeping both until the awaiter
     decides would close that window, but would make the worker wait on the
     loop, which may never decide: a loop stopped, or closed, with the
     awaiting task still pending.
@@ -455,7 +497,9 @@ async def _worker[T](
     except asyncio.CancelledError as cancelled:
         future.add_done_callback(_retrieved)
         try:
-            handoff.leave()
+            if discarding := handoff.leave():
+                # The call ends once what its work made is disposed of.
+                await asyncio.wait(discarding)
         finally:
             # Not a bare raise: in a finally that re-raises what leave()
             # raised, and the cancellation must propagate whatever it was.
@@ -3427,8 +3471,8 @@ class TransitFeedHandle:
         raises :class:`SourceConnectionError` at once. ``scratch`` holds
         ``zip_path``: a file whose open finishes after a cancel is closed on
         its thread before the directory is removed. One opened just before
-        the cancel is closed by :meth:`_Handoff.leave`, which may come after
-        the removal (see :func:`_worker`).
+        the cancel is closed by :meth:`_Handoff.leave` before the removal,
+        unless a second cancel cut the wait for it short (see :func:`_worker`).
         """
         # The handle closed since its caller's last check (the scratch
         # directory's await, a 304 read): no request goes out, nor does a
@@ -6123,8 +6167,8 @@ class TransitFeedHandle:
         Safe with queries in flight, a cancelled one's included: cancelling
         an await of an offloaded read can't stop its worker thread, so the
         connection closes in its turn on the read lock -- at once if no read
-        holds it, else on a thread of its own once the running read ends --
-        and never under a read.
+        holds it, else on the loop's default executor (which loop shutdown
+        waits for) once the running read ends -- and never under a read.
 
         A :meth:`refresh_static` running meanwhile stops and publishes
         nothing: a body read in progress is aborted, from any thread, and
@@ -6139,23 +6183,24 @@ class TransitFeedHandle:
         self._closed = True
         self._close_on_read_lock(self._index)
 
-    def _close_on_read_lock(self, index: StaticIndex) -> None:
+    def _close_on_read_lock(self, index: StaticIndex) -> asyncio.Future[object] | None:
         """Close ``index`` in its turn on the read lock, without waiting.
 
-        At once if no read holds the lock, else on a thread of its own once
-        the running read ends -- never under a read. Never blocks the loop,
-        nor awaits, so a cancel can't come between the decision and the
-        close.
+        At once if no read holds the lock, else off the loop once the
+        running read ends -- never under a read: on the loop's default
+        executor, which loop shutdown waits for (the future is returned),
+        or, called with no running loop, on a thread of its own (see
+        :func:`_off_loop`). Never blocks the loop, nor awaits, so a cancel
+        can't come between the decision and the close.
         """
         if self._read_lock.acquire(blocking=False):
             try:
                 index.close()
             finally:
                 self._read_lock.release()
-            return
-        threading.Thread(
-            target=_serialized,
-            args=(self._read_lock, index.close),
-            name="aiomobilitydatabase-index-close",
+            return None
+        return _off_loop(
+            partial(_serialized, self._read_lock, index.close),
+            "aiomobilitydatabase-index-close",
             daemon=True,
-        ).start()
+        )

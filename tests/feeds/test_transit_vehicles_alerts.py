@@ -423,6 +423,14 @@ async def test_close_waits_for_a_cancelled_reads_thread(
         return answered[-1]
 
     monkeypatch.setattr(index, "routes_serving", slow)
+    closes: list[asyncio.Future[None] | None] = []
+    close_on_read_lock = handle._close_on_read_lock
+
+    def recorded(index: StaticIndex) -> asyncio.Future[None] | None:
+        closes.append(close_on_read_lock(index))
+        return closes[-1]
+
+    monkeypatch.setattr(handle, "_close_on_read_lock", recorded)
     task = asyncio.create_task(handle.get_routes_serving("S1"))
     assert await asyncio.to_thread(entered.wait, 10)
     task.cancel()
@@ -432,13 +440,42 @@ async def test_close_waits_for_a_cancelled_reads_thread(
     with pytest.raises(FeedClosedError):
         await handle.get_headsigns_serving("S1")  # before the close's turn
     index._conn.execute("SELECT 1")  # still open: the read holds its turn
+    # The close waits for its turn on the loop's default executor, which
+    # loop shutdown waits for: no thread of the library's own.
+    assert not [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("aiomobilitydatabase-")
+    ]
     release.set()
-    for thread in threading.enumerate():
-        if thread.name == "aiomobilitydatabase-index-close":
-            await asyncio.to_thread(thread.join, 10)
-    await asyncio.to_thread(handle._read_lock.acquire)  # the abandoned read is done
-    handle._read_lock.release()
+    (closing,) = closes
+    assert closing is not None
+    await closing
     assert [[route.id for route in routes] for routes in answered] == [["R1", "R2"]]
+    with pytest.raises(sqlite3.ProgrammingError):
+        index._conn.execute("SELECT 1")
+
+
+async def test_a_close_off_the_loop_waits_for_its_turn_on_a_thread(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """close() called from a thread with no running loop, while a read holds
+    the lock: the close still takes its turn, on a thread of its own."""
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    index = handle._index
+    assert handle._read_lock.acquire(blocking=False)  # a read holds its turn
+    try:
+        await asyncio.to_thread(handle.close)
+        index._conn.execute("SELECT 1")  # still open
+        (closing,) = [
+            thread
+            for thread in threading.enumerate()
+            if thread.name == "aiomobilitydatabase-index-close"
+        ]
+    finally:
+        handle._read_lock.release()
+    await asyncio.to_thread(closing.join, 10)
     with pytest.raises(sqlite3.ProgrammingError):
         index._conn.execute("SELECT 1")
 

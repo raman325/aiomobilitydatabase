@@ -602,10 +602,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   on POSIX they keep reading the deleted index until closed or refreshed;
   on Windows deleting an open index fails and `purge_cache()` raises
   `PermissionError`, so close a feed's handles before purging it there.
-  One narrow window remains: when an open or refresh is cancelled just as
-  a worker hands back its index, that index is closed on a thread of its
-  own, outside the purge coordination, so a purge at that moment may run
-  before the close. On POSIX that is harmless (the purge deletes, the
+  A call cancelled just as a worker hands back what it made (an index, a
+  scratch directory) disposes of it on the loop's default executor before
+  it ends, so the cancelled call returns only once it is closed, and loop
+  shutdown (`asyncio.run`, an application's teardown) waits for it as for
+  the work; no thread of the library's own is left running. One narrow
+  window remains: that close runs outside the purge coordination, so a
+  purge at that moment may run before it. On POSIX that is harmless (the purge deletes, the
   close closes); on Windows that purge can raise `PermissionError`, as for
   any open handle. No filesystem call runs on the event loop.
 - **Pull, not push**: `TransitFeedHandle`/`GbfsFeedHandle` return snapshots on
@@ -656,7 +659,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   in-memory attributes and pickers (`stops`, `stops_in()` and the like)
   read no connection and keep answering. The close is safe with queries in
   flight, cancelled ones included: a read already running on a worker
-  thread finishes first.
+  thread finishes first, and the connection then closes on the loop's
+  default executor (on a thread of its own when `close()` is called with
+  no running loop).
 - **Realtime sources**: a handle fetches only *live* realtime feeds: those
   whose `status` is unset or `active` and that no redirect replaces (one
   naming a `target_id`), with a `producer_url` and entity types.
