@@ -150,10 +150,19 @@ Notes on direct mode:
 - Catalog static datasets are served from the Mobility Database's own
   storage; direct mode fetches **your** URL, with the optional `headers`
   applied to the static download and every GTFS-RT/GBFS fetch the handle
-  makes. Like any aiohttp request headers they follow redirects, to another
-  origin too, except `Authorization`, `Cookie` and `Proxy-Authorization`,
-  which go to the URL's own origin only -- also when a GBFS discovery
-  document places an endpoint at another origin.
+  makes. They follow redirects, to another origin too, except
+  `Authorization`, `Cookie` and `Proxy-Authorization`, which go to the
+  URL's own origin only -- also when a GBFS discovery document places an
+  endpoint at another origin.
+- Credentials in a GBFS discovery URL (`https://user:pw@host/gbfs.json`)
+  go, as Basic auth, to the discovery document and to every file at the
+  same origin (the whole origin, as an `Authorization` header you pass
+  is), never to a file at another; they count as yours
+  (`credentials_sent`) wherever they went. A file URL the discovery
+  document lists with credentials of its own is fetched with those
+  instead, in place of the discovery URL's or your `Authorization`
+  header. So the order is: the file's own credentials, else the ones
+  carried from the discovery URL, else none.
 - RT URLs are declared per layer (`trip_updates_urls`,
   `vehicle_positions_urls`, `service_alerts_urls`), so each operation only
   fetches sources that can serve it. A combined feed listed under several

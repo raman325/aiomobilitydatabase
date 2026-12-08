@@ -46,7 +46,8 @@ class SourceAuthenticationError(MobilityFeedsError):
     the caller's credentials: the ``api_key``, any of the ``headers`` given
     (the library can't tell which of them are credentials), or credentials
     in a URL the caller passed (a ``get_transit_feed_from_urls`` URL, a
-    GBFS discovery URL, ``public_catalog_url``) -- not in one taken from
+    GBFS discovery URL -- also where they are carried to a file at its
+    origin -- ``public_catalog_url``) -- not in one taken from
     the catalog or a producer's data, nor a key in a URL's query, which
     can't be told from any other parameter. False when there were none,
     or a redirect left them behind (a

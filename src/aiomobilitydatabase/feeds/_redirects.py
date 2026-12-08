@@ -142,6 +142,17 @@ def _basic(user: str | None, password: str | None) -> str:
     return "Basic " + base64.b64encode(pair).decode("ascii")
 
 
+def basic_credentials(url: str) -> str | None:
+    """Return a checked URL's credentials as an Authorization value, or None.
+
+    The value :func:`get_withholding` sends for them (see :func:`_basic`).
+    """
+    parsed = URL(url)
+    if not has_credentials(parsed):
+        return None
+    return _basic(parsed.user, parsed.password)
+
+
 def _with_userinfo(
     headers: Mapping[str, str],
     userinfo: tuple[str | None, str | None] | None,

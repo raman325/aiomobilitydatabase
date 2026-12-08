@@ -17,7 +17,7 @@ from ._freshness import FreshnessCache
 from ._frozen import FrozenDict
 from ._language import is_preferred_language
 from ._numbers import ascii_number
-from ._redirects import same_origin
+from ._redirects import basic_credentials, same_origin
 from ._urls import _require_http_url  # deliberate friend access: shared guard
 from ._vocab import vocab_or_none
 from .exceptions import (
@@ -598,9 +598,14 @@ class GbfsFeedHandle:
         Cookie and Proxy-Authorization go only to endpoints at the discovery
         URL's own origin: the endpoint URLs are the producer's data, and a
         credential addressed to one origin isn't sent to another (as on a
-        redirect, RFC 9110 section 15.4). An endpoint URL with credentials
-        of its own is fetched with them (Basic auth), in place of a carried
-        Authorization header, which then doesn't count as sent.
+        redirect, RFC 9110 section 15.4). Credentials in ``discovery_url``
+        are carried the same way: sent (Basic auth) to the discovery fetch
+        and, as an Authorization header, to every endpoint at its origin
+        (the whole origin, as a caller's header is), never to another; they
+        count as the caller's (``credentials_sent``) wherever they went. An
+        endpoint URL with credentials of its own is fetched with them, in
+        place of a carried Authorization header -- the caller's or the
+        discovery URL's -- which then doesn't count as sent.
         """
         handle = cls(client, None, {}, headers=headers, discovery_url=discovery_url)
         await handle._endpoint_table()  # fetched now: a bad URL fails here
@@ -638,17 +643,25 @@ class GbfsFeedHandle:
         """Return the caller's headers for ``url``.
 
         Credentials only within the discovery URL's origin (see
-        :meth:`create_from_url`).
+        :meth:`create_from_url`): the caller's credential headers, and the
+        discovery URL's own credentials as an Authorization header -- for
+        every URL there but the discovery URL itself, which sends its own.
+        The caller can't give both (see :func:`._urls.require_caller_inputs`).
+        A URL with credentials of its own sends those instead (see
+        :func:`._redirects.get_withholding`).
         """
         headers = dict(self._headers or {})
-        if self._discovery_url is not None and not same_origin(
-            url, self._discovery_url
-        ):
-            headers = {
+        if self._discovery_url is None:
+            return headers
+        if not same_origin(url, self._discovery_url):
+            return {
                 name: value
                 for name, value in headers.items()
                 if name.lower() not in CREDENTIAL_HEADERS
             }
+        carried = basic_credentials(self._discovery_url)
+        if carried is not None and url != self._discovery_url:
+            headers["Authorization"] = carried
         return headers
 
     async def _fetch_cached(self, url: str, context: str) -> dict[str, Any]:
@@ -658,8 +671,9 @@ class GbfsFeedHandle:
         :func:`_document_lifetime`).
 
         Only the discovery URL given to :meth:`create_from_url` is the
-        caller's (its credentials count as sent); endpoint URLs are the
-        producer's data.
+        caller's (its credentials count as sent, at the discovery fetch and
+        as the header :meth:`_headers_for` carries them in); endpoint URLs
+        are the producer's data.
         """
         _require_http_url(url, context)  # the one check, before _headers_for
         return await cached_document(

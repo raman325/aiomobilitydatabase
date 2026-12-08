@@ -333,9 +333,9 @@ class MobilityFeedsClient:
         deduplicated and fetched once per operation. If you don't know a
         producer's layer split, pass the same URL to every layer.
         ``headers`` apply to the static download and every RT fetch for
-        the handle. Like any aiohttp request headers they follow
-        redirects, to another origin too: aiohttp drops only
-        Authorization, Cookie and Proxy-Authorization there.
+        the handle. The library follows redirects itself: a hop to another
+        origin sheds Authorization, Cookie, Proxy-Authorization and URL
+        credentials; other headers follow it.
 
         Dataset identity without a catalog: the download's own strong
         ETag (a HEAD reporting the same one skips the download); without
@@ -386,10 +386,17 @@ class MobilityFeedsClient:
         point; its published feed list replaces catalog endpoint
         resolution. Returns the same handle type as :meth:`get_gbfs_feed`.
         ``headers`` apply to the discovery fetch and every document fetch
-        for the handle (a name that isn't an HTTP token, or a value with a
-        control character, raises ``ValueError``). Like any aiohttp request
-        headers they follow redirects, to another origin too: aiohttp drops only
-        Authorization, Cookie and Proxy-Authorization there.
+        for the handle, except that Authorization, Cookie and
+        Proxy-Authorization go only to documents at the discovery URL's
+        origin: the documents' URLs are the producer's data. A name that
+        isn't an HTTP token, or a value that isn't visible ASCII, raises
+        ``ValueError``. Credentials in ``discovery_url`` (Basic auth; an
+        Authorization header can't go beside them) go to the documents at
+        its origin too, and a document URL with credentials of its own is
+        fetched with those instead. The library follows redirects itself:
+        a hop to another origin sheds Authorization, Cookie,
+        Proxy-Authorization and URL credentials; other headers follow it.
+        See :meth:`GbfsFeedHandle.create_from_url`.
         """
         require_caller_inputs(self._get_session(), [discovery_url], headers)
         return await GbfsFeedHandle.create_from_url(self, discovery_url, headers)

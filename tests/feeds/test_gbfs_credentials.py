@@ -168,3 +168,77 @@ async def test_an_api_key_placed_in_authorization_still_conflicts(
             ):
                 pass
     assert mock_api.requests == []
+
+
+# -- A discovery URL's credentials go to the files at its origin ---------------------
+
+
+async def test_discovery_credentials_go_to_same_origin_files(mock_api: MockApi) -> None:
+    mock_api.get(DISCOVERY_PATH, payload=_discovery(mock_api.url(INFO_PATH)))
+    mock_api.get(INFO_PATH, payload=INFO)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_gbfs_feed_from_url(
+            _userinfo(mock_api.url(DISCOVERY_PATH))
+        )
+        assert (await handle.get_system_info()).system_id == "sys-1"
+    assert _authorization(mock_api, DISCOVERY_PATH) == _basic("user", "secret")
+    assert _authorization(mock_api, INFO_PATH) == _basic("user", "secret")
+
+
+async def test_discovery_credentials_a_file_was_refused_with_count_as_sent(
+    mock_api: MockApi,
+) -> None:
+    mock_api.get(DISCOVERY_PATH, payload=_discovery(mock_api.url(INFO_PATH)))
+    mock_api.get(INFO_PATH, status=401)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_gbfs_feed_from_url(
+            _userinfo(mock_api.url(DISCOVERY_PATH))
+        )
+        with pytest.raises(SourceAuthenticationError) as caught:
+            await handle.get_system_info()
+    assert caught.value.credentials_sent is True
+    assert caught.value.url == mock_api.url(INFO_PATH)
+
+
+async def test_a_file_at_another_origin_gets_no_discovery_credentials(
+    mock_api: MockApi, elsewhere: MockApi
+) -> None:
+    mock_api.get(DISCOVERY_PATH, payload=_discovery(elsewhere.url(INFO_PATH)))
+    elsewhere.get(INFO_PATH, status=401)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_gbfs_feed_from_url(
+            _userinfo(mock_api.url(DISCOVERY_PATH))
+        )
+        with pytest.raises(SourceAuthenticationError) as caught:
+            await handle.get_system_info()
+    assert _authorization(elsewhere, INFO_PATH) is None
+    assert caught.value.credentials_sent is False
+
+
+async def test_a_file_s_own_credentials_beat_the_discovery_s(mock_api: MockApi) -> None:
+    info_url = _userinfo(mock_api.url(INFO_PATH), "other", "pw")
+    mock_api.get(DISCOVERY_PATH, payload=_discovery(info_url))
+    mock_api.get(INFO_PATH, status=401)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_gbfs_feed_from_url(
+            _userinfo(mock_api.url(DISCOVERY_PATH))
+        )
+        with pytest.raises(SourceAuthenticationError) as caught:
+            await handle.get_system_info()
+    assert _authorization(mock_api, INFO_PATH) == _basic("other", "pw")
+    assert caught.value.credentials_sent is False
+
+
+async def test_discovery_credentials_follow_a_redirect_only_within_the_origin(
+    mock_api: MockApi, elsewhere: MockApi
+) -> None:
+    mock_api.get(DISCOVERY_PATH, payload=_discovery(mock_api.url(INFO_PATH)))
+    mock_api.get(INFO_PATH, status=302, headers={"Location": elsewhere.url(INFO_PATH)})
+    elsewhere.get(INFO_PATH, payload=INFO)
+    async with MobilityFeedsClient() as client:
+        handle = await client.get_gbfs_feed_from_url(
+            _userinfo(mock_api.url(DISCOVERY_PATH))
+        )
+        assert (await handle.get_system_info()).system_id == "sys-1"
+    assert _authorization(mock_api, INFO_PATH) == _basic("user", "secret")
+    assert _authorization(elsewhere, INFO_PATH) is None

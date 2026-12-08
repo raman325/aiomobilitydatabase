@@ -102,7 +102,9 @@ So does a feeds handle factory, for a caller input outside its allowlist:
 Credentials in a URL taken from data -- a GBFS file URL a discovery
 document lists, a catalog URL, a redirect's `Location` -- name the
 credentials for that resource: they go as Basic auth in place of a carried
-`Authorization` header, which then doesn't count as sent. An `api_key` the catalog places in
+`Authorization` header (yours, or the one a GBFS discovery URL's
+credentials are carried in to the files at its origin), which then doesn't
+count as sent. An `api_key` the catalog places in
 an `Authorization` header is the exception: beside a producer URL with
 credentials, neither is sent, and the fetch raises `SourceConnectionError`.
 An injected session may carry no credential -- no `auth`, no
@@ -119,8 +121,9 @@ and the first two the HTTP status on `.status`.
 `SourceAuthenticationError.credentials_sent` is whether the request the
 producer rejected carried your credentials -- the `api_key`, any `headers=`
 (the library can't tell which are credentials), or credentials in a URL you
-passed (not one taken from the catalog's, the export's or a producer's
-data, such as a `hosted_url` or a GBFS endpoint URL) -- rather than a
+passed (a GBFS discovery URL's also when carried to a file at its origin;
+not credentials in a URL taken from the catalog's, the export's or a
+producer's data, such as a `hosted_url` or a GBFS endpoint URL) -- rather than a
 redirect having left them behind (see below); it is
 what `skip_failed_realtime` decides by (see [How it works](behavior.md)). Every redirect is followed by the library, each target checked
 like the first URL (a `Location` with a scheme of its own is taken as
