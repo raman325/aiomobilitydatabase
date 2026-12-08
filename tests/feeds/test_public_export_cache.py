@@ -20,9 +20,9 @@ from yarl import URL
 
 from aiomobilitydatabase.exceptions import MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import (
-    FeedParseError,
     MobilityFeedsClient,
     MobilityFeedsError,
+    PublicCatalogParseError,
     StaticDataUnavailableError,
     WrongFeedTypeError,
     _cache_dirs,
@@ -143,7 +143,7 @@ async def test_an_export_without_gbfs_keeps_no_rows_in_its_traceback(
 ) -> None:
     mock_api.get(CSV_PATH, body=export(GTFS_ROW), content_type="text/csv")
     async with MobilityFeedsClient(public_catalog_url=mock_api.url(CSV_PATH)) as client:
-        with pytest.raises(FeedParseError, match="no GBFS feeds") as excinfo:
+        with pytest.raises(PublicCatalogParseError, match="no GBFS feeds") as excinfo:
             await lookup(client.public_catalog)
     assert _no_rows_in(excinfo.value)
 
@@ -335,7 +335,7 @@ async def test_an_export_released_on_every_read_is_a_parse_error(
     monkeypatch.setattr(public_catalog, "cached_document", fetch)
     url = "https://example.com/feeds_v2.csv"
     async with MobilityFeedsClient(public_catalog_url=url) as client:
-        with pytest.raises(FeedParseError, match="released while being read"):
+        with pytest.raises(PublicCatalogParseError, match="released while being read"):
             await client.public_catalog.get_gtfs_feed("mdb-10")
 
 

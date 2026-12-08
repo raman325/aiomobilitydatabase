@@ -20,9 +20,9 @@ from aiomobilitydatabase import BoundingFilterMethod, EntityType
 from aiomobilitydatabase.const import DEV_BASE_URL, PROD_BASE_URL, QA_BASE_URL
 from aiomobilitydatabase.exceptions import MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import (
-    FeedParseError,
     MobilityFeedsClient,
     PublicCatalog,
+    PublicCatalogParseError,
     SourceAuthenticationError,
     SourceConnectionError,
     public_catalog,
@@ -171,7 +171,9 @@ async def test_an_unreadable_export_raises_feed_parse_error(
     mock_api: MockApi, public: PublicCatalog, body: bytes
 ) -> None:
     serve(mock_api, body=body)
-    with pytest.raises(FeedParseError, match="Public catalog unreadable") as caught:
+    with pytest.raises(
+        PublicCatalogParseError, match="Public catalog unreadable"
+    ) as caught:
         await public.get_gtfs_feeds()
     assert caught.value.url == mock_api.url(PATH)
     assert caught.value.__context__ is None
@@ -900,9 +902,9 @@ async def test_an_export_without_gbfs_rows_raises_feed_parse_error(
 ) -> None:
     serve(mock_api, body=export(GTFS_ROW, GTFS_RT_ROW), headers=CACHED)
     message = "Public catalog export carries no GBFS feeds"
-    with pytest.raises(FeedParseError, match=message) as listed:
+    with pytest.raises(PublicCatalogParseError, match=message) as listed:
         await public.get_gbfs_feeds()
-    with pytest.raises(FeedParseError, match=message) as got:
+    with pytest.raises(PublicCatalogParseError, match=message) as got:
         await public.get_gbfs_feed("gbfs-citibike")
     assert listed.value.url == mock_api.url(PATH)
     assert listed.value.__context__ is None

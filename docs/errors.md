@@ -16,15 +16,22 @@ each define their own subtree beneath it, so you can catch broadly
 | `MobilityFeedsError` | feeds | Base class for all feeds errors (subclasses `MobilityDatabaseError`) |
 | `SourceConnectionError` | feeds | Producer/GBFS endpoint or public catalog export unreachable or errored (`.status` when HTTP, `.url`) |
 | `SourceAuthenticationError` | feeds | A producer, GBFS endpoint or the public catalog export's host answered 401/403 -- to a realtime fetch, a static download (open or `refresh_static()`), a GBFS document or the export (`.status`, `.url`; `.credentials_sent` is True when the rejected request carried your `api_key`, `headers` or credentials in a URL you passed). Not a `SourceConnectionError` |
-| `FeedParseError` | feeds | An unreadable public catalog export (or one without GBFS feeds, for a GBFS lookup), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
+| `FeedParseError` | feeds | An unreadable public catalog export (the subclass below), undecodable protobuf (a string field that isn't UTF-8 included), malformed GBFS JSON or envelope, unreadable GTFS zip, a GTFS row with fewer fields than its header (or a filled one past it), a trip repeating a `stop_sequence`, a cached static index a query finds damaged, or a malformed scalar in a structural GTFS column (stop coordinates included, as is one outside WGS84's ±90/±180 as written -- `90.000000000000001` is past the pole, though its nearest double is 90) |
+| `PublicCatalogParseError` | feeds | A `FeedParseError` for the public catalog export (`.url` is the export's): it is no export, it was released while being read (a race with its expiry, three times over), or, for a GBFS lookup, it carries no GBFS feeds at all. It passes |
 | `StaticDataUnavailableError` | feeds | Feed has no usable hosted static dataset; from the catalog or the public catalog this lasts until the catalog changes (retry daily, not on the next poll) |
 | `StaticDataInterruptedError` | feeds | A `StaticDataUnavailableError` that passes: the static index build was interrupted (its cache purged by any client in the process), or concurrent builds of another dataset kept replacing its index. Retry |
-| `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`); also a `ValueError` |
+| `FeedClosedError` | feeds | A transit query (each `get_*` method) on a handle after `close()`: on entry, or at the next index read or realtime request of one already running. Also a `sqlite3.ProgrammingError`, with the closed connection's message, so code catching that keeps working; being a `MobilityFeedsError`, it is caught by `except MobilityFeedsError` and `except MobilityDatabaseError` too, so code that handles a closed handle apart from other library errors catches `sqlite3.ProgrammingError` (or `FeedClosedError`) first. Lasts: the handle stays closed; make a new one |
+| `WrongFeedTypeError` | feeds | A GBFS feed id given to a transit factory (`get_transit_feed`, `public_catalog.get_transit_feed`), or a public-catalog handle's feed id listed as GBFS or GTFS Realtime at a `refresh_static(check_listing=True)`; also a `ValueError` |
 
 **Lasting or passing.** From the catalog and the public catalog,
 `MobilityDatabaseNotFoundError` and `StaticDataUnavailableError` last until
-the catalog changes; `StaticDataInterruptedError` (catch it first: it is a
-`StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass. A
+the catalog changes (from `refresh_static(check_listing=True)` too, as does
+its `WrongFeedTypeError`); `StaticDataInterruptedError` (catch it first: it is a
+`StaticDataUnavailableError`) and `MobilityDatabaseRateLimitError` pass,
+as does `PublicCatalogParseError` (catch it before `FeedParseError`: an
+export that can't be read says nothing about the feed, and MobilityData
+republishes it), where a `FeedParseError` for a feed's own data lasts
+until the producer publishes a readable one. A
 `SourceConnectionError` for an unreachable or failing source passes; one
 refusing a URL before any request -- a malformed `urls.latest`,
 `hosted_url` or producer URL, or an `api_key_parameter_name` no key can go
@@ -41,9 +48,9 @@ give credentials it accepts).
 **Cache I/O is raised as it is.** With a `cache_dir`, a filesystem or SQLite
 failure the library can't treat as a cache miss -- a directory it can't
 create or write, a full disk -- raises `OSError` or `sqlite3.Error`
-unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`; a
-query (each `get_*` method) after `close()` raises
-`sqlite3.ProgrammingError`. A damaged cached
+unwrapped, from a handle factory, `refresh_static()` or `purge_cache()`. A
+query (each `get_*` method) after `close()` raises `FeedClosedError` (see
+the table), never the connection's bare error. A damaged cached
 index is a miss and is rebuilt; damage a query meets later is
 `FeedParseError`. The public export's disk copy and a static index's kept
 HTTP validators are best effort: failing to write them raises nothing.
@@ -93,6 +100,14 @@ So does a feeds handle factory, for a caller input outside its allowlist:
 `api_key`; credentials in a URL you pass must be ones Basic auth can send
 (Latin-1 without a control character, and no colon in the user-id), and an
 `Authorization` header can't go beside them (a password alone counts).
+Credentials in a URL taken from data -- a GBFS file URL a discovery
+document lists, a catalog URL, a redirect's `Location` -- name the
+credentials for that resource: they go as Basic auth in place of a carried
+`Authorization` header (yours, or the one a GBFS discovery URL's
+credentials are carried in to the files at its origin), which then doesn't
+count as sent. An `api_key` the catalog places in
+an `Authorization` header is the exception: beside a producer URL with
+credentials, neither is sent, and the fetch raises `SourceConnectionError`.
 An injected session may carry no credential -- no `auth`, no
 `Authorization`, `Cookie` or `Proxy-Authorization` default, no cookie set
 without a domain (`ClientSession(cookies=...)`) -- since it would
@@ -107,13 +122,16 @@ and the first two the HTTP status on `.status`.
 `SourceAuthenticationError.credentials_sent` is whether the request the
 producer rejected carried your credentials -- the `api_key`, any `headers=`
 (the library can't tell which are credentials), or credentials in a URL you
-passed (not one taken from the catalog's, the export's or a producer's
-data, such as a `hosted_url` or a GBFS endpoint URL) -- rather than a
+passed (a GBFS discovery URL's also when carried to a file at its origin;
+not credentials in a URL taken from the catalog's, the export's or a
+producer's data, such as a `hosted_url` or a GBFS endpoint URL) -- rather than a
 redirect having left them behind (see below); it is
 what `skip_failed_realtime` decides by (see [How it works](behavior.md)). Every redirect is followed by the library, each target checked
 like the first URL (a `Location` with a scheme of its own is taken as
 written, RFC 3986 section 5.2.2, so `http:///x` names no host rather than
-the current one); a hop to another origin sheds the request's credentials.
+the current one); a hop to another origin sheds the request's credentials,
+and credentials in a `Location` (at its origin) replace a carried
+`Authorization` header.
 (Messages from a static build may quote the dataset's own cells: published
 feed data, not anything sent or received over HTTP.)
 

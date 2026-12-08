@@ -5,8 +5,9 @@ from __future__ import annotations
 from hypothesis import given
 from hypothesis import strategies as st
 
+from aiomobilitydatabase import feeds
+from aiomobilitydatabase.feeds import group_stations
 from aiomobilitydatabase.feeds.models import StationGroup, Stop, StopLocationType
-from aiomobilitydatabase.feeds.transit import group_stations
 
 
 def _stop(
@@ -95,6 +96,60 @@ def test_nameless_platform_with_absent_parent_uses_parent_id() -> None:
     assert groups == [StationGroup(id="ST1", name="ST1", stop_ids=("P1",))]
 
 
+def test_a_nameless_platform_first_doesn_t_hide_a_named_one() -> None:
+    """The dataset's stops come sorted by name, a missing or empty one
+    first: the station takes the first platform with a name, and its id
+    only when none has one -- for a parent that names no stop, one that
+    is no station, and a station without a name alike."""
+    parents = {
+        stop.id: stop
+        for stop in (
+            _stop("X", "Not a station", location_type=0),
+            _stop("ST", "", location_type=1),
+        )
+    }
+    groups = group_stations(
+        [
+            _stop("G1", None, parent="GHOST"),
+            _stop("X1", "", parent="X"),
+            _stop("S1", None, parent="ST"),
+            _stop("G2", "Main St", parent="GHOST"),
+            _stop("X2", "Oak Ave", parent="X"),
+            _stop("S2", "Pine Rd", parent="ST"),
+            _stop("N1", None, parent="NAMELESS"),
+            _stop("N2", "", parent="NAMELESS"),
+        ],
+        parents,
+    )
+    assert groups == [
+        StationGroup(id="GHOST", name="Main St", stop_ids=("G1", "G2")),
+        StationGroup(id="NAMELESS", name="NAMELESS", stop_ids=("N1", "N2")),
+        StationGroup(id="X", name="Oak Ave", stop_ids=("X1", "X2")),
+        StationGroup(id="ST", name="Pine Rd", stop_ids=("S1", "S2")),
+    ]
+
+
+def test_a_blank_name_is_no_name() -> None:
+    """A blank name (kept as the feed gives it) sorts before every printable
+    one, and hides none: neither a platform's nor a station's."""
+    parents = {"ST": _stop("ST", " ", location_type=1)}
+    groups = group_stations(
+        [
+            _stop("G1", " ", parent="GHOST"),
+            _stop("S1", "\t", parent="ST"),
+            _stop("B1", " "),
+            _stop("G2", "Main St", parent="GHOST"),
+            _stop("S2", "Pine Rd", parent="ST"),
+        ],
+        parents,
+    )
+    assert groups == [
+        StationGroup(id="B1", name="B1", stop_ids=("B1",)),
+        StationGroup(id="GHOST", name="Main St", stop_ids=("G1", "G2")),
+        StationGroup(id="ST", name="Pine Rd", stop_ids=("S1", "S2")),
+    ]
+
+
 def test_same_named_parentless_stops_stay_apart() -> None:
     """GTFS relates stops only through parent_station: two parentless stops
     sharing a name (one feed's "Main St" in two towns) are two stations."""
@@ -178,3 +233,11 @@ def test_groups_follow_parent_station_alone(stops: list[Stop]) -> None:
     for group in group_stations(stops):
         for stop_id in group.stop_ids:
             assert (by_id[stop_id].parent_station or stop_id) == group.id
+
+
+def test_group_stations_is_exported_and_keeps_its_old_path() -> None:
+    """Exported from the package; the 0.10.0 import path still works."""
+    from aiomobilitydatabase.feeds import transit  # noqa: PLC0415
+
+    assert "group_stations" in feeds.__all__
+    assert transit.group_stations is group_stations

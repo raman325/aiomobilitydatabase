@@ -345,10 +345,74 @@ def test_a_reader_starting_after_the_release_reads_nothing(tmp_path: Path) -> No
     assert ran == []
 
 
-def test_a_result_landed_before_its_awaiter_left_is_discarded_off_the_loop() -> None:
-    # The thread finished, but the awaiter was cancelled before it woke:
-    # leaving discards what landed, exactly once, and not on the thread
-    # that left (the loop's), where a close would block it.
+def _library_threads() -> list[str]:
+    return [
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name.startswith("aiomobilitydatabase-")
+    ]
+
+
+async def test_a_call_cancelled_after_its_work_landed_ends_once_discarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The work finished, but its awaiter was cancelled before it woke: the
+    cancelled call disposes of the result on the loop's default executor
+    (which loop shutdown waits for) and ends only once that is done -- no
+    untracked thread is left running."""
+    entered, release, landed = threading.Event(), threading.Event(), threading.Event()
+    discarded: list[tuple[str, threading.Thread]] = []
+    real_run = _Handoff.run
+
+    def run(self: _Handoff[str], work: Callable[[], str]) -> str:
+        result = real_run(self, work)
+        landed.set()  # after run() handed the result over: it has landed
+        return result
+
+    def work() -> str:
+        entered.set()
+        assert release.wait(10)
+        return "index"
+
+    def discard(result: str) -> None:
+        discarded.append((result, threading.current_thread()))
+
+    monkeypatch.setattr(_Handoff, "run", run)
+    task = asyncio.create_task(_worker(work, discard))
+    assert await asyncio.to_thread(entered.wait, 10)
+    release.set()
+    # Blocking the loop: the result lands, and the awaiter can't wake.
+    assert landed.wait(10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [result for result, _thread in discarded] == ["index"]
+    assert discarded[0][1] is not threading.current_thread()
+    assert discarded[0][1].name.startswith("asyncio")  # the default executor's
+    assert _library_threads() == []
+
+
+async def test_a_discard_that_fails_is_reported_to_the_loop() -> None:
+    def discard(_result: str) -> None:
+        raise RuntimeError("close failed")
+
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reported.append(context))
+    try:
+        handoff: _Handoff[str] = _Handoff(discard)
+        handoff.run(lambda: "index")
+        await asyncio.wait(handoff.leave())
+    finally:
+        loop.set_exception_handler(previous)
+    assert [type(context["exception"]) for context in reported] == [RuntimeError]
+    assert "discard" in reported[0]["message"]
+
+
+def test_without_a_running_loop_a_landed_result_is_discarded_on_a_thread() -> None:
+    # leave() called off any loop: the discard still runs exactly once, and
+    # not on the thread that left, on a thread interpreter exit waits for.
     discarded: list[tuple[str, threading.Thread]] = []
     done = threading.Event()
 
@@ -359,13 +423,25 @@ def test_a_result_landed_before_its_awaiter_left_is_discarded_off_the_loop() -> 
     handoff: _Handoff[str] = _Handoff(discard)
     assert handoff.run(lambda: "index") == "index"
     assert discarded == []
-    handoff.leave()
-    handoff.leave()  # nothing landed since: nothing more to discard
+    assert handoff.leave() == []
+    assert handoff.leave() == []  # nothing landed since: nothing more to discard
     assert done.wait(10)
     assert [result for result, _thread in discarded] == ["index"]
     assert discarded[0][1] is not threading.current_thread()
+    assert discarded[0][1].name == "aiomobilitydatabase-discard"
     # Not a daemon: interpreter exit waits for the close instead of dropping it.
     assert discarded[0][1].daemon is False
+
+
+async def test_after_executor_shutdown_a_landed_result_is_discarded_on_a_thread() -> (
+    None
+):
+    done = threading.Event()
+    handoff: _Handoff[str] = _Handoff(lambda _result: done.set())
+    handoff.run(lambda: "index")
+    await asyncio.get_running_loop().shutdown_default_executor()
+    assert handoff.leave() == []
+    assert done.wait(10)
 
 
 async def test_a_failing_leave_still_raises_the_cancellation(

@@ -55,7 +55,8 @@ class Carried:
     with exactly its value: a redirect replaces the URL, so after one only
     a Location that repeats them sends them;
     ``headers``, the lowercased names of the given headers still sent (a
-    hop to another origin sheds the secret and credential headers);
+    hop to another origin sheds the secret and credential headers, and a
+    URL's credentials replace an Authorization header);
     ``userinfo``, whether the given URL's credentials went out (shed there
     too, and replaced by any a Location carries, which are not these).
     """
@@ -141,6 +142,42 @@ def _basic(user: str | None, password: str | None) -> str:
     return "Basic " + base64.b64encode(pair).decode("ascii")
 
 
+def basic_credentials(url: str) -> str | None:
+    """Return a checked URL's credentials as an Authorization value, or None.
+
+    The value :func:`get_withholding` sends for them (see :func:`_basic`).
+    """
+    parsed = URL(url)
+    if not has_credentials(parsed):
+        return None
+    return _basic(parsed.user, parsed.password)
+
+
+def _with_userinfo(
+    headers: Mapping[str, str],
+    userinfo: tuple[str | None, str | None] | None,
+    secret: str | None,
+    url: str,
+) -> tuple[dict[str, str], bool]:
+    """Return a hop's headers with its URL credentials, and if they replaced one.
+
+    The credentials go as Basic auth in place of any Authorization header
+    (see :func:`get_withholding`), unless that header is the ``secret``
+    key: the caller's key against the data's credentials is refused.
+    """
+    if userinfo is None:
+        return dict(headers), False
+    authorization = [name for name in headers if name.lower() == "authorization"]
+    if authorization and secret is not None and secret.lower() == "authorization":
+        # Neither is the library's to drop: the request is refused.
+        raise SourceConnectionError(
+            "The URL's credentials and an Authorization header can't both be sent",
+            url=redact(url),
+        )
+    kept = {name: value for name, value in headers.items() if name not in authorization}
+    return {**kept, "Authorization": _basic(*userinfo)}, bool(authorization)
+
+
 def _remaining(deadline: float | None, url: str) -> float | None:
     """Seconds left before ``deadline`` (None: no bound); none left raises."""
     if deadline is None:
@@ -224,6 +261,15 @@ async def get_withholding(
     :func:`.._http.require_session`, checked here too), so there is none of
     its own to shed.
 
+    Credentials in a hop's URL (``url``'s, or a Location's) go as Basic
+    auth, replacing an Authorization header among ``headers``: the URL
+    names the credentials for its own resource, where a header was carried
+    from elsewhere (a caller's own URL can't come with both: see
+    :func:`._urls.require_caller_inputs`). The replaced header isn't
+    carried (see :class:`Carried`). An API key placed in Authorization
+    (``secret``) is the exception: the key is the caller's and the URL's
+    credentials the data's, so neither is sent and the request raises.
+
     ``conditional`` are the cache's validators (If-None-Match and
     If-Modified-Since), for the resource at ``conditional_url`` (None:
     ``url``): sent only on a hop asking for exactly that resource. Never
@@ -261,16 +307,7 @@ async def get_withholding(
         # The validators go to the resource they came from, and only to it.
         asked = _same_resource(target, query, validated)
         hop_headers = {**sent, **conditional} if conditional and asked else sent
-        if userinfo is not None:
-            if any(name.lower() == "authorization" for name in hop_headers):
-                # Which would be sent is aiohttp's choice (it refused the
-                # pair): neither is, the request is the source's fault.
-                raise SourceConnectionError(
-                    "The URL's credentials and an Authorization header "
-                    "can't both be sent",
-                    url=redact(url),
-                )
-            hop_headers = {**hop_headers, "Authorization": _basic(*userinfo)}
+        hop_headers, replaced = _with_userinfo(hop_headers, userinfo, secret, url)
         response = await network(
             session.request(
                 method,
@@ -293,7 +330,11 @@ async def get_withholding(
                         for name, value in params.items()
                     )
                 ),
-                headers=frozenset(name.lower() for name in sent),
+                headers=frozenset(
+                    name.lower()
+                    for name in sent
+                    if not (replaced and name.lower() == "authorization")
+                ),
                 userinfo=own_userinfo,
             )
             try:

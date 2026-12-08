@@ -15,6 +15,7 @@ from google.transit import gtfs_realtime_pb2
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.const import STATIC_DB_FILENAME
 from aiomobilitydatabase.feeds.exceptions import (
+    FeedClosedError,
     SourceConnectionError,
     StaticDataInterruptedError,
 )
@@ -350,8 +351,53 @@ async def test_close_releases_the_static_index_connection(
     _mock_catalog(mock_api)
     handle = await feeds_client.get_transit_feed("mdb-100")
     handle.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(FeedClosedError):
         await handle.get_routes_serving("S1")
+
+
+async def test_a_close_landing_before_a_reads_turn_is_feed_closed_error(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A query past its entry check whose read finds the connection closed
+    (the close took its turn first) raises FeedClosedError, not the
+    connection's bare sqlite3 error."""
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    index = handle._index
+    real = index.routes_serving
+
+    def closed_first(stop_id: str) -> list[Route]:
+        # As close() does, then its turn on the read lock: before this read.
+        handle._closing.set()
+        handle._closed = True
+        index._conn.close()
+        return real(stop_id)
+
+    monkeypatch.setattr(index, "routes_serving", closed_first)
+    with pytest.raises(FeedClosedError, match="closed database") as closed:
+        await handle.get_routes_serving("S1")
+    assert closed.value.__context__ is None
+    assert closed.value.__cause__ is None
+
+
+async def test_another_programming_error_on_an_open_handle_passes_unchanged(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+
+    def misuse(stop_id: str) -> list[Route]:
+        raise sqlite3.ProgrammingError("Incorrect number of bindings supplied.")
+
+    monkeypatch.setattr(handle._index, "routes_serving", misuse)
+    with pytest.raises(sqlite3.ProgrammingError, match="bindings") as raised:
+        await handle.get_routes_serving("S1")
+    assert not isinstance(raised.value, FeedClosedError)
+    handle.close()
 
 
 async def test_close_waits_for_a_cancelled_reads_thread(
@@ -377,22 +423,59 @@ async def test_close_waits_for_a_cancelled_reads_thread(
         return answered[-1]
 
     monkeypatch.setattr(index, "routes_serving", slow)
+    closes: list[asyncio.Future[None] | None] = []
+    close_on_read_lock = handle._close_on_read_lock
+
+    def recorded(index: StaticIndex) -> asyncio.Future[None] | None:
+        closes.append(close_on_read_lock(index))
+        return closes[-1]
+
+    monkeypatch.setattr(handle, "_close_on_read_lock", recorded)
     task = asyncio.create_task(handle.get_routes_serving("S1"))
     assert await asyncio.to_thread(entered.wait, 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     handle.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(FeedClosedError):
         await handle.get_headsigns_serving("S1")  # before the close's turn
     index._conn.execute("SELECT 1")  # still open: the read holds its turn
+    # The close waits for its turn on the loop's default executor, which
+    # loop shutdown waits for: no thread of the library's own.
+    assert not [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("aiomobilitydatabase-")
+    ]
     release.set()
-    for thread in threading.enumerate():
-        if thread.name == "aiomobilitydatabase-index-close":
-            await asyncio.to_thread(thread.join, 10)
-    await asyncio.to_thread(handle._read_lock.acquire)  # the abandoned read is done
-    handle._read_lock.release()
+    (closing,) = closes
+    assert closing is not None
+    await closing
     assert [[route.id for route in routes] for routes in answered] == [["R1", "R2"]]
+    with pytest.raises(sqlite3.ProgrammingError):
+        index._conn.execute("SELECT 1")
+
+
+async def test_a_close_off_the_loop_waits_for_its_turn_on_a_thread(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """close() called from a thread with no running loop, while a read holds
+    the lock: the close still takes its turn, on a thread of its own."""
+    _mock_catalog(mock_api)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    index = handle._index
+    assert handle._read_lock.acquire(blocking=False)  # a read holds its turn
+    try:
+        await asyncio.to_thread(handle.close)
+        index._conn.execute("SELECT 1")  # still open
+        (closing,) = [
+            thread
+            for thread in threading.enumerate()
+            if thread.name == "aiomobilitydatabase-index-close"
+        ]
+    finally:
+        handle._read_lock.release()
+    await asyncio.to_thread(closing.join, 10)
     with pytest.raises(sqlite3.ProgrammingError):
         index._conn.execute("SELECT 1")
 
@@ -532,6 +615,11 @@ async def test_in_flight_query_blocks_index_swap(
             "headsigns_serving",
             lambda handle: handle.get_headsigns_serving("S1"),
             id="get_headsigns_serving",
+        ),
+        pytest.param(
+            "headsigns_serving_stops",
+            lambda handle: handle.get_headsigns_serving_stops(["S1"]),
+            id="get_headsigns_serving_stops",
         ),
     ],
 )

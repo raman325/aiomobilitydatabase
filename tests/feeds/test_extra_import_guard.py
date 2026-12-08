@@ -125,3 +125,30 @@ def test_distance_helpers_work_without_extra(feeds_without_extra: ModuleType) ->
     zone = feeds_without_extra.Circle(34.05, -118.25, 10.0)
     assert feeds_without_extra.in_circle(zone, 34.05, -118.25)
     assert feeds_without_extra.great_circle_m(0.0, 0.0, 0.0, 0.0) == 0.0
+
+
+def test_group_stations_works_without_extra(feeds_without_extra: ModuleType) -> None:
+    stop = feeds_without_extra.Stop(
+        id="P1",
+        name="Platform 1",
+        latitude=None,
+        longitude=None,
+        parent_station=None,
+        location_type=feeds_without_extra.StopLocationType.STOP,
+        stop_code=None,
+        platform_code=None,
+        wheelchair_boarding=None,
+        description=None,
+        url=None,
+        zone_id=None,
+        timezone=None,
+    )
+    assert feeds_without_extra.group_stations([stop]) == [
+        feeds_without_extra.StationGroup(id="P1", name="Platform 1", stop_ids=("P1",))
+    ]
+
+
+def test_is_live_works_without_extra(feeds_without_extra: ModuleType) -> None:
+    from aiomobilitydatabase import GbfsFeed  # noqa: PLC0415
+
+    assert feeds_without_extra.is_live(GbfsFeed.from_dict({"id": "x"})) is True

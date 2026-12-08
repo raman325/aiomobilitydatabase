@@ -15,6 +15,7 @@ import asyncio
 from datetime import UTC, datetime
 
 from aiomobilitydatabase.feeds import (
+    AlertsQuery,
     ArrivalsQuery,
     Circle,
     MobilityFeedsClient,
@@ -49,6 +50,12 @@ async def main() -> None:
         stations = transit.stations_in(home)
         nearby_stops = transit.stops_in(home)
         routes = await transit.get_routes_serving_stops(stations[0].stop_ids)
+        headsigns = await transit.get_headsigns_serving_stops(
+            stations[0].stop_ids, route_ids=[route.id for route in routes[:1]]
+        )
+        # stations_in keeps the platforms inside the zone; the whole station,
+        # every platform, is stations_by_id[station.id].
+        whole = transit.stations_by_id[stations[0].id]
 
         # Scheduled arrivals merged with realtime (delays, cancellations,
         # new and replacement trips) when the feed publishes TripUpdates.
@@ -87,10 +94,16 @@ async def main() -> None:
 
         vehicles = await transit.get_vehicles(zone=home)
         alerts = await transit.get_alerts()
+        # Several boards' alerts from one fetch, one list per query.
+        station_alerts, route_alerts = await transit.get_board_alerts(
+            [AlertsQuery(stations[0].stop_ids), AlertsQuery(route_ids=["10"])]
+        )
 
         # GTFS-Flex on-demand service: the next windows a ride can be
-        # requested in around home, and whether each can still be booked.
-        for window in await transit.get_on_demand_windows(home, limit=3):
+        # requested in around home (pickups only), and whether each can
+        # still be booked.
+        windows = await transit.get_on_demand_windows(home, limit=3, pickup=True)
+        for window in windows:
             booking = window.pickup_booking  # None: no rule, or not placeable
             bookable = booking.is_open(datetime.now(UTC)) if booking else None
             print(window.service.route_id, window.window_start, bookable)
@@ -147,10 +160,19 @@ Notes on direct mode:
 - Catalog static datasets are served from the Mobility Database's own
   storage; direct mode fetches **your** URL, with the optional `headers`
   applied to the static download and every GTFS-RT/GBFS fetch the handle
-  makes. Like any aiohttp request headers they follow redirects, to another
-  origin too, except `Authorization`, `Cookie` and `Proxy-Authorization`,
-  which go to the URL's own origin only -- also when a GBFS discovery
-  document places an endpoint at another origin.
+  makes. They follow redirects, to another origin too, except
+  `Authorization`, `Cookie` and `Proxy-Authorization`, which go to the
+  URL's own origin only -- also when a GBFS discovery document places an
+  endpoint at another origin.
+- Credentials in a GBFS discovery URL (`https://user:pw@host/gbfs.json`)
+  go, as Basic auth, to the discovery document and to every file at the
+  same origin (the whole origin, as an `Authorization` header you pass
+  is), never to a file at another; they count as yours
+  (`credentials_sent`) wherever they went. A file URL the discovery
+  document lists with credentials of its own is fetched with those
+  instead, in place of the discovery URL's or your `Authorization`
+  header. So the order is: the file's own credentials, else the ones
+  carried from the discovery URL, else none.
 - RT URLs are declared per layer (`trip_updates_urls`,
   `vehicle_positions_urls`, `service_alerts_urls`), so each operation only
   fetches sources that can serve it. A combined feed listed under several
@@ -180,5 +202,16 @@ Notes on direct mode:
   request (an http(s) URL that parses, with a host, and credentials Basic
   auth can carry) and returns why it would be refused, or None: for
   validating a URL in a config flow before making a handle. The reason
-  never contains the URL. It, `takes_api_key`, `great_circle_m` and
-  `in_circle` work without the `feeds` extra.
+  never contains the URL. It, `takes_api_key`, `is_live`,
+  `group_stations`, `great_circle_m` and `in_circle` work without the
+  `feeds` extra.
+- `is_live(feed)` says whether the catalog still maintains a feed: its
+  `status` unset or `active` and no redirect to a replacement (see
+  [How it works](behavior.md)), for any catalog or public catalog feed
+  record: `get_feeds()`' and `get_feed()`'s `Feed` and `BasicFeed`
+  included (a `BasicFeed`, like a GBFS record, has no status, so only a
+  redirect counts).
+- `group_stations(stops, parents=None)` groups boarding stops into
+  `StationGroup`s by the rule `stations_in()` uses (see
+  [How it works](behavior.md)), for stops you hold yourself (also
+  importable from `aiomobilitydatabase.feeds.transit`).

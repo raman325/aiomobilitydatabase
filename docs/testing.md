@@ -74,7 +74,7 @@ The suite combines example-based, property-based, and conformance testing:
 ## Library internals in consumers' tests
 
 Consumers sometimes patch the library's internals in their own tests.
-None of these are API, and each can change in any release; as of 0.10.0:
+None of these are API, and each can change in any release; as of 0.11.0:
 
 - `feeds.static_index.StaticIndex.build(zip_path, db_target, dataset_id,
   timezone_name, progress=None, *, cancelled=None)` runs on a worker
@@ -91,6 +91,15 @@ None of these are API, and each can change in any release; as of 0.10.0:
   (`tests/feeds/public_catalog_data.py` shows the columns).
 - `feeds._freshness.FreshnessCache(clock=...)` takes its monotonic clock as its first
   argument; the default is `time.monotonic`.
+- A call cancelled after its blocking step returned disposes of what that
+  step made (an index, a download) on the running loop's default executor
+  (`loop.run_in_executor(None, ...)`), and waits for it before the cancel
+  goes through; `close()` closes an index a read still holds on that
+  executor too. A test that replaces the default executor, or counts its
+  work, sees these; loop shutdown (`shutdown_default_executor`) waits for
+  them. Only with no running loop, or its executor already shut down, is
+  a thread of its own used (`aiomobilitydatabase-discard`,
+  `aiomobilitydatabase-index-close`).
 - `PublicCatalog._schedule(delay, callback)` is how the export's expiry
   timer is scheduled (`loop.call_later`); the library's own tests replace
   it to run timers by hand.

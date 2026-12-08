@@ -57,12 +57,14 @@ from ._freshness import (
 from ._realtime_sources import fetched, is_live, key_applies, takes_api_key
 from ._redirects import get_withholding, network, refused
 from ._static_validators import DatasetValidators, load_validators, save_validators
+from ._stations import group_stations
 from ._urls import (
     _require_http_url,  # deliberate friend access: shared data-origin URL guard
     redact,
 )
 from .const import STATIC_DB_FILENAME, STATIC_VALIDATORS_FILENAME
 from .exceptions import (
+    FeedClosedError,
     FeedParseError,
     MobilityFeedsError,
     SourceAuthenticationError,
@@ -80,6 +82,7 @@ from .geo import (
 )
 from .models import (
     Agency,
+    AlertsQuery,
     ArrivalsQuery,
     BookingRule,
     EntitySelector,
@@ -99,7 +102,6 @@ from .models import (
     StationGroup,
     Stop,
     StopArrival,
-    StopLocationType,
     TripQuery,
     TripSelector,
     UpcomingTrip,
@@ -337,16 +339,48 @@ class _Scratch:
         shutil.rmtree(self.path, ignore_errors=True)
 
 
+def _off_loop(
+    call: Callable[[], object], name: str, *, daemon: bool
+) -> asyncio.Future[object] | None:
+    """Run blocking ``call`` off the loop; return its future, if it has one.
+
+    On the running loop's default executor, which loop shutdown
+    (``shutdown_default_executor``: ``asyncio.run``, an application's
+    teardown) waits for, as it waits for the work itself; a failure is
+    reported to the loop's exception handler, since nobody is left to
+    raise it to. Without a running loop (a call from another thread), or
+    with its executor already shut down, on a thread named ``name``
+    instead (None: no future), whose failure ``threading.excepthook``
+    reports.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, call)
+    except RuntimeError:
+        threading.Thread(target=call, name=name, daemon=daemon).start()
+        return None
+    future.add_done_callback(partial(_report_failure, name))
+    return future
+
+
+def _report_failure(name: str, future: asyncio.Future[object]) -> None:
+    """Report an off-loop call's failure to the loop (see :func:`_off_loop`)."""
+    if future.cancelled() or (failure := future.exception()) is None:
+        return
+    future.get_loop().call_exception_handler(
+        {"message": f"{name} failed", "exception": failure, "future": future}
+    )
+
+
 class _Handoff[T]:
     """A worker's result, for its awaiter or, once the awaiter left, ``discard``.
 
     The thread and the awaiter both take the lock, so exactly one of them
     discards an abandoned result: the thread when it lands after the
     awaiter left, the awaiter when it leaves with the result already
-    there -- on a thread of its own, since the awaiter is on the loop and
-    a discard (closing an index) blocks. That last discard runs outside
-    the purge ticket and scratch reader the work ran under (see
-    :func:`_worker`).
+    there -- off the loop (see :meth:`leave`), since a discard (closing an
+    index) blocks. That last discard runs outside the purge ticket and
+    scratch reader the work ran under (see :func:`_worker`).
     """
 
     def __init__(self, discard: Callable[[T], None]) -> None:
@@ -366,24 +400,30 @@ class _Handoff[T]:
             self._discard(result)
         return result
 
-    def leave(self) -> None:
+    def leave(self) -> list[asyncio.Future[object]]:
         """Mark the awaiter gone (loop); discard a result already landed.
 
-        The discard runs on a short-lived thread, off the loop, and not a
-        daemon one: interpreter exit waits for the close rather than
-        dropping it. A discard that fails there is reported by
-        ``threading.excepthook``: nobody is left to raise it to.
+        The discard runs off the loop (see :func:`_off_loop`): on the
+        loop's default executor, whose future is returned for the awaiter
+        to wait on, so loop shutdown waits for the close as for the work;
+        else on a short-lived thread, not a daemon one: interpreter exit
+        waits for the close rather than dropping it.
         """
         with self._lock:
             self._left = True
             landed, self._landed = self._landed, []
-        for result in landed:
-            threading.Thread(
-                target=self._discard,
-                args=(result,),
-                name="aiomobilitydatabase-discard",
-                daemon=False,
-            ).start()
+        return [
+            future
+            for result in landed
+            if (
+                future := _off_loop(
+                    partial(self._discard, result),
+                    "aiomobilitydatabase-discard",
+                    daemon=False,
+                )
+            )
+            is not None
+        ]
 
 
 def _once[T](discard: Callable[[T], None]) -> Callable[[T], None]:
@@ -419,9 +459,11 @@ async def _worker[T](
     with ``asyncio.wait``, which never cancels the thread's task (and,
     unlike ``shield``, logs nothing when the thread fails after the
     awaiter left). An abandoned result is discarded by :class:`_Handoff`:
-    on the worker thread when it lands after the awaiter left, else on a
-    thread the leaving awaiter starts. The loop only starts that thread;
-    nothing it must still do can be lost to a loop shutting down meanwhile.
+    on the worker thread when it lands after the awaiter left, else on the
+    loop's default executor (see :meth:`_Handoff.leave`), and the cancelled
+    awaiter ends only once that discard is done -- a second cancel ends
+    its wait early, not the discard. Either way loop shutdown waits for
+    the discard, as it does for the work.
 
     With ``held``, the work and a discard made on its thread run as one
     write under that purge ticket (:func:`run`): a purge deletes only once
@@ -433,10 +475,12 @@ async def _worker[T](
     That order holds only for a discard on the worker thread: a result
     landing after its awaiter left, or one a purge overtook. A result that
     landed just before its awaiter was cancelled is discarded by
-    :meth:`_Handoff.leave` on a thread of its own, after the work left the
-    ticket and the reader, so a purge or the scratch removal may run before
-    that close (on Windows the purge then raises ``PermissionError``, or
-    the removal leaves the file behind). Keeping both until the awaiter
+    :meth:`_Handoff.leave` off the worker thread, after the work left the
+    ticket and the reader, so a purge may run before that close (on
+    Windows it then raises ``PermissionError``). The scratch removal, made
+    by the cancelled caller once this returns, comes after the close --
+    unless a second cancel ended the wait for it (the removal may then
+    leave the file behind). Keeping both until the awaiter
     decides would close that window, but would make the worker wait on the
     loop, which may never decide: a loop stopped, or closed, with the
     awaiting task still pending.
@@ -454,7 +498,9 @@ async def _worker[T](
     except asyncio.CancelledError as cancelled:
         future.add_done_callback(_retrieved)
         try:
-            handoff.leave()
+            if discarding := handoff.leave():
+                # The call ends once what its work made is disposed of.
+                await asyncio.wait(discarding)
         finally:
             # Not a bare raise: in a finally that re-raises what leave()
             # raised, and the cancellation must propagate whatever it was.
@@ -497,8 +543,9 @@ def _stop_if(stopped: Callable[[], bool]) -> None:
         raise BuildCancelledError
 
 
-# What sqlite3 raises for a closed connection: a closed handle raises it
-# for every query, whether or not it reads the index.
+# What sqlite3 says for a closed connection: a closed handle's
+# FeedClosedError says it too, for every query, whether or not it reads the
+# index.
 _CLOSED_DATABASE = "Cannot operate on a closed database."
 
 
@@ -508,7 +555,7 @@ class _HandleClosedError(Exception):
     Raised inside the handle's cache, whoever leads the fetch, so it ends
     every caller sharing it; :meth:`TransitFeedHandle._fetch_source` turns
     it into a silent stop for a refresh, and a closed handle's
-    ``sqlite3.ProgrammingError`` for a query.
+    :class:`FeedClosedError` for a query.
     """
 
 
@@ -2131,6 +2178,29 @@ def _utc_window(
     return utc_start, utc_end
 
 
+def _require_flags(**flags: object) -> None:
+    """Refuse a filter flag that is neither a bool nor None (``TypeError``).
+
+    ``1`` is no ``True``, nor ``0`` ``False``: read by identity, either
+    would silently filter out every call.
+    """
+    for name, value in flags.items():
+        if value is not None and not isinstance(value, bool):
+            raise TypeError(
+                f"{name} must be a bool or None, not {type(value).__name__}"
+            )
+
+
+def _passes(kind: PickupDropOffType | None, wanted: bool | None) -> bool:
+    """Whether a call's ``pickup_type``/``drop_off_type`` passes a filter.
+
+    ``wanted`` True keeps a call allowing it -- any type but NONE, an
+    unreadable one (None) being no evidence against -- False a call
+    forbidding it (NONE), None every call.
+    """
+    return wanted is None or (kind is not PickupDropOffType.NONE) is wanted
+
+
 def _datable(service: OnDemandService) -> DatableCall:
     """Return the fields :meth:`StaticIndex.on_demand_windows` dates a call by.
 
@@ -2353,52 +2423,6 @@ def _select_arrivals(
     return selected[: query.limit]
 
 
-def group_stations(
-    stops: Sequence[Stop], parents: Mapping[str, Stop] | None = None
-) -> list[StationGroup]:
-    """Group boarding stops into logical stations, sorted by name then id.
-
-    GTFS models stations as hierarchies: platforms (location_type 0, or
-    empty) may link to a parent station (1), while entrances (2), pathway
-    nodes (3+) and stops of unknown type are never boarding stops and are
-    dropped. Boarding stops sharing a parent station are grouped so
-    consumers can offer "Metro Center" instead of every platform; a stop
-    without one is a station of its own -- GTFS relates stops only through
-    ``parent_station``, so two stops that merely share a name stay apart.
-
-    A group is named after its parent station, looked up in ``parents``
-    (every stop of the dataset, so the name doesn't depend on whether the
-    station's own coordinates fall in a zone, or exist), or among
-    ``stops`` when None; a parent not found there, or not a station, gives
-    the first platform's name, else the parent id.
-    """
-    lookup = {stop.id: stop for stop in stops} if parents is None else parents
-    names: dict[str, str] = {}
-    members: dict[str, list[str]] = {}
-    for stop in stops:
-        if stop.location_type is not StopLocationType.STOP:
-            continue
-        if stop.parent_station:
-            key = stop.parent_station
-            parent = lookup.get(key)
-            if parent is not None and parent.location_type is StopLocationType.STATION:
-                name = parent.name or stop.name or key
-            else:
-                name = stop.name or key
-        else:
-            key = stop.id
-            name = stop.name or stop.id
-        names.setdefault(key, name)
-        members.setdefault(key, []).append(stop.id)
-    return sorted(
-        (
-            StationGroup(id=key, name=names[key], stop_ids=tuple(stop_ids))
-            for key, stop_ids in members.items()
-        ),
-        key=lambda group: (group.name, group.id),
-    )
-
-
 def _inherited_rt_stops(
     rt_stops: Mapping[str, Stop], static_stops: Mapping[str, Stop], agency_zone: str
 ) -> dict[str, Stop]:
@@ -2471,6 +2495,10 @@ class _Snapshot:
     # from ``located``, so two snapshots compare by their records alone.
     located: tuple[tuple[Stop, float, float], ...]
     grid: PointGrid = field(compare=False)
+    # Every station whole (group_stations over every stop, in its order),
+    # and each boarding stop's station id; both derived from ``stops``.
+    stations_by_id: Mapping[str, StationGroup] = field(compare=False)
+    station_of: Mapping[str, str] = field(compare=False)
 
     @classmethod
     def of(cls, index: StaticIndex) -> _Snapshot:
@@ -2482,16 +2510,26 @@ class _Snapshot:
             for stop in stops
             if stop.latitude is not None and stop.longitude is not None
         )
+        stops_by_id = MappingProxyType({stop.id: stop for stop in stops})
+        stations = group_stations(stops, stops_by_id)
         return cls(
             stops,
             routes,
             tuple(index.agencies()),
             index.feed_info(),
             _FlexRecords.of(index),
-            MappingProxyType({stop.id: stop for stop in stops}),
+            stops_by_id,
             MappingProxyType({route.id: route for route in routes}),
             located,
             PointGrid((lat, lon) for _stop, lat, lon in located),
+            MappingProxyType({station.id: station for station in stations}),
+            MappingProxyType(
+                {
+                    stop_id: station.id
+                    for station in stations
+                    for stop_id in station.stop_ids
+                }
+            ),
         )
 
 
@@ -2527,6 +2565,39 @@ class _BoardScope:
             )
             for agency_id, route_id, route_type, direction_id, place in self.entries
         )
+
+
+def _board_scope(
+    snapshot: _Snapshot,
+    stops_by_id: Mapping[str, Stop],
+    sole: str | None,
+    *,
+    stop_ids: tuple[str, ...] | None,
+    route_ids: tuple[str, ...] | None,
+    calls: set[tuple[str | None, str | None, int | None]],
+) -> _BoardScope:
+    """One board's scope from the calls it shows (see ``_board_scopes``)."""
+    entries: set[_BoardEntry] = set()
+    for stop_id, route_id, direction_id in calls:
+        agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
+        at = [None] if stop_id is None else _places(stops_by_id, [stop_id])
+        entries.update(
+            (agency_id, route_id, route_type, direction_id, place) for place in at
+        )
+    places: list[str | None] = [None]
+    if stop_ids is not None:
+        places = list(_places(stops_by_id, stop_ids))
+    if route_ids is None:
+        entries.update((sole, None, None, None, place) for place in places)
+        return _BoardScope(frozenset(entries))
+    if stop_ids is not None:
+        entries.update((None, None, None, None, place) for place in places)
+    called = {route_id for _, route_id, _ in calls}
+    for route_id in route_ids:
+        if route_id not in called:
+            agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
+            entries.add((agency_id, route_id, route_type, None, None))
+    return _BoardScope(frozenset(entries))
 
 
 def _serialized[T](lock: threading.Lock, call: Callable[[], T]) -> T:
@@ -2712,14 +2783,14 @@ class TransitFeedHandle:
         self._flex = snapshot.flex
 
     def _require_open(self) -> None:
-        """Raise the closed connection's own error once :meth:`close` was called.
+        """Raise :class:`FeedClosedError` once :meth:`close` was called.
 
         Every query checks on entry, before any request or read, so one
         called on a closed handle raises whatever it would fetch or read;
         each index read checks again (see :meth:`_index_read`).
         """
         if self._closed:
-            raise sqlite3.ProgrammingError(_CLOSED_DATABASE)
+            raise FeedClosedError(_CLOSED_DATABASE)
 
     async def _index_read[T](
         self, fn: Callable[..., T], *args: object, **kwargs: object
@@ -2732,9 +2803,11 @@ class TransitFeedHandle:
         and a vehicles coordinator polling together) would read garbage.
         Shielded so a cancelled caller returns at once while the guard keeps
         waiting for the thread; see :meth:`_IndexGuard.track`. After
-        :meth:`close`, a read raises the closed connection's own
-        ``sqlite3.ProgrammingError`` at once, whether or not the close has
-        yet taken its turn.
+        :meth:`close`, a read raises :class:`FeedClosedError` at once,
+        whether or not the close has yet taken its turn -- and so does one
+        that passed this check but found the connection closed, the close
+        having taken its turn first (the connection's own
+        ``sqlite3.ProgrammingError``, converted).
         """
         self._require_open()
         worker = asyncio.ensure_future(
@@ -2743,7 +2816,14 @@ class TransitFeedHandle:
             )
         )
         self._guard.track(worker)
-        return await asyncio.shield(worker)
+        try:
+            return await asyncio.shield(worker)
+        except sqlite3.ProgrammingError as err:
+            if not self._closed or str(err) != _CLOSED_DATABASE:
+                raise
+        # The closed connection's error, raised outside the except so it
+        # doesn't ride along.
+        raise FeedClosedError(_CLOSED_DATABASE)
 
     @property
     def static_feed_id(self) -> str:
@@ -2848,7 +2928,7 @@ class TransitFeedHandle:
 
     @property
     def stops(self) -> tuple[Stop, ...]:
-        """Every stop in the indexed dataset; replaced atomically on refresh."""
+        """Every stop in the indexed dataset, by name then id; swaps on refresh."""
         return self._stops
 
     @property
@@ -2865,6 +2945,19 @@ class TransitFeedHandle:
     def routes_by_id(self) -> Mapping[str, Route]:
         """Every route by id, in :attr:`routes`' order (read-only; swaps on refresh)."""
         return self._snapshot.routes_by_id
+
+    @property
+    def stations_by_id(self) -> Mapping[str, StationGroup]:
+        """Every logical station by id, each with all its boarding stops.
+
+        :func:`group_stations` over every stop of the dataset, in its order
+        (by name, then id); read-only, built off the event loop with the
+        dataset and swapped with it on refresh. Its keys are the ids
+        :meth:`stations_in` and :meth:`stations_near` return, which keep
+        only a station's boarding stops inside the zone: the whole station
+        is ``stations_by_id[station.id]``.
+        """
+        return self._snapshot.stations_by_id
 
     @property
     def agencies(self) -> tuple[Agency, ...]:
@@ -3435,8 +3528,8 @@ class TransitFeedHandle:
         raises :class:`SourceConnectionError` at once. ``scratch`` holds
         ``zip_path``: a file whose open finishes after a cancel is closed on
         its thread before the directory is removed. One opened just before
-        the cancel is closed by :meth:`_Handoff.leave`, which may come after
-        the removal (see :func:`_worker`).
+        the cancel is closed by :meth:`_Handoff.leave` before the removal,
+        unless a second cancel cut the wait for it short (see :func:`_worker`).
         """
         # The handle closed since its caller's last check (the scratch
         # directory's await, a 304 read): no request goes out, nor does a
@@ -3761,8 +3854,8 @@ class TransitFeedHandle:
         would be, after any wait for another fetch of ``url`` (the cache
         runs one at a time), whoever leads the fetch -- and every caller
         sharing that fetch stops: a refresh (``closing`` given) gets None,
-        and a query (no ``closing``) raises ``sqlite3.ProgrammingError``, as
-        a query called on the closed handle does.
+        and a query (no ``closing``) raises :class:`FeedClosedError`, as a
+        query called on the closed handle does.
         """
         failed_as = _failure_key(source, url, self._api_key)
         if (
@@ -3815,7 +3908,7 @@ class TransitFeedHandle:
                 # A query whose fetch the close stopped: it raises as one
                 # called on the closed handle does (see close()) -- not
                 # schedule-only data.
-                raise sqlite3.ProgrammingError(_CLOSED_DATABASE) from None
+                raise FeedClosedError(_CLOSED_DATABASE) from None
             return None
         except MobilityFeedsError as err:
             if memo is not None:
@@ -5470,19 +5563,52 @@ class TransitFeedHandle:
         raises, or with ``skip_failed_realtime`` is left out (see
         :attr:`realtime_errors`), as in a query: the board is then what the
         rest shows.
+
+        The one-board form of :meth:`get_board_alerts`, which answers
+        several boards from one fetch.
         """
         self._require_open()
-        for name, ids in (("stop_ids", stop_ids), ("route_ids", route_ids)):
-            if isinstance(ids, str):
-                raise TypeError(f"{name} must be a sequence of ids, not a str")
-        if EntityType.SERVICE_ALERTS not in self._realtime_errors:
-            # No source of alerts: no board's scope is worth reading.
-            return []
-        stops = None if stop_ids is None else tuple(dict.fromkeys(stop_ids))
-        routes = None if route_ids is None else tuple(dict.fromkeys(route_ids))
-        if stops == () or routes == ():
-            return []  # an empty board shows nothing
-        board = stops is not None or routes is not None
+        [alerts] = await self._board_alerts([AlertsQuery(stop_ids, route_ids)])
+        return alerts
+
+    async def get_board_alerts(
+        self, queries: Sequence[AlertsQuery]
+    ) -> list[list[ServiceAlert]]:
+        """Each board's service alerts, as :meth:`get_alerts` gives them.
+
+        One list per query, in order, each what
+        ``get_alerts(stop_ids=query.stop_ids, route_ids=query.route_ids)``
+        would give -- an :class:`~.models.AlertsQuery` with neither filter
+        is the whole feed's alerts, and one with an empty filter is ``[]``
+        -- from one fetch of the alerts sources and, when a board with a
+        filter holds an alert, one of the TripUpdates (each fetch shared by
+        a source bundling both), the boards read from one dataset. A batch
+        asking for nothing (no query, or only empty boards) sends no
+        request.
+        """
+        self._require_open()
+        return await self._board_alerts(queries)
+
+    async def _board_alerts(
+        self, queries: Sequence[AlertsQuery]
+    ) -> list[list[ServiceAlert]]:
+        """:meth:`get_board_alerts`, the one path :meth:`get_alerts` takes too."""
+        boards = [
+            (
+                None
+                if query.stop_ids is None
+                else tuple(dict.fromkeys(query.stop_ids)),
+                None
+                if query.route_ids is None
+                else tuple(dict.fromkeys(query.route_ids)),
+            )
+            for query in queries
+        ]
+        # An empty filter shows nothing: such a board asks for no alert.
+        asked = [() not in board for board in boards]
+        if EntityType.SERVICE_ALERTS not in self._realtime_errors or not any(asked):
+            # No source of alerts, or nothing asked: nothing worth reading.
+            return [[] for _ in boards]
         # One memo for the call, as a board's: a feed bundling TripUpdates
         # and alerts is fetched once.
         rt_memo = _RtMemo()
@@ -5490,26 +5616,43 @@ class TransitFeedHandle:
         alerts: list[ServiceAlert] = []
         for message in messages:
             alerts.extend(alerts_from_message(message))
-        if not board or not alerts:
-            # No alert to filter: the board's scope (TripUpdates, a realtime
-            # overlay and an index read) is not worth building.
-            return alerts
-        tu_messages = await self._fetch_entity_messages(
-            EntityType.TRIP_UPDATES, rt_memo
+        # Each distinct board with a filter, once.
+        scoped = list(
+            dict.fromkeys(
+                board
+                for board, wanted in zip(boards, asked, strict=True)
+                if wanted and board != (None, None)
+            )
         )
-        scope = await self._board_scope(stops, routes, tu_messages)
-        return [alert for alert in alerts if scope.covers(alert)]
+        covered: dict[tuple[tuple[str, ...] | None, ...], list[ServiceAlert]] = {}
+        if alerts and scoped:
+            # Only with an alert to filter is a board's scope (TripUpdates,
+            # a realtime overlay and index reads) worth building.
+            tu_messages = await self._fetch_entity_messages(
+                EntityType.TRIP_UPDATES, rt_memo
+            )
+            scopes = await self._board_scopes(scoped, tu_messages)
+            for board, scope in zip(scoped, scopes, strict=True):
+                covered[board] = [alert for alert in alerts if scope.covers(alert)]
+        return [
+            []
+            if not wanted
+            else list(alerts)
+            if board == (None, None)
+            else list(covered.get(board, ()))
+            for board, wanted in zip(boards, asked, strict=True)
+        ]
 
-    async def _board_scope(
+    async def _board_scopes(
         self,
-        stop_ids: tuple[str, ...] | None,
-        route_ids: tuple[str, ...] | None,
+        boards: Sequence[tuple[tuple[str, ...] | None, tuple[str, ...] | None]],
         tu_messages: Sequence[gtfs_realtime_pb2.FeedMessage] = (),
-    ) -> _BoardScope:
-        """Describe what a board shows, call by call, for :meth:`get_alerts`.
+    ) -> list[_BoardScope]:
+        """Describe what each board shows, call by call, for :meth:`get_alerts`.
 
-        ``stop_ids`` is None or names a stop; ``route_ids`` is None or
-        names a route. Each call at the stops (of the given routes) is an
+        Each board is ``(stop_ids, route_ids)``: ``stop_ids`` None or naming
+        a stop, ``route_ids`` None or naming a route, not both None. Each
+        call at the stops (of the given routes) is an
         entry at its stop and one at the stop's parent station, with the
         call's route facts and direction: the schedule's calls, and those
         of the trips ``tu_messages`` add or rebuild, read as a board reads
@@ -5522,6 +5665,11 @@ class TransitFeedHandle:
         no call is an entry with no direction and no place. Without
         ``stop_ids`` the routes' calls run anywhere, at place None.
 
+        Every board is read under one reader guard, from one dataset, and
+        realtime once, for the stops of every board, as a
+        :meth:`get_arrivals` batch reads it: a detour is rebuilt where it
+        can reach any of them, and each board keeps the calls at its own.
+
         The board read is one starting now: a feed with no header timestamp
         has its date-less trip references (a REPLACEMENT without a
         ``start_date``, say) resolved as of now (see :func:`_realtime_now`),
@@ -5529,68 +5677,72 @@ class TransitFeedHandle:
         of its start, so such a board may show a run, and the alerts its
         rows carry, that this scope doesn't.
         """
-        calls: set[tuple[str | None, str | None, int | None]] = set()
+        board_calls: list[set[tuple[str | None, str | None, int | None]]] = []
         async with self._guard.reader():
             snapshot = self._snapshot
-            calls.update(
-                await self._index_read(
-                    self._index.route_calls, stop_ids=stop_ids, route_ids=route_ids
+            for stop_ids, route_ids in boards:
+                calls: set[tuple[str | None, str | None, int | None]] = set()
+                calls.update(
+                    await self._index_read(
+                        self._index.route_calls, stop_ids=stop_ids, route_ids=route_ids
+                    )
                 )
-            )
+                board_calls.append(calls)
             rt_stops: Mapping[str, Stop] = {}
             if tu_messages:
                 # As an open-ended board reads realtime from now, but every
                 # run a detour rebuilds: the schedule's calls are read for
-                # every day too.
+                # every day too. One read for every board: a board without
+                # stops wants every one.
+                every_stop = (
+                    None
+                    if any(stop_ids is None for stop_ids, _routes in boards)
+                    else {
+                        stop_id
+                        for stop_ids, _routes in boards
+                        for stop_id in stop_ids or ()
+                    }
+                )
                 rt_stops, updates, _vehicles = await self._realtime_overlay(
                     tu_messages,
                     (),
                     datetime.now(UTC),
-                    wanted_stops=stop_ids,
+                    wanted_stops=every_stop,
                     window=None,
                 )
-                wanted = None if stop_ids is None else set(stop_ids)
-                for trip in updates.realtime_trips:
-                    if route_ids is not None and trip.route_id not in route_ids:
-                        continue
-                    calls.update(
-                        (
-                            None if wanted is None else call.stop_id,
-                            trip.route_id,
-                            trip.direction_id,
+                for (stop_ids, route_ids), calls in zip(
+                    boards, board_calls, strict=True
+                ):
+                    wanted = None if stop_ids is None else set(stop_ids)
+                    for trip in updates.realtime_trips:
+                        if route_ids is not None and trip.route_id not in route_ids:
+                            continue
+                        calls.update(
+                            (
+                                None if wanted is None else call.stop_id,
+                                trip.route_id,
+                                trip.direction_id,
+                            )
+                            for call in trip.calls
+                            if wanted is None or call.stop_id in wanted
                         )
-                        for call in trip.calls
-                        if wanted is None or call.stop_id in wanted
-                    )
         # A stop only realtime defines has its parent station from there.
         stops_by_id = {**snapshot.stops_by_id, **rt_stops}
         agencies = snapshot.agencies
         sole = agencies[0].id if len(agencies) == 1 else None
-        entries: set[_BoardEntry] = set()
-        for stop_id, route_id, direction_id in calls:
-            agency_id, route_type = _route_facts(snapshot.routes_by_id, sole, route_id)
-            at = [None] if stop_id is None else _places(stops_by_id, [stop_id])
-            entries.update(
-                (agency_id, route_id, route_type, direction_id, place) for place in at
+        return [
+            _board_scope(
+                snapshot,
+                stops_by_id,
+                sole,
+                stop_ids=stop_ids,
+                route_ids=route_ids,
+                calls=calls,
             )
-        places: list[str | None] = [None]
-        if stop_ids is not None:
-            places = list(_places(stops_by_id, stop_ids))
-        if route_ids is None:
-            entries.update((sole, None, None, None, place) for place in places)
-            return _BoardScope(frozenset(entries))
-        if stop_ids is not None:
-            entries.update((None, None, None, None, place) for place in places)
-        called = {route_id for _, route_id, _ in calls}
-        for route_id in route_ids:
-            if route_id not in called:
-                agency_id, route_type = _route_facts(
-                    snapshot.routes_by_id, sole, route_id
-                )
-                entries.add((agency_id, route_id, route_type, None, None))
-        return _BoardScope(frozenset(entries))
+            for (stop_ids, route_ids), calls in zip(boards, board_calls, strict=True)
+        ]
 
-    async def refresh_static(self) -> bool:
+    async def refresh_static(self, *, check_listing: bool = False) -> bool:
         """Re-check the dataset's identity; rebuild the index only on change.
 
         Catalog handles re-fetch the feed and compare dataset IDs; direct
@@ -5602,6 +5754,31 @@ class TransitFeedHandle:
         realtime feeds. Returns True if the index was rebuilt.
         Stale-while-revalidate: the old index keeps serving until the new
         one is ready, then swaps.
+
+        ``check_listing=True`` also asks whether the feed is still listed,
+        and raises when the listing's answer is a lasting one. A
+        public-catalog handle first reads the export's listing (as
+        :attr:`MobilityFeedsClient.public_catalog` holds it, revalidated
+        once stale): a feed no longer listed raises
+        :class:`MobilityDatabaseNotFoundError`, one listed as GBFS or GTFS
+        Realtime :class:`WrongFeedTypeError`, and one listed without a
+        hosted copy :class:`StaticDataUnavailableError`, each before the
+        hosted copy is asked; a hosted copy listed at a new ``urls.latest``
+        is revalidated there, from then on. An export that can't be read
+        raises its own passing error instead -- :class:`SourceConnectionError`,
+        :class:`SourceAuthenticationError` or
+        :class:`PublicCatalogParseError` -- and the hosted copy isn't asked
+        either. The listing read is the client's public catalog's, shared
+        with its other callers, so a :meth:`close` doesn't abort an export
+        download under way: it ends with its answer or the request timeout,
+        and the refresh then returns False, sending nothing more. A
+        catalog-API handle re-reads
+        its catalog record on every refresh anyway (a feed gone raises
+        :class:`MobilityDatabaseNotFoundError`); with the flag, a record
+        without a hosted dataset raises :class:`StaticDataUnavailableError`,
+        as opening it would, where it is otherwise no change. A direct-URL
+        handle has no listing: the flag changes nothing. The default,
+        False, refreshes as 0.10.0 did.
 
         A :meth:`close` before the new index is published makes the
         refresh return False, publishing nothing: it stops before any
@@ -5635,8 +5812,13 @@ class TransitFeedHandle:
                 return False
             try:
                 if self._direct is not None:
+                    if check_listing and self._direct.cache_key is not None:
+                        # A public-catalog handle: its feed id is the key.
+                        await self._check_public_listing(self._direct.cache_key)
+                        if self._closing.is_set():
+                            return False  # closed while the listing was read
                     return await self._refresh_static_direct(self._direct)
-                return await self._refresh_static_catalog()
+                return await self._refresh_static_catalog(check_listing)
             except MobilityDatabaseError:
                 # Closed meanwhile: whatever failed since (the stopped
                 # build, a source's answer, the client closed after the
@@ -5673,10 +5855,31 @@ class TransitFeedHandle:
             await self._fetch_entity_messages(entity_type, memo, closing=self._closing)
         return self.realtime_errors
 
-    async def _refresh_static_catalog(self) -> bool:
-        """Catalog strategy: compare the latest dataset ID against ours."""
+    async def _check_public_listing(self, feed_id: str) -> None:
+        """Re-read the export's listing of ``feed_id``; follow a moved copy.
+
+        Raises the listing's lasting errors (see :meth:`refresh_static`).
+        """
+        latest_url = await self._client.public_catalog._latest_url(feed_id)
+        _require_http_url(latest_url, "hosted GTFS dataset URL")
+        assert self._direct is not None
+        if latest_url != self._direct.static_url:
+            self._direct = _DirectUrls(
+                static_url=latest_url, headers=None, cache_key=feed_id
+            )
+
+    async def _refresh_static_catalog(self, check_listing: bool) -> bool:
+        """Catalog strategy: compare the latest dataset ID against ours.
+
+        ``check_listing``: a record without a hosted dataset raises, as
+        opening the feed would (see :meth:`_ensure_index`).
+        """
         fresh = await self._client.catalog.get_gtfs_feed(self.static_feed_id)
         dataset = fresh.latest_dataset
+        if check_listing and (
+            dataset is None or not dataset.id or not dataset.hosted_url
+        ):
+            raise StaticDataUnavailableError("The feed has no hosted static dataset")
         if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
             return False
         loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
@@ -5854,7 +6057,12 @@ class TransitFeedHandle:
         ]
 
     async def get_on_demand_services(
-        self, zone: Circle, *, route_ids: Sequence[str] | None = None
+        self,
+        zone: Circle,
+        *,
+        route_ids: Sequence[str] | None = None,
+        pickup: bool | None = None,
+        drop_off: bool | None = None,
     ) -> list[OnDemandService]:
         """GTFS-Flex calls serving a circular zone -- schedule only, no network.
 
@@ -5866,17 +6074,28 @@ class TransitFeedHandle:
         when given (None: every route; empty: none, ``[]``; a bare string
         is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
         route, trip and stop_sequence.
+
+        ``pickup`` True keeps the calls a rider may be picked up at -- any
+        ``pickup_type`` but ``NONE``, an unknown one (None) counting as
+        allowing it -- and False those forbidding a pickup; ``drop_off``
+        does the same by ``drop_off_type``. None, their default, filters
+        nothing; any value but a bool or None is a ``TypeError``.
         """
         self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        _require_flags(pickup=pickup, drop_off=drop_off)
         if route_ids is not None and not route_ids:
             return []  # no route asked for: no call, and no read
         async with self._guard.reader():
-            return await self._on_demand_services(zone, route_ids)
+            return await self._on_demand_services(zone, route_ids, pickup, drop_off)
 
     async def _on_demand_services(
-        self, zone: Circle, route_ids: Sequence[str] | None
+        self,
+        zone: Circle,
+        route_ids: Sequence[str] | None,
+        pickup: bool | None,
+        drop_off: bool | None,
     ) -> list[OnDemandService]:
         """:meth:`get_on_demand_services`, under a reader guard the caller holds."""
         flex = self._flex
@@ -5928,7 +6147,9 @@ class TransitFeedHandle:
                 exact_times=row.exact_times,
             )
             for row in rows
-            if wanted is None or row.route_id in wanted
+            if (wanted is None or row.route_id in wanted)
+            and _passes(row.pickup_type, pickup)
+            and _passes(row.drop_off_type, drop_off)
         ]
         services.sort(
             key=lambda service: (
@@ -5947,30 +6168,35 @@ class TransitFeedHandle:
         end: datetime | None = None,
         limit: int | None = None,
         route_ids: Sequence[str] | None = None,
+        pickup: bool | None = None,
+        drop_off: bool | None = None,
     ) -> list[OnDemandWindow]:
         """Dated GTFS-Flex windows serving a circular zone -- schedule only.
 
-        Each :meth:`get_on_demand_services` call (same zone, same
-        ``route_ids``) placed on every GTFS service date its trip runs,
-        where the window overlaps ``[start, end]``: one under way at
-        ``start`` counts, as does one opening exactly at ``end``. Same time
-        rules as :meth:`get_scheduled_departures` (``start`` defaulting to
-        now, open-ended by default, ``ValueError`` for ``end=None`` without
-        a ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
-        ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01
-        00:00 UTC; ``end < start``, ``limit=0`` or an empty ``route_ids``
-        gives no windows). A call whose window is unknown (see
-        :class:`OnDemandService`), ends before it starts, or ends past year
-        9999 once placed on a date (garbage) has no dated window, and is
-        listed by :meth:`get_on_demand_services` alone; like
-        every scan, none opening after 9999-12-01 UTC is dated. Each window
-        carries its booking rules placed on it (:class:`BookingWindow`).
+        Each :meth:`get_on_demand_services` call (same zone, same ``route_ids``,
+        ``pickup`` and ``drop_off`` filters) placed on every GTFS service date
+        its trip runs, where the window overlaps ``[start, end]``: one under way
+        at ``start`` counts, as does one opening exactly at ``end``. Same time
+        rules as :meth:`get_scheduled_departures` (``start`` defaulting to now,
+        open-ended by default, ``ValueError`` for ``end=None`` without a
+        ``limit``, a negative ``limit``, a naive ``start``/``end`` or a
+        ``start`` before 0001-01-03 00:00 UTC or at or after 9999-12-01 00:00
+        UTC; ``end < start``, ``limit=0`` or an empty ``route_ids`` gives no
+        windows). A call whose window is unknown (see :class:`OnDemandService`),
+        ends before it starts, or ends past year 9999 once placed on a date
+        (garbage) has no dated window, and is listed by
+        :meth:`get_on_demand_services` alone; like every scan, none opening
+        after 9999-12-01 UTC is dated. Each window carries its booking rules
+        placed on it (:class:`BookingWindow`).
 
-        Sorted by window start, trip and stop_sequence, cut to ``limit``.
+        Sorted by window start, trip and stop_sequence, cut to ``limit``:
+        the filters apply first, so a limited answer is full of calls that
+        pass them.
         """
         self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        _require_flags(pickup=pickup, drop_off=drop_off)
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
         _require_bound(end, [limit])
@@ -5984,7 +6210,9 @@ class TransitFeedHandle:
         async with self._guard.reader():
             services = [
                 service
-                for service in await self._on_demand_services(zone, route_ids)
+                for service in await self._on_demand_services(
+                    zone, route_ids, pickup, drop_off
+                )
                 if service.start_pickup_drop_off_window is not None
                 and service.end_pickup_drop_off_window is not None
                 # Service "becomes available" then "ends": a window ending
@@ -6019,11 +6247,33 @@ class TransitFeedHandle:
         The presentation-ready companion to :meth:`stops_in`: station
         hierarchies collapse to one entry per station and entrances or
         pathway nodes never appear. A station is listed when one of its
-        boarding stops is inside the zone, and named after its parent
-        station wherever that station's own coordinates are (or without
-        any).
+        boarding stops is inside the zone, with those stops only (the whole
+        station is ``stations_by_id[station.id]``), and named as in
+        :attr:`stations_by_id`: after its parent station wherever that
+        station's own coordinates are (or without any), so the name doesn't
+        change with the zone.
         """
-        return group_stations(self.stops_in(zone), self._snapshot.stops_by_id)
+        return self._stations_among(stop for stop, _lat, _lon in self._located_in(zone))
+
+    def _stations_among(self, stops: Iterable[Stop]) -> list[StationGroup]:
+        """Group ``stops`` as :attr:`stations_by_id` does, keeping only them.
+
+        Each group keeps its whole station's id and name, and the given
+        boarding stops in their order; sorted by name, then id.
+        """
+        snapshot = self._snapshot
+        members: dict[str, list[str]] = {}
+        for stop in stops:
+            station_id = snapshot.station_of.get(stop.id)
+            if station_id is not None:
+                members.setdefault(station_id, []).append(stop.id)
+        groups = [
+            StationGroup(
+                station_id, snapshot.stations_by_id[station_id].name, tuple(ids)
+            )
+            for station_id, ids in members.items()
+        ]
+        return sorted(groups, key=lambda group: (group.name, group.id))
 
     def stations_near(
         self, zone: Circle, *, limit: int | None = None
@@ -6031,7 +6281,8 @@ class TransitFeedHandle:
         """Return the stations within a zone, nearest first (nearby stations).
 
         Membership as :meth:`stations_in`: boarding stops inside the zone,
-        grouped. Each station comes with its boarding stop nearest the
+        grouped (the whole station is ``stations_by_id[item.station.id]``).
+        Each station comes with its boarding stop nearest the
         zone's centre and that stop's great-circle distance (ties by stop
         id); stations are ordered by that distance, then by station id, and
         cut to ``limit`` (None: all). Synchronous and cheap: it reads the
@@ -6045,9 +6296,7 @@ class TransitFeedHandle:
             for stop, lat, lon in inside
         }
         near: list[NearbyStation] = []
-        stations = group_stations(
-            [stop for stop, _lat, _lon in inside], self._snapshot.stops_by_id
-        )
+        stations = self._stations_among(stop for stop, _lat, _lon in inside)
         for station in stations:
             stop_id = min(station.stop_ids, key=lambda sid: (distances[sid], sid))
             near.append(NearbyStation(station, stop_id, distances[stop_id]))
@@ -6093,12 +6342,43 @@ class TransitFeedHandle:
                 self._index.headsigns_serving, stop_id, route_id
             )
 
+    async def get_headsigns_serving_stops(
+        self, stop_ids: Sequence[str], *, route_ids: Sequence[str] | None = None
+    ) -> list[str]:
+        """Distinct headsigns shown at any of the stops, sorted, each once.
+
+        One read for a board's whole stop set where
+        :meth:`get_headsigns_serving` takes one stop: the headsign shown at
+        the stop -- the stop_time's ``stop_headsign``, else its trip's
+        ``trip_headsign`` -- the value the headsign filters match. Narrowed
+        to ``route_ids`` when given. The filter rule: an empty ``stop_ids``
+        or ``route_ids`` matches nothing, ``[]`` with no read; None for
+        ``route_ids`` is every route; a bare string for either, or None
+        for ``stop_ids``, is a ``TypeError``.
+        """
+        self._require_open()
+        if isinstance(stop_ids, str):
+            raise TypeError("stop_ids must be a sequence of ids, not a str")
+        if stop_ids is None:
+            raise TypeError("stop_ids must be a sequence of ids, not None")
+        if isinstance(route_ids, str):
+            raise TypeError("route_ids must be a sequence of ids, not a str")
+        wanted = tuple(dict.fromkeys(stop_ids))
+        routes = None if route_ids is None else tuple(dict.fromkeys(route_ids))
+        if not wanted or routes == ():
+            return []
+        async with self._guard.reader():
+            return await self._index_read(
+                self._index.headsigns_serving_stops, wanted, routes
+            )
+
     def close(self) -> None:
         """Release the SQLite connection.
 
         One rule after the close: every query (each ``get_*`` method)
-        raises ``sqlite3.ProgrammingError``, while :meth:`refresh_static`
-        and :meth:`refresh_realtime` return quietly -- False, and
+        raises :class:`FeedClosedError` (a ``sqlite3.ProgrammingError``),
+        while :meth:`refresh_static` and :meth:`refresh_realtime` return
+        quietly -- False, and
         :attr:`realtime_errors`. A query called on the closed handle raises
         on entry, before any request or read; one already running raises
         at its next index read or realtime request, whoever's fetch that
@@ -6109,8 +6389,8 @@ class TransitFeedHandle:
         Safe with queries in flight, a cancelled one's included: cancelling
         an await of an offloaded read can't stop its worker thread, so the
         connection closes in its turn on the read lock -- at once if no read
-        holds it, else on a thread of its own once the running read ends --
-        and never under a read.
+        holds it, else on the loop's default executor (which loop shutdown
+        waits for) once the running read ends -- and never under a read.
 
         A :meth:`refresh_static` running meanwhile stops and publishes
         nothing: a body read in progress is aborted, from any thread, and
@@ -6125,23 +6405,24 @@ class TransitFeedHandle:
         self._closed = True
         self._close_on_read_lock(self._index)
 
-    def _close_on_read_lock(self, index: StaticIndex) -> None:
+    def _close_on_read_lock(self, index: StaticIndex) -> asyncio.Future[object] | None:
         """Close ``index`` in its turn on the read lock, without waiting.
 
-        At once if no read holds the lock, else on a thread of its own once
-        the running read ends -- never under a read. Never blocks the loop,
-        nor awaits, so a cancel can't come between the decision and the
-        close.
+        At once if no read holds the lock, else off the loop once the
+        running read ends -- never under a read: on the loop's default
+        executor, which loop shutdown waits for (the future is returned),
+        or, called with no running loop, on a thread of its own (see
+        :func:`_off_loop`). Never blocks the loop, nor awaits, so a cancel
+        can't come between the decision and the close.
         """
         if self._read_lock.acquire(blocking=False):
             try:
                 index.close()
             finally:
                 self._read_lock.release()
-            return
-        threading.Thread(
-            target=_serialized,
-            args=(self._read_lock, index.close),
-            name="aiomobilitydatabase-index-close",
+            return None
+        return _off_loop(
+            partial(_serialized, self._read_lock, index.close),
+            "aiomobilitydatabase-index-close",
             daemon=True,
-        ).start()
+        )

@@ -196,7 +196,7 @@ def test_with_no_alert_held_no_board_is_read(with_trip_updates: bool) -> None:
         async def unbuilt(*_args: object, **_kwargs: object) -> object:
             raise AssertionError("the board's scope was built")
 
-        handle._board_scope = unbuilt  # type: ignore[method-assign]
+        handle._board_scopes = unbuilt  # type: ignore[method-assign]
         return [
             [a.id for a in await handle.get_alerts(stop_ids=stops, route_ids=routes)]
             for stops, routes in ((["S1"], None), (None, ["R1"]), (["S1"], ["R1"]))

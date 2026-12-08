@@ -40,10 +40,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   and an empty sequence matches nothing -- answered empty with no read and
   no request, never widened to "everything". It holds on the transit
   handle and on both catalog clients alike. On the handle, a board's
-  `stop_ids` and `get_routes_serving_stops()`' `stop_ids` are required
-  (`None` is a `TypeError`) and follow it, as a `TripQuery`'s stop sets
-  do; the optional filters are `route_ids` and `headsigns`,
-  `get_alerts()`' `stop_ids` and `route_ids`, and the GTFS-Flex methods'
+  `stop_ids` and the `stop_ids` of `get_routes_serving_stops()` and
+  `get_headsigns_serving_stops()` are required (`None` is a `TypeError`)
+  and follow it, as a `TripQuery`'s stop sets do; the optional filters are
+  `route_ids` and `headsigns`, `get_alerts()`' and an `AlertsQuery`'s
+  `stop_ids` and `route_ids`,
+  `get_headsigns_serving_stops()`' `route_ids`, and the GTFS-Flex methods'
   `route_ids`. On
   `MobilityDatabaseClient`, `get_gtfs_rt_feeds()`' `entity_types` and
   `search_feeds()`' `statuses`, `data_types`, `features`, `license_ids`
@@ -201,7 +203,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   its departure arrives and departs at that time. An origin→destination
   trip is offered only where the rider can board and alight, never from a
   call with no pickup or to one with no drop-off. Headsign filters and
-  `get_headsigns_serving()` use the headsign shown at the stop: its
+  `get_headsigns_serving()`/`get_headsigns_serving_stops()` use the
+  headsign shown at the stop: its
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
@@ -209,7 +212,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
   so its name doesn't change as the zone moves; a `parent_station` naming
-  no stop, or a stop that isn't a station, leaves the platform's name.
+  no stop, or a stop that isn't a station, leaves the name of the
+  station's first platform with a name in the dataset (by name, then
+  id), inside the zone or not, else the parent id, as does a parent
+  station with a blank `stop_name` (empty or whitespace only: a blank
+  name is no name, for a platform too).
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
   run of a frequency trip (an `exact_times` 1 repetition by its own start;
@@ -384,10 +391,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   every stop and route by id (the same records as `stops`/`routes`, in
   their order), read-only and built once per dataset: they swap with it on
   `refresh_static()`, so a map read before a refresh keeps describing the
-  old dataset. `await get_routes_serving_stops(stop_ids)` answers several
+  old dataset. `transit.stations_by_id` does the same for stations: every
+  `StationGroup` of the dataset (`group_stations` over every stop, by name
+  then id) with all its boarding stops. `stations_in` and `stations_near`
+  keep only a station's boarding stops inside the zone, under the same id
+  and name, so `transit.stations_by_id[station.id]` is the whole station
+  (its platforms just outside the circle included), with no scan of the
+  stops. `await get_routes_serving_stops(stop_ids)` answers several
   stops (a station's platforms) in one query: the routes with a scheduled
   call at any of them, each once, by id; an empty `stop_ids` is `[]` with
-  no read.
+  no read. `await get_headsigns_serving_stops(stop_ids, route_ids=...)`
+  does the same for headsigns: those shown at any of the stops, each once,
+  sorted, narrowed to `route_ids` when given (an empty one is `[]` with no
+  read).
 - **GTFS-Flex records**: `transit.flex_locations` (zones from
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop
@@ -419,19 +435,25 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
   record). `route_ids` follows the filter rule above (an empty one: `[]`).
+  `pickup=True` keeps the calls a rider may be picked up at (any
+  `pickup_type` but `NONE`; an unknown one counts as allowing it) and
+  `pickup=False` those forbidding a pickup; `drop_off` does the same by
+  `drop_off_type`; None, the default, filters nothing (anything but a
+  bool or None is a `TypeError`: `1` is no `True`).
   Schedule only, no network. Meant for circles of up to a few
   hundred kilometres that do not reach a pole, as `locations_in` measures
   zones on a plane (`stops_in`, which measures on the sphere, takes any
   circle, a pole's included).
 - **On-demand windows on dates, with booking**: `await
   get_on_demand_windows(zone, start=..., end=..., limit=...,
-  route_ids=...)` places each of those calls on every GTFS service date its
+  route_ids=..., pickup=..., drop_off=...)` places each of those calls on every GTFS service date its
   trip runs, as an `OnDemandWindow` (`window_start`/`window_end` instants,
   measured from noon minus 12 hours like every GTFS time), where the window
   overlaps `[start, end]` -- one under way at `start` counts. Same time
   rules as `get_scheduled_departures()`: open-ended by default, an
-  open-ended query needs a `limit`; sorted by window start; `route_ids` as
-  in `get_on_demand_services()`. A call whose
+  open-ended query needs a `limit`; sorted by window start; `route_ids`,
+  `pickup` and `drop_off` as in `get_on_demand_services()`, applied before
+  `limit`. A call whose
   window is unknown, ends before it starts, or ends past year 9999 once
   placed on a date (garbage) has no dated window.
   `pickup_booking`/`drop_off_booking` place the call's booking rules on the
@@ -509,6 +531,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   answer is `[]` and TripUpdates cost no request). A failing TripUpdates
   source is recorded and raises, or with `skip_failed_realtime` is left
   out, as in a query. Without either argument every alert is returned, as before.
+  `get_board_alerts([AlertsQuery(stop_ids=..., route_ids=...), ...])`
+  answers several boards at once, shaped like `get_arrivals()`: one list
+  per query, in order, each exactly what `get_alerts()` gives for the same
+  filters (`AlertsQuery()` is the whole feed's alerts, an empty filter
+  `[]`), from one fetch of the alerts sources and at most one of the
+  TripUpdates, every board read from one dataset. `get_alerts()` is its
+  one-board form, on the same code path.
 - **GBFS exposes what the documents carry**: the full station surface
   (`is_installed` alongside `is_renting`/`is_returning` — a station removed
   from the street is not "operational"; disabled counts, address, region,
@@ -540,7 +569,25 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   only after it's built, so lookups never see a half-built database, and it is
   safe to call while queries are in flight: the swap waits for in-flight reads
   to finish, and two overlapping refreshes run back to back rather than
-  double-building). A corrupt or unreadable cache is treated as a cache miss
+  double-building). `refresh_static(check_listing=True)` also asks
+  whether the feed is still listed and raises the lasting answers: a
+  public-catalog handle re-reads the export's listing first (as the
+  client's `public_catalog` holds it, revalidated once stale) and raises
+  `MobilityDatabaseNotFoundError` for a feed no longer listed,
+  `WrongFeedTypeError` for an id now listed as GBFS or GTFS Realtime, and
+  `StaticDataUnavailableError` for one listed without a hosted copy, each
+  before the hosted copy is asked; a copy listed at a new `urls.latest` is
+  revalidated there, from then on. An export that can't be read raises its
+  own passing error instead (`SourceConnectionError`,
+  `SourceAuthenticationError` or `PublicCatalogParseError`), and the
+  hosted copy isn't asked. The listing read is the client's public
+  catalog's, shared with its other callers, so a `close()` doesn't abort
+  an export download under way: it ends with its answer or the request
+  timeout, then the refresh returns False with nothing more sent. A catalog-API handle re-reads its
+  catalog record on every refresh anyway, and with the flag one without a
+  hosted dataset raises `StaticDataUnavailableError`, as opening it would.
+  A direct-URL handle has no listing: the flag changes nothing. Without
+  it (the default) a refresh only revalidates the dataset. A corrupt or unreadable cache is treated as a cache miss
   and rebuilt rather than raising: as a cached index is opened, SQLite checks
   every page (`PRAGMA quick_check`) and its schema is compared with the
   library's, so one damaged page anywhere is a miss. That check reads pages,
@@ -594,10 +641,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   on POSIX they keep reading the deleted index until closed or refreshed;
   on Windows deleting an open index fails and `purge_cache()` raises
   `PermissionError`, so close a feed's handles before purging it there.
-  One narrow window remains: when an open or refresh is cancelled just as
-  a worker hands back its index, that index is closed on a thread of its
-  own, outside the purge coordination, so a purge at that moment may run
-  before the close. On POSIX that is harmless (the purge deletes, the
+  A call cancelled just as a worker hands back what it made (an index, a
+  scratch directory) disposes of it on the loop's default executor before
+  it ends, so the cancelled call returns only once it is closed, and loop
+  shutdown (`asyncio.run`, an application's teardown) waits for it as for
+  the work; no thread of the library's own is left running. One narrow
+  window remains: that close runs outside the purge coordination, so a
+  purge at that moment may run before it. On POSIX that is harmless (the purge deletes, the
   close closes); on Windows that purge can raise `PermissionError`, as for
   any open handle. No filesystem call runs on the event loop.
 - **Pull, not push**: `TransitFeedHandle`/`GbfsFeedHandle` return snapshots on
@@ -639,7 +689,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `transit.close()` releases a handle's SQLite connection — call it when you
   are done with a handle; the client's `close()` does not do it for you.
   After `close()`, every query (each `get_*` method) raises
-  `sqlite3.ProgrammingError`, and `refresh_static()` and
+  `FeedClosedError` (still a `sqlite3.ProgrammingError`), and `refresh_static()` and
   `refresh_realtime()` return quietly (`False`, and `realtime_errors`). A
   query called on a closed handle raises at once, before any request or
   read; one already running raises at its next index read or realtime
@@ -648,14 +698,21 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   in-memory attributes and pickers (`stops`, `stops_in()` and the like)
   read no connection and keep answering. The close is safe with queries in
   flight, cancelled ones included: a read already running on a worker
-  thread finishes first.
+  thread finishes first, and the connection then closes on the loop's
+  default executor (on a thread of its own when `close()` is called with
+  no running loop).
 - **Realtime sources**: a handle fetches only *live* realtime feeds: those
   whose `status` is unset or `active` and that no redirect replaces (one
   naming a `target_id`), with a `producer_url` and entity types.
   Deprecated, inactive, development and future feeds, and redirected
   ones, are left out of `rt_feeds`, `realtime_errors` and every query. A
   status the library doesn't know reads as unset in the export, so such a
-  feed counts as live. Liveness is decided when the handle is built:
+  feed counts as live. `is_live(feed)` is that rule, public, for any
+  catalog or export feed record (`Feed` and `BasicFeed` from
+  `get_feeds()`/`get_feed()`, `GtfsFeed`, `GtfsRtFeed`, `GbfsFeed`,
+  `SearchFeedItemResult` and the `Public*` records; a GBFS record or a
+  `BasicFeed` has no status, so only a redirect counts), without a handle or the `feeds`
+  extra. Liveness is decided when the handle is built:
   `refresh_static()` doesn't re-read the siblings, so make a new handle to
   follow the catalog. `transit.realtime_layers` is the set of layers the
   handle can fetch at all (a layer outside it is always schedule only);

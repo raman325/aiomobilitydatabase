@@ -15,7 +15,9 @@ from aiohttp import web
 
 from aiomobilitydatabase import Circle, EntityType
 from aiomobilitydatabase.feeds import (
+    AlertsQuery,
     ArrivalsQuery,
+    FeedClosedError,
     MobilityFeedsClient,
     SourceConnectionError,
     TripQuery,
@@ -471,7 +473,7 @@ async def test_a_query_sharing_a_fetch_a_close_stopped_raises_as_a_closed_handle
         async with asyncio.timeout(10):
             await asyncio.gather(first, return_exceptions=True)
             await refresh  # raises nothing
-            with pytest.raises(sqlite3.ProgrammingError):
+            with pytest.raises(FeedClosedError):
                 await joined
         assert _paths(mock_api, VP_PATH) == 1  # the first query's only
 
@@ -537,6 +539,10 @@ QUERIES: dict[str, Callable[[TransitFeedHandle], Awaitable[object]]] = {
     "get_vehicles": lambda handle: handle.get_vehicles(),
     "get_alerts": lambda handle: handle.get_alerts(),
     "get_alerts on a board": lambda handle: handle.get_alerts(stop_ids=["S1"]),
+    "get_board_alerts": lambda handle: handle.get_board_alerts(
+        [AlertsQuery(), AlertsQuery(["S1"])]
+    ),
+    "get_board_alerts of nothing": lambda handle: handle.get_board_alerts([]),
     # Schedule only, and answered without a read: still the closed handle's.
     "get_scheduled_departures": lambda handle: handle.get_scheduled_departures(
         [], **WINDOW
@@ -551,6 +557,9 @@ QUERIES: dict[str, Callable[[TransitFeedHandle], Awaitable[object]]] = {
     "get_routes_serving": lambda handle: handle.get_routes_serving("S1"),
     "get_routes_serving_stops": lambda handle: handle.get_routes_serving_stops([]),
     "get_headsigns_serving": lambda handle: handle.get_headsigns_serving("S1"),
+    "get_headsigns_serving_stops": lambda handle: handle.get_headsigns_serving_stops(
+        []
+    ),
 }
 
 
@@ -592,9 +601,11 @@ async def test_a_query_on_a_closed_handle_raises_before_any_request(
         sent = len(mock_api.requests)
         handle.close()
         with pytest.raises(
-            sqlite3.ProgrammingError, match="Cannot operate on a closed database"
-        ):
+            FeedClosedError, match="Cannot operate on a closed database"
+        ) as closed:
             await query(handle)
+        # Still the sqlite3 error 0.10.0 raised, for callers catching that.
+        assert isinstance(closed.value, sqlite3.ProgrammingError)
         assert len(mock_api.requests) == sent
 
 
@@ -655,6 +666,6 @@ async def test_a_close_while_a_query_s_fetch_waits_stops_it_for_a_refresh_too(
         async with asyncio.timeout(10):
             await asyncio.gather(first, return_exceptions=True)
             await refresh  # raises nothing
-            with pytest.raises(sqlite3.ProgrammingError):
+            with pytest.raises(FeedClosedError):
                 await leader
         assert _paths(mock_api, VP_PATH) == 1  # the first query's only

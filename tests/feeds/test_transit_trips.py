@@ -1,12 +1,11 @@
 """Tests for TransitFeedHandle.get_upcoming_trips: schedule + RT overlay."""
 
-import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
 
-from aiomobilitydatabase.feeds import TripQuery
+from aiomobilitydatabase.feeds import FeedClosedError, TripQuery
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.models import (
     ArrivalsQuery,
@@ -575,5 +574,5 @@ async def test_a_closed_handle_refuses_trip_queries_matching_nothing(
     _mock_catalog(mock_api, rt=True)
     handle = await feeds_client.get_transit_feed("mdb-100")
     handle.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(FeedClosedError):
         await handle.get_upcoming_trips(_NOTHING_QUERIES, start=NOW)

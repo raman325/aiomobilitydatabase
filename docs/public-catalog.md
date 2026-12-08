@@ -32,7 +32,12 @@ one's `authentication_type` says. The schedule is the catalog's hosted copy
 of the latest dataset (the export's `urls.latest`). The export records no
 dataset ids, so the dataset is identified as for a direct URL (a strong
 ETag, else a sha256), cached under the catalog feed id, and
-`static_dataset` is `None`.
+`static_dataset` is `None`. `refresh_static()` revalidates that hosted
+copy alone; `refresh_static(check_listing=True)` re-reads the export's
+listing first, raising `MobilityDatabaseNotFoundError`,
+`WrongFeedTypeError` or `StaticDataUnavailableError` when the feed is no
+longer listed, is listed as another kind of feed, or has no hosted copy,
+and following a hosted copy listed at a new `urls.latest`.
 
 `get_gtfs_feeds_in(zone)` and `get_gbfs_feeds_in(zone)` return the feeds
 whose bounding box meets a `Circle`, nearest first, then by id: the catalog
@@ -41,8 +46,8 @@ testing the export's boxes the same way, so both give the same answer for
 the same data, except where the differences below apply (unpublished GBFS
 systems; boxes of zero width or height). A feed without a bounding box is
 in no zone. As
-`get_gbfs_feeds`, `get_gbfs_feeds_in` raises `FeedParseError` when the
-export carries no GBFS feeds at all.
+`get_gbfs_feeds`, `get_gbfs_feeds_in` raises `PublicCatalogParseError` when
+the export carries no GBFS feeds at all.
 
 `get_gtfs_feed_gtfs_rt_feeds(feed_id)` lists the realtime feeds whose
 `feed_references` name a GTFS feed, in the export's row order, each once:
@@ -120,9 +125,11 @@ which `get_gtfs_rt_feed` still returns.
 
 Errors are [the feeds layer's](errors.md): `SourceConnectionError` (with `.status`) when
 the export can't be fetched, `SourceAuthenticationError` when its host
-refuses the request (401/403), `FeedParseError` when it is no export -- or
-carries no GBFS feeds at all, for a GBFS lookup (until mobility-feed-api's
-GBFS export is deployed), since then no answer would be true. An id no feed
+refuses the request (401/403), `PublicCatalogParseError` (a
+`FeedParseError`) when it is no export, when it was released while being
+read, or when it carries no GBFS feeds at all, for a GBFS lookup (until
+mobility-feed-api's GBFS export is deployed), since then no answer would be
+true. An id no feed
 of the asked type has is `MobilityDatabaseNotFoundError`. `get_transit_feed`
 also raises `WrongFeedTypeError` (a `ValueError`) for a GBFS id, and `StaticDataUnavailableError` when
 the static feed has no hosted dataset (no `latest_url`) or a realtime feed references none, or

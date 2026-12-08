@@ -5666,11 +5666,19 @@ def test_build_progress_fraction_saturates_beyond_float_precision() -> None:
 # --- station grouping properties (transit.group_stations) --------------------
 
 # Names drawn from a small pool with deliberate collisions, exact and by
-# case (plus None), so same-named parentless stops -- which must stay apart --
-# turn up on most examples.
+# case (plus None, the empty name and a blank one), so same-named parentless stops --
+# which must stay apart -- turn up on most examples.
 _GROUP_NAMES = (
     st.sampled_from(
-        ["Metro Center", "metro center", "METRO CENTER", "Union Sq", "union sq"]
+        [
+            "Metro Center",
+            "metro center",
+            "METRO CENTER",
+            "Union Sq",
+            "union sq",
+            "",
+            " ",
+        ]
     )
     | st.none()
 )
@@ -5708,7 +5716,9 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
     unknown type and station records themselves in none, the parent
     station's name wins over member names, and the output is sorted by name
     then id. Oracle restated from the drawn values: group key = parent
-    station id, else the stop's own id -- names never group stops.
+    station id, else the stop's own id -- names never group stops; group
+    name = the parent station's name, else the first member with a name,
+    else the key (a blank name is none).
     """
     stations = [
         _mk_stop(
@@ -5750,20 +5760,27 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
     groups = group_stations(ordered)
     # Independent oracle from the drawn stops, in the same input order.
     station_names = {station.id: station.name for station in stations}
-    expected: dict[str, tuple[str, list[str]]] = {}
+    members: dict[str, list[Stop]] = {}
     for stop in ordered:
-        if stop.location_type is not StopLocationType.STOP:
-            continue
-        if stop.parent_station:
-            key = stop.parent_station
-            name = station_names.get(stop.parent_station) or stop.name or key
-        else:
-            key = stop.id
-            name = stop.name or stop.id
-        if key in expected:
-            expected[key][1].append(stop.id)
-        else:
-            expected[key] = (name, [stop.id])
+        if stop.location_type is StopLocationType.STOP:
+            members.setdefault(stop.parent_station or stop.id, []).append(stop)
+    expected = {
+        key: (
+            next(
+                (
+                    name
+                    for name in (
+                        station_names.get(key),
+                        *(stop.name for stop in stops),
+                    )
+                    if name and name.strip()
+                ),
+                key,
+            ),
+            [stop.id for stop in stops],
+        )
+        for key, stops in members.items()
+    }
     assert {g.id: (g.name, list(g.stop_ids)) for g in groups} == expected
     assert [(g.name, g.id) for g in groups] == sorted((g.name, g.id) for g in groups)
     # Partition: every boarding stop in exactly one group; nothing else in any.

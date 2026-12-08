@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from ..exceptions import MobilityDatabaseError
 
 
@@ -44,7 +46,8 @@ class SourceAuthenticationError(MobilityFeedsError):
     the caller's credentials: the ``api_key``, any of the ``headers`` given
     (the library can't tell which of them are credentials), or credentials
     in a URL the caller passed (a ``get_transit_feed_from_urls`` URL, a
-    GBFS discovery URL, ``public_catalog_url``) -- not in one taken from
+    GBFS discovery URL -- also where they are carried to a file at its
+    origin -- ``public_catalog_url``) -- not in one taken from
     the catalog or a producer's data, nor a key in a URL's query, which
     can't be told from any other parameter. False when there were none,
     or a redirect left them behind (a
@@ -82,6 +85,19 @@ class FeedParseError(MobilityFeedsError):
         self.url = url
 
 
+class PublicCatalogParseError(FeedParseError):
+    """The public catalog export couldn't answer: it was unreadable.
+
+    Raised by :class:`~.public_catalog.PublicCatalog` lookups (and the
+    client's ``public_catalog`` factories) when the export fetched is no
+    export, when it was released while being read (a race with its
+    expiry, three times over), and, for a GBFS lookup, when it carries no
+    GBFS feeds at all. ``url`` is the export's. It passes: nothing about
+    the feed asked for is wrong, and MobilityData republishes the export,
+    so a later attempt can succeed. Still a :class:`FeedParseError`.
+    """
+
+
 class StaticDataUnavailableError(MobilityFeedsError):
     """The feed has no usable hosted static dataset.
 
@@ -108,4 +124,15 @@ class WrongFeedTypeError(MobilityFeedsError, ValueError):
 
     A GBFS id given to a transit factory, for instance. Still a
     ``ValueError``, which it was before it had a type of its own.
+    """
+
+
+class FeedClosedError(MobilityFeedsError, sqlite3.ProgrammingError):
+    """A query was made on a transit handle after ``close()``.
+
+    Raised by every query (each ``get_*`` method of
+    ``TransitFeedHandle``) once the handle is closed: on entry, before any
+    request or read, or at the next index read or realtime request of one
+    already running. Still a ``sqlite3.ProgrammingError``, which is what
+    it was before it had a type of its own, with the same message.
     """

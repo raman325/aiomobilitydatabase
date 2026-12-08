@@ -9,12 +9,15 @@ without it raises an ``ImportError`` naming the extra.
 from typing import TYPE_CHECKING, Any
 
 from . import _extra
-from ._realtime_sources import takes_api_key
+from ._realtime_sources import is_live, takes_api_key
+from ._stations import group_stations
 from ._urls import feed_url_problem
 from .client import MobilityFeedsClient
 from .exceptions import (
+    FeedClosedError,
     FeedParseError,
     MobilityFeedsError,
+    PublicCatalogParseError,
     SourceAuthenticationError,
     SourceConnectionError,
     StaticDataInterruptedError,
@@ -29,6 +32,7 @@ from .models import (
     AlertEffect,
     AlertImage,
     AlertSeverity,
+    AlertsQuery,
     ArrivalsQuery,
     BikesAllowed,
     BookingRule,
@@ -95,6 +99,7 @@ __all__ = [
     "AlertEffect",
     "AlertImage",
     "AlertSeverity",
+    "AlertsQuery",
     "ArrivalsQuery",
     "BikesAllowed",
     "BookingRule",
@@ -104,6 +109,7 @@ __all__ = [
     "Circle",
     "CongestionLevel",
     "EntitySelector",
+    "FeedClosedError",
     "FeedInfo",
     "FeedParseError",
     "FlexLocation",
@@ -128,6 +134,7 @@ __all__ = [
     "OnDemandWindow",
     "PickupDropOffType",
     "PublicCatalog",
+    "PublicCatalogParseError",
     "PublicGbfsFeed",
     "PublicGtfsFeed",
     "PublicGtfsRtFeed",
@@ -153,6 +160,8 @@ __all__ = [
     "WrongFeedTypeError",
     "feed_url_problem",
     "great_circle_m",
+    "group_stations",
     "in_circle",
+    "is_live",
     "takes_api_key",
 ]

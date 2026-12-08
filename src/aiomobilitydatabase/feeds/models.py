@@ -326,7 +326,8 @@ class NearbyStation:
     """A station near a point: its nearest boarding stop and how far it is.
 
     ``station`` is the group :meth:`TransitFeedHandle.stations_in` returns
-    for the same zone (its ``stop_ids`` are the boarding stops inside it).
+    for the same zone (its ``stop_ids`` are the boarding stops inside it;
+    the whole station is ``TransitFeedHandle.stations_by_id[station.id]``).
     ``stop_id`` is the one of them nearest the zone's centre (ties by stop
     id); ``distance_m`` its great-circle distance from the centre, in
     meters, as :func:`great_circle_m` measures it (never past the radius).
@@ -424,6 +425,31 @@ class ArrivalsQuery:
         # A negative limit would slice rows off the END of the board.
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit must be non-negative, got {self.limit}")
+
+
+@dataclass(frozen=True)
+class AlertsQuery:
+    """One board inside a :meth:`TransitFeedHandle.get_board_alerts` batch.
+
+    ``stop_ids`` and ``route_ids`` describe the board as
+    :meth:`TransitFeedHandle.get_alerts` takes them: ``None``, their
+    default, is no filter, and an empty sequence matches nothing (the
+    board's alerts are ``[]``, by the library's one rule for id filters).
+    ``AlertsQuery()`` asks for every alert of the feed. A bare string is a
+    ``TypeError``.
+    """
+
+    stop_ids: Sequence[str] | None = None
+    route_ids: Sequence[str] | None = None
+
+    def __post_init__(self) -> None:
+        """Validate, then copy each id sequence into a tuple (see ArrivalsQuery)."""
+        for name in ("stop_ids", "route_ids"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise TypeError(f"{name} must be a sequence of ids, not a str")
+            if value is not None:
+                object.__setattr__(self, name, tuple(value))
 
 
 @dataclass(frozen=True)
