@@ -2178,6 +2178,19 @@ def _utc_window(
     return utc_start, utc_end
 
 
+def _require_flags(**flags: object) -> None:
+    """Refuse a filter flag that is neither a bool nor None (``TypeError``).
+
+    ``1`` is no ``True``, nor ``0`` ``False``: read by identity, either
+    would silently filter out every call.
+    """
+    for name, value in flags.items():
+        if value is not None and not isinstance(value, bool):
+            raise TypeError(
+                f"{name} must be a bool or None, not {type(value).__name__}"
+            )
+
+
 def _passes(kind: PickupDropOffType | None, wanted: bool | None) -> bool:
     """Whether a call's ``pickup_type``/``drop_off_type`` passes a filter.
 
@@ -6058,11 +6071,12 @@ class TransitFeedHandle:
         ``pickup_type`` but ``NONE``, an unknown one (None) counting as
         allowing it -- and False those forbidding a pickup; ``drop_off``
         does the same by ``drop_off_type``. None, their default, filters
-        nothing.
+        nothing; any value but a bool or None is a ``TypeError``.
         """
         self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        _require_flags(pickup=pickup, drop_off=drop_off)
         if route_ids is not None and not route_ids:
             return []  # no route asked for: no call, and no read
         async with self._guard.reader():
@@ -6174,6 +6188,7 @@ class TransitFeedHandle:
         self._require_open()
         if isinstance(route_ids, str):
             raise TypeError("route_ids must be a sequence of ids, not a str")
+        _require_flags(pickup=pickup, drop_off=drop_off)
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
         _require_bound(end, [limit])

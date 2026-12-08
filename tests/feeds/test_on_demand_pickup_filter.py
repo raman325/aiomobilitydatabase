@@ -121,3 +121,24 @@ def test_the_filter_comes_before_the_limit(index: partial[object]) -> None:
     for filters, trip in (({"pickup": False}, "B"), ({"drop_off": True}, "B")):
         windows = _windows(index, _AT_Z, start=_JULY_30, limit=1, **filters)  # type: ignore[arg-type]
         assert [window.service.trip_id for window in windows] == [trip]
+
+
+@pytest.mark.parametrize("value", [1, 0, "yes", "", 1.0], ids=repr)
+@pytest.mark.parametrize("name", ["pickup", "drop_off"])
+@pytest.mark.parametrize("method", ["get_on_demand_services", "get_on_demand_windows"])
+def test_a_filter_neither_bool_nor_none_is_refused(
+    index: partial[object], method: str, name: str, value: object
+) -> None:
+    """Not read as true or false: 1 is no True, and 0 no False."""
+
+    window = {"start": _JULY_30, "limit": 1} if method.endswith("windows") else {}
+
+    async def body(handle: object) -> object:
+        with pytest.raises(
+            TypeError,
+            match=rf"^{name} must be a bool or None, not {type(value).__name__}$",
+        ):
+            await getattr(handle, method)(_AT_Z, **window, **{name: value})
+        return None
+
+    _run(index(), body)  # type: ignore[arg-type]

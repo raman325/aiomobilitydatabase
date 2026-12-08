@@ -436,7 +436,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `pickup=True` keeps the calls a rider may be picked up at (any
   `pickup_type` but `NONE`; an unknown one counts as allowing it) and
   `pickup=False` those forbidding a pickup; `drop_off` does the same by
-  `drop_off_type`; None, the default, filters nothing.
+  `drop_off_type`; None, the default, filters nothing (anything but a
+  bool or None is a `TypeError`: `1` is no `True`).
   Schedule only, no network. Meant for circles of up to a few
   hundred kilometres that do not reach a pole, as `locations_in` measures
   zones on a plane (`stops_in`, which measures on the sphere, takes any
