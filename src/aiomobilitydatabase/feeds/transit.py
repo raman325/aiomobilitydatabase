@@ -6150,6 +6150,36 @@ class TransitFeedHandle:
                 self._index.headsigns_serving, stop_id, route_id
             )
 
+    async def get_headsigns_serving_stops(
+        self, stop_ids: Sequence[str], *, route_ids: Sequence[str] | None = None
+    ) -> list[str]:
+        """Distinct headsigns shown at any of the stops, sorted, each once.
+
+        One read for a board's whole stop set where
+        :meth:`get_headsigns_serving` takes one stop: the headsign shown at
+        the stop -- the stop_time's ``stop_headsign``, else its trip's
+        ``trip_headsign`` -- the value the headsign filters match. Narrowed
+        to ``route_ids`` when given. The filter rule: an empty ``stop_ids``
+        or ``route_ids`` matches nothing, ``[]`` with no read; None for
+        ``route_ids`` is every route; a bare string for either, or None
+        for ``stop_ids``, is a ``TypeError``.
+        """
+        self._require_open()
+        if isinstance(stop_ids, str):
+            raise TypeError("stop_ids must be a sequence of ids, not a str")
+        if stop_ids is None:
+            raise TypeError("stop_ids must be a sequence of ids, not None")
+        if isinstance(route_ids, str):
+            raise TypeError("route_ids must be a sequence of ids, not a str")
+        wanted = tuple(dict.fromkeys(stop_ids))
+        routes = None if route_ids is None else tuple(dict.fromkeys(route_ids))
+        if not wanted or routes == ():
+            return []
+        async with self._guard.reader():
+            return await self._index_read(
+                self._index.headsigns_serving_stops, wanted, routes
+            )
+
     def close(self) -> None:
         """Release the SQLite connection.
 

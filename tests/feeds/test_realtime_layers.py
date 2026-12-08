@@ -552,6 +552,9 @@ QUERIES: dict[str, Callable[[TransitFeedHandle], Awaitable[object]]] = {
     "get_routes_serving": lambda handle: handle.get_routes_serving("S1"),
     "get_routes_serving_stops": lambda handle: handle.get_routes_serving_stops([]),
     "get_headsigns_serving": lambda handle: handle.get_headsigns_serving("S1"),
+    "get_headsigns_serving_stops": lambda handle: handle.get_headsigns_serving_stops(
+        []
+    ),
 }
 
 

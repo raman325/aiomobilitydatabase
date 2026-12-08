@@ -40,10 +40,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   and an empty sequence matches nothing -- answered empty with no read and
   no request, never widened to "everything". It holds on the transit
   handle and on both catalog clients alike. On the handle, a board's
-  `stop_ids` and `get_routes_serving_stops()`' `stop_ids` are required
-  (`None` is a `TypeError`) and follow it, as a `TripQuery`'s stop sets
-  do; the optional filters are `route_ids` and `headsigns`,
-  `get_alerts()`' `stop_ids` and `route_ids`, and the GTFS-Flex methods'
+  `stop_ids` and the `stop_ids` of `get_routes_serving_stops()` and
+  `get_headsigns_serving_stops()` are required (`None` is a `TypeError`)
+  and follow it, as a `TripQuery`'s stop sets do; the optional filters are
+  `route_ids` and `headsigns`, `get_alerts()`' `stop_ids` and `route_ids`,
+  `get_headsigns_serving_stops()`' `route_ids`, and the GTFS-Flex methods'
   `route_ids`. On
   `MobilityDatabaseClient`, `get_gtfs_rt_feeds()`' `entity_types` and
   `search_feeds()`' `statuses`, `data_types`, `features`, `license_ids`
@@ -201,7 +202,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   its departure arrives and departs at that time. An origin→destination
   trip is offered only where the rider can board and alight, never from a
   call with no pickup or to one with no drop-off. Headsign filters and
-  `get_headsigns_serving()` use the headsign shown at the stop: its
+  `get_headsigns_serving()`/`get_headsigns_serving_stops()` use the
+  headsign shown at the stop: its
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
@@ -395,7 +397,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   stops. `await get_routes_serving_stops(stop_ids)` answers several
   stops (a station's platforms) in one query: the routes with a scheduled
   call at any of them, each once, by id; an empty `stop_ids` is `[]` with
-  no read.
+  no read. `await get_headsigns_serving_stops(stop_ids, route_ids=...)`
+  does the same for headsigns: those shown at any of the stops, each once,
+  sorted, narrowed to `route_ids` when given (an empty one is `[]` with no
+  read).
 - **GTFS-Flex records**: `transit.flex_locations` (zones from
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop

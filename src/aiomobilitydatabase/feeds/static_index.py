@@ -3631,6 +3631,28 @@ class StaticIndex:
         sql += " ORDER BY 1"
         return [row[0] for row in self._query(sql, params)]
 
+    def headsigns_serving_stops(
+        self, stop_ids: Sequence[str], route_ids: Sequence[str] | None = None
+    ) -> list[str]:
+        """Distinct headsigns shown at any of the stops, sorted.
+
+        The headsign of :meth:`headsigns_serving` (the stop_time's
+        stop_headsign, else its trip's), narrowed to the routes in
+        ``route_ids`` when given.
+        """
+        sql = (
+            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign FROM stop_times st "
+            "JOIN trips t ON t.id = st.trip_id "
+            f"WHERE st.stop_id IN {_IDS} AND {_HEADSIGN_SQL} IS NOT NULL"
+        )
+        params = [_ids(stop_ids)]
+        if route_ids is not None:
+            sql += f" AND t.route_id IN {_IDS}"
+            params.append(_ids(route_ids))
+        rows = self._select(sql, params)
+        # Slices of a long id list each answer DISTINCT on their own.
+        return sorted({headsign for (headsign,) in rows})
+
     def active_service_ids(self, service_date: date) -> set[str]:
         """Service IDs active on the given local service date."""
         datestr = _gtfs_date(service_date)

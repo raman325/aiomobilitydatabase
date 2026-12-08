@@ -616,6 +616,11 @@ async def test_in_flight_query_blocks_index_swap(
             lambda handle: handle.get_headsigns_serving("S1"),
             id="get_headsigns_serving",
         ),
+        pytest.param(
+            "headsigns_serving_stops",
+            lambda handle: handle.get_headsigns_serving_stops(["S1"]),
+            id="get_headsigns_serving_stops",
+        ),
     ],
 )
 async def test_every_query_method_holds_the_guard(
