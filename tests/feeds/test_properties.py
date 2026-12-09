@@ -874,7 +874,7 @@ def test_localized_is_total(value: object) -> None:
 def test_localized_prefers_en_else_first(
     entries: list[dict], en_entry: dict, include_en: bool
 ) -> None:
-    """The preferred language's usable text (a non-empty string), else the
+    """The preferred language's usable text (a non-blank string), else the
     first usable entry's; an entry without one is skipped, never shown as
     "None"."""
     payload = list(entries)
@@ -883,7 +883,7 @@ def test_localized_prefers_en_else_first(
 
     def usable(entry: dict) -> str | None:
         text = entry.get("text")
-        return text if isinstance(text, str) and text else None
+        return text if isinstance(text, str) and text.strip() else None
 
     expected = (usable(en_entry) if include_en else None) or next(
         (text for entry in payload if (text := usable(entry))), None

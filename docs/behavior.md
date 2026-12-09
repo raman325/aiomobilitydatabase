@@ -546,7 +546,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   a zone places it at its station), and a
   `GbfsSystemInfo` with the operator's contact, licensing, and terms URLs.
   A flag (`is_renting`, `is_installed`, ...) is JSON `true`/`false`, or
-  `1`/`0`; any other value is `None` (unknown), never `True`.
+  `1`/`0`; any other value is `None` (unknown), never `True`. Text
+  (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
+  it, but blank text (empty or whitespace only) is `None`, as a blank
+  GTFS stop name is no name; a blank localized entry gives way to the
+  next usable one.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is

@@ -147,7 +147,7 @@ def _localized(value: Any) -> str | None:
 
     Also the 3.0 localized URL fields (``terms_url``, ``alerts[].url``):
     a Localized URL has the same ``{text, language}`` shape. Text is a
-    non-empty string or nothing -- ``str()`` would show a missing text as
+    non-blank string or nothing -- ``str()`` would show a missing text as
     ``"None"`` and ``false`` as ``"False"`` -- in either version. The
     preferred language's usable text wins, else the first usable entry's.
     """
@@ -194,13 +194,13 @@ def _rental_uris(value: Any) -> Mapping[str, str] | None:
 
     Identical shape in 2.x and 3.x (``android``/``ios``/``web`` keys on
     station_information rows and free_bike_status/vehicle_status rows).
-    Keys are kept as provided; non-string URI values are dropped rather
-    than coerced, and anything that isn't a non-empty object (absent,
-    null, wrong type, or nothing string-valued left) is None.
+    Keys are kept as provided; non-string and blank URI values are dropped
+    rather than coerced, and anything that isn't a non-empty object
+    (absent, null, wrong type, or no usable URI left) is None.
     """
     if not isinstance(value, dict):
         return None
-    uris = {str(key): uri for key, uri in value.items() if isinstance(uri, str)}
+    uris = {str(key): uri for key, uri in value.items() if _plain_text(uri) is not None}
     return FrozenDict(uris) if uris else None
 
 
@@ -317,8 +317,13 @@ def _languages(data: Mapping[str, Any]) -> list[str]:
 
 
 def _plain_text(value: Any) -> str | None:
-    """Return a verbatim string cell; empty or non-string degrades to None."""
-    return value if isinstance(value, str) and value else None
+    """Return a verbatim string cell; blank or non-string degrades to None.
+
+    Blank is empty or whitespace only: a name, address or URL of nothing
+    but spaces is no text (as a blank GTFS stop name is no name). Text
+    with content is kept as the feed gives it, spacing included.
+    """
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _count(value: Any) -> int | None:
