@@ -14,6 +14,8 @@ from aiomobilitydatabase.feeds.gbfs import (
     _document_lifetime,
     _iso_date,
     _localized,
+    _plain_text,
+    _rental_uris,
     _reported_at,
     _ttl_seconds,
     _version_key,
@@ -644,3 +646,64 @@ async def test_file_names_of_a_catalog_handle_without_endpoints_are_none(
     )
     handle = await feeds_client.get_gbfs_feed("gbfs-300")
     assert await handle.get_file_names() == frozenset()
+
+
+# -- Blank text is no text --------------------------------------------------------
+
+
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\u00a0", "\u3000"])
+def test_blank_text_is_none(blank: str) -> None:
+    """Empty or whitespace-only text -- a 2.x string or a 3.0 localized
+    entry -- is no text, as a blank GTFS stop name is no name."""
+    assert _plain_text(blank) is None
+    assert _localized(blank) is None
+    assert _localized([{"text": blank, "language": "en"}]) is None
+
+
+def test_text_with_content_is_kept_verbatim() -> None:
+    """Only a blank value is dropped: text with content keeps its spacing."""
+    assert _plain_text(" Dock A ") == " Dock A "
+    assert _localized([{"text": " Vélos", "language": "fr"}]) == " Vélos"
+
+
+def test_a_blank_preferred_entry_gives_way_to_a_usable_one() -> None:
+    """A blank text in the preferred language is skipped like a missing
+    one, so another language's usable text is shown instead of nothing."""
+    names = [{"text": "Vélos", "language": "fr"}, {"text": " ", "language": "en"}]
+    assert _localized(names) == "Vélos"
+
+
+def test_a_blank_rental_uri_is_dropped() -> None:
+    """A blank URI links nowhere: it is dropped like a non-string one."""
+    assert _rental_uris({"web": " ", "ios": ""}) is None
+    assert _rental_uris({"web": " ", "android": "app://x"}) == {"android": "app://x"}
+
+
+async def test_blank_station_text_reads_as_none(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """End to end: a station's blank name and address read as None."""
+    feeds = [
+        {"name": "station_information", "url": mock_api.url("/gbfs/si.json")},
+        {"name": "station_status", "url": mock_api.url("/gbfs/ss.json")},
+    ]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"en": {"feeds": feeds}}))
+    station = {
+        "station_id": "s1",
+        "name": " ",
+        "short_name": "",
+        "address": "  ",
+        "cross_street": "\t",
+        "post_code": " ",
+        "lat": 38.9,
+        "lon": -77.0,
+    }
+    mock_api.get("/gbfs/si.json", payload=_doc({"stations": [station]}))
+    mock_api.get("/gbfs/ss.json", payload=_doc({"stations": []}))
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    [read] = await handle.get_stations()
+    assert read.name is None
+    assert read.short_name is None
+    assert read.address is None
+    assert read.cross_street is None
+    assert read.post_code is None
