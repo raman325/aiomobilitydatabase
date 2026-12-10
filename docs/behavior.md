@@ -791,7 +791,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `get_on_demand_windows`), no GBFS station or vehicle, and no box -- and
   a point with a coordinate that isn't finite is in no zone, however
   large; `great_circle_m` gives NaN for it. A GTFS-RT vehicle or GBFS
-  station or vehicle with such a coordinate has no position.
+  station or vehicle with such a coordinate has no position (both
+  coordinates `None`) but keeps its other readings: a GTFS-RT vehicle's
+  `bearing`, `speed` and `odometer` are each `None` only when unset or
+  not finite themselves.
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's
   `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,

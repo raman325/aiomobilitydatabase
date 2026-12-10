@@ -757,9 +757,11 @@ def vehicles_from_message(
             continue
         vehicle = entity.vehicle
         # Position is optional: a vehicle may say only which trip and stop.
-        # One with a coordinate that isn't finite (a float field can carry
-        # NaN or infinity) is no position, as GBFS's is: no place to show or
-        # to test against a zone, so the whole Position is left unread.
+        # A coordinate that isn't finite (a float field can carry NaN or
+        # infinity) makes no position, as in GBFS: no place to show or to
+        # test against a zone. Bearing, speed and odometer are read alone:
+        # the spec doesn't tie them to the fix (speed is measured, bearing
+        # may point at the next stop, odometer is the vehicle's reading).
         positioned = (
             vehicle.HasField("position")
             and math.isfinite(vehicle.position.latitude)
@@ -810,8 +812,8 @@ def vehicles_from_message(
                 label=vehicle.vehicle.label or None,
                 latitude=vehicle.position.latitude if positioned else None,
                 longitude=vehicle.position.longitude if positioned else None,
-                bearing=_measure(vehicle.position, "bearing") if positioned else None,
-                speed=_measure(vehicle.position, "speed") if positioned else None,
+                bearing=_measure(vehicle.position, "bearing"),
+                speed=_measure(vehicle.position, "speed"),
                 route_id=route_id,
                 route=routes_by_id.get(route_id) if route_id else None,
                 trip_id=vehicle.trip.trip_id or None,
@@ -821,9 +823,7 @@ def vehicles_from_message(
                 occupancy_percentage=_occupancy_percentage(vehicle),
                 carriages=_carriages(vehicle),
                 wheelchair_accessible=_rt_wheelchair(vehicle.vehicle),
-                odometer=(
-                    _measure(vehicle.position, "odometer") if positioned else None
-                ),
+                odometer=_measure(vehicle.position, "odometer"),
                 # Unset, 0 and unrepresentable all read as no timestamp.
                 timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
                 current_status=current_status,

@@ -100,7 +100,8 @@ def _holds_nothing(zone: Circle) -> bool:
     globe; -0.0 is zero). Such a zone holds no point and meets no box or
     polygon, whatever they are: every zone test answers so from this one
     rule, before any comparison or trigonometry -- :func:`in_circle`,
-    :meth:`Circle.bounding_boxes`, ``PointGrid.candidates`` and
+    :meth:`Circle.bounding_boxes` (and so :func:`feeds_in`),
+    :func:`distance_to_box_m`, ``PointGrid.candidates`` and
     ``polygon_overlaps_circle``. (A zone may still hold no point of the
     globe, centred off it by more than its radius; that is geometry, which
     each test works out for itself.)
@@ -330,10 +331,13 @@ def distance_to_box_m(zone: Circle, box: BoundingBox | None) -> float | None:
     The great-circle distance (:func:`great_circle_m`) to the box's nearest
     point: 0 when the centre is inside it or on its edge. None for no box:
     none at all, a bound missing or not finite, or a minimum above its
-    maximum.
+    maximum; and None for a zone whose values describe no circle
+    (:func:`_holds_nothing`): no zone to measure from.
     """
     found = _box_of(box)
-    return None if found is None else _distance_m(zone.latitude, zone.longitude, found)
+    if found is None or _holds_nothing(zone):
+        return None
+    return _distance_m(zone.latitude, zone.longitude, found)
 
 
 def _meet(a: _Box, b: _Box) -> bool:

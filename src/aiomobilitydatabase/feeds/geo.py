@@ -108,17 +108,18 @@ class PointGrid:
 
         ``[]`` for a zone whose values describe no circle (a centre that
         isn't finite, a radius NaN or negative): it holds nothing, so there
-        is nothing to scan. None (scan every point) when the zone holds a pole (its box
-        spans every longitude), its radius is infinite, or it covers more
-        cells than hold a point -- reading every point is then no slower. The
-        centre's longitude is brought exactly into [-180, 180] first, as
-        each point's is (see :func:`_wrapped_longitude`): far past 180 a
-        float can't resolve the box's metre of padding, and the box would
-        shrink to the centre's column. The padded box encloses the circle by
-        a metre or more; it is still widened by a cell on each side, so the
-        rounding of the division that turns a longitude or latitude into its
-        cell never decides, at a cell's edge, whether a point is a
-        candidate -- however small the padding is against that edge.
+        is nothing to scan. None (scan every point) when the zone holds a
+        pole (its box spans every longitude), its radius is infinite, or it
+        covers more cells than hold a point -- reading every point is then
+        no slower. The centre's longitude is brought exactly into
+        [-180, 180] first, as each point's is (see
+        :func:`_wrapped_longitude`): far past 180 a float can't resolve the
+        box's metre of padding, and the box would shrink to the centre's
+        column. The padded box encloses the circle by a metre or more; it
+        is still widened by a cell on each side, so the rounding of the
+        division that turns a longitude or latitude into its cell never
+        decides, at a cell's edge, whether a point is a candidate --
+        however small the padding is against that edge.
         """
         if _holds_nothing(zone):
             return []

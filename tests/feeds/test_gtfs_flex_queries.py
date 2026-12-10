@@ -145,13 +145,11 @@ _NO_CIRCLES = [
 ]
 
 
-@pytest.mark.parametrize("zone", _NO_CIRCLES)
-def test_a_zone_describing_no_circle_is_served_by_nothing(
-    tmp_path: Path, zone: Circle
-) -> None:
-    async def body(
-        handle: TransitFeedHandle,
-    ) -> tuple[list[str], list[OnDemandService], int, bool]:
+def _served(index: StaticIndex, zone: Circle) -> tuple[list[str], int, int, bool]:
+    """What serves ``zone``: the zones overlapping it, the calls and the
+    windows from a weekday on, and whether a polygon overlaps it."""
+
+    async def body(handle: TransitFeedHandle) -> tuple[list[str], int, int, bool]:
         windows = await handle.get_on_demand_windows(
             zone, start=datetime(2026, 1, 5, tzinfo=UTC), limit=5
         )
@@ -162,12 +160,31 @@ def test_a_zone_describing_no_circle_is_served_by_nothing(
         )
         return (
             [location.id for location in handle.locations_in(zone)],
-            await handle.get_on_demand_services(zone),
+            len(await handle.get_on_demand_services(zone)),
             len(windows),
             overlapping,
         )
 
-    assert _run(_flex_index(tmp_path), body) == ([], [], 0, False)
+    return _run(index, body)
+
+
+def test_a_zone_at_h2_is_served_from_the_weekday(tmp_path: Path) -> None:
+    """The control for the zones below, about the same centre: a circle
+    there is served, by zones, calls and windows alike."""
+    locations, calls, windows, overlapping = _served(
+        _flex_index(tmp_path), Circle(41.01, -87.04, 1000.0)
+    )
+    assert locations == ["TOWN"]
+    assert calls > 0
+    assert windows == 5
+    assert overlapping
+
+
+@pytest.mark.parametrize("zone", _NO_CIRCLES)
+def test_a_zone_describing_no_circle_is_served_by_nothing(
+    tmp_path: Path, zone: Circle
+) -> None:
+    assert _served(_flex_index(tmp_path), zone) == ([], 0, 0, False)
 
 
 _WINDOWS = (

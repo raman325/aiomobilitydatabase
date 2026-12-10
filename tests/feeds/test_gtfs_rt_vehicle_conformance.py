@@ -83,9 +83,10 @@ def test_a_vehicle_without_a_position_is_kept_and_in_no_zone() -> None:
 
 def test_a_position_that_is_not_finite_is_no_position() -> None:
     """A float field can carry NaN or infinity: a coordinate like that is
-    no place, so the vehicle has no position (as a GBFS one with such a
-    coordinate has none) -- listed, in no zone, and no zone query raises.
-    A bearing, speed or odometer reading like that is unknown alone."""
+    no place, so the vehicle has no position (as GBFS drops such a
+    coordinate) -- listed, in no zone, and no zone query raises. Its
+    bearing, speed and odometer are its own, kept; a reading like that is
+    unknown alone."""
     message, vehicle = _vehicle_message()
     vehicle.position.latitude = 0.0
     vehicle.position.longitude = 0.0
@@ -101,6 +102,7 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
         garbage.vehicle.position.longitude = longitude
         garbage.vehicle.position.bearing = 90.0
         garbage.vehicle.position.speed = 5.0
+        garbage.vehicle.position.odometer = 1234.5
 
     [placed, *unplaced] = vehicles_from_message(
         message, routes_by_id={}, stops_by_id={}, trip_routes={}
@@ -110,7 +112,7 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
     assert len(unplaced) == 4
     for item in unplaced:
         assert (item.latitude, item.longitude) == (None, None)
-        assert (item.bearing, item.speed, item.odometer) == (None, None, None)
+        assert (item.bearing, item.speed, item.odometer) == (90.0, 5.0, 1234.5)
 
     async def body(handle: TransitFeedHandle) -> tuple[int, int]:
         everywhere = await handle.get_vehicles()
