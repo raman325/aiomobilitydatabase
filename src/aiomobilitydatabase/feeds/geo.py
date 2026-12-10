@@ -232,15 +232,19 @@ def _column_reach(latitude: float, reach: int) -> int | None:
 
     The circle about the centre whose radius is ``reach`` cells of
     latitude: the columns its longitude half-width spans (see
-    :func:`_longitude_half_width`), and one more. None for every column:
-    the circle holds a pole, or the columns would wrap the globe.
+    :func:`_longitude_half_width`). Enough, with no column to spare: the
+    centre is in its own column, so the gap to the columns beyond is at
+    least ``half`` columns, the half-width at least, and the meridian that
+    far is at least the radius away -- no nearer than the rows beyond.
+    None for every column: the circle holds a pole, or the columns would
+    wrap the globe.
     """
     half_width = _longitude_half_width(
         latitude, reach * _GRID_CELL_DEG * _M_PER_DEG_LAT
     )
     if half_width is None:
         return None
-    half = math.ceil(half_width / _GRID_CELL_DEG) + 1
+    half = math.ceil(half_width / _GRID_CELL_DEG)
     return None if 2 * half + 1 >= _GRID_COLUMNS else half
 
 

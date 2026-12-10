@@ -329,8 +329,8 @@ class NearbyStation:
     for the same zone (its ``stop_ids`` are the boarding stops inside it;
     the whole station is ``TransitFeedHandle.stations_by_id[station.id]``);
     from :meth:`TransitFeedHandle.stations_nearest`, which has no zone, it
-    is a circle's holding the whole globe: every boarding stop of the
-    station with coordinates. ``stop_id`` is the one of them nearest the
+    is what a circle holding the whole globe would give: every boarding
+    stop of the station with coordinates. ``stop_id`` is the one of them nearest the
     centre (ties by stop id); ``distance_m`` its great-circle distance from
     the centre, in meters, as :func:`great_circle_m` measures it (never
     past a zone's radius).

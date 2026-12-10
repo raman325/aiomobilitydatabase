@@ -398,13 +398,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   and name, so `transit.stations_by_id[station.id]` is the whole station
   (its platforms just outside the circle included), with no scan of the
   stops. `stations_nearest`, which has no zone, keeps every boarding stop
-  with coordinates (the whole station but any stop without them). `await get_routes_serving_stops(stop_ids)` answers several
-  stops (a station's platforms) in one query: the routes with a scheduled
-  call at any of them, each once, by id; an empty `stop_ids` is `[]` with
-  no read. `await get_headsigns_serving_stops(stop_ids, route_ids=...)`
-  does the same for headsigns: those shown at any of the stops, each once,
-  sorted, narrowed to `route_ids` when given (an empty one is `[]` with no
-  read).
+  with coordinates (the whole station but any stop without them).
+  `await get_routes_serving_stops(stop_ids)` answers several stops (a
+  station's platforms) in one query: the routes with a scheduled call at
+  any of them, each once, by id; an empty `stop_ids` is `[]` with no read.
+  `await get_headsigns_serving_stops(stop_ids, route_ids=...)` does the
+  same for headsigns: those shown at any of the stops, each once, sorted,
+  narrowed to `route_ids` when given (an empty one is `[]` with no read).
 - **GTFS-Flex records**: `transit.flex_locations` (zones from
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop
@@ -775,9 +775,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   across the antimeridian). So its cost follows the area it reads, not the
   feed's size: near its answer it measures the stops around the point,
   where a whole-globe `stations_near` measures every stop; far from every
-  stop (or with `limit=None`) it reads them all. A negative `limit` or a
-  latitude past a pole is a `ValueError`; `limit=0`, or a coordinate that
-  isn't finite, gives `[]`. `great_circle_m`
+  stop (or with `limit=None`) it reads them all. A negative `limit` is a
+  `ValueError`; `limit=0` gives `[]`, as does a coordinate that isn't
+  finite (no place: a circle about it holds no stop, and `in_circle`
+  holds no point that isn't finite, centre or point, nor does
+  `great_circle_m` measure one: it gives NaN). A latitude past a pole is
+  a `ValueError`: the one input where the answer departs from the
+  whole-globe `stations_near`, which measures from it as from its mirror
+  point (latitude 100 as 80, on the opposite meridian). `great_circle_m`
   and `in_circle` are exported for your own distances, and
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's

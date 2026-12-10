@@ -226,11 +226,19 @@ async def test_stops_in_with_the_hierarchy(hierarchy: TransitFeedHandle) -> None
     [
         Circle(math.nan, 0.0, 1000.0),
         Circle(0.0, 0.0, math.nan),
+        Circle(0.0, math.inf, 1000.0),
+        Circle(0.0, -math.inf, math.inf),
+        Circle(math.nan, 0.0, math.inf),
+        Circle(math.inf, 0.0, math.inf),
+        Circle(-math.inf, 0.0, 1000.0),
+        Circle(0.0, math.nan, math.inf),
     ],
 )
 async def test_a_zone_that_is_not_finite_holds_no_stop(
     handle: TransitFeedHandle, zone: Circle
 ) -> None:
+    """A centre that isn't finite, or no radius, holds nothing -- however
+    large the radius (in_circle decides, as bounding_boxes gives none)."""
     assert handle.stops_in(zone) == [
         stop
         for stop in handle.stops
@@ -238,7 +246,10 @@ async def test_a_zone_that_is_not_finite_holds_no_stop(
         and stop.longitude is not None
         and in_circle(zone, stop.latitude, stop.longitude)
     ]
+    assert handle.stops_in(zone) == []
+    assert handle.stations_in(zone) == []
     assert handle.stations_near(zone) == []
+    assert handle.stations_near(zone, limit=2) == []
 
 
 async def test_an_infinite_radius_holds_every_stop(handle: TransitFeedHandle) -> None:
@@ -389,26 +400,31 @@ def test_a_point_far_past_180_is_a_candidate_of_a_circle_holding_it(
 
 
 _latitudes = st.one_of(
-    st.floats(-100.0, 100.0), st.sampled_from([math.nan, math.inf, -90.0, 90.0])
+    st.floats(-100.0, 100.0),
+    st.sampled_from([math.nan, math.inf, -math.inf, -90.0, 90.0]),
 )
-# No infinite longitude: in_circle (the oracle) can't measure one, and no
-# stop holds one (the build refuses coordinates past 180).
+# Every non-finite value too: in_circle (the oracle) holds no such point, as
+# the grid puts it in no cell (no stop holds one: the build refuses it).
 _longitudes = st.one_of(
-    st.floats(-400.0, 400.0), st.sampled_from([math.nan, -180.0, 180.0])
+    st.floats(-400.0, 400.0),
+    st.sampled_from([math.nan, math.inf, -math.inf, -180.0, 180.0]),
 )
+_not_finite = st.sampled_from([math.nan, math.inf, -math.inf])
 
 
 @settings(max_examples=300, deadline=None)
 @given(
     points=st.lists(st.tuples(_latitudes, _longitudes), max_size=60),
-    latitude=st.floats(-90.0, 90.0),
-    longitude=st.floats(-200.0, 200.0),
-    radius=st.floats(0.0, 3_000_000.0),
+    latitude=st.floats(-90.0, 90.0) | _not_finite,
+    longitude=st.floats(-200.0, 200.0) | _not_finite,
+    radius=st.floats(0.0, 3_000_000.0) | st.just(math.inf),
 )
 def test_grid_candidates_hold_every_point_in_the_circle(
     points: list[tuple[float, float]], latitude: float, longitude: float, radius: float
 ) -> None:
     zone = Circle(latitude, longitude, radius)
+    if not (math.isfinite(latitude) and math.isfinite(longitude)):
+        assert not any(in_circle(zone, *point) for point in points)
     candidates = PointGrid(points).candidates(zone)
     if candidates is not None:
         assert candidates == sorted(set(candidates))
@@ -559,9 +575,10 @@ async def test_stations_nearest_arguments(handle: TransitFeedHandle) -> None:
 async def test_a_centre_that_is_not_finite_is_near_no_station(
     handle: TransitFeedHandle, latitude: float, longitude: float
 ) -> None:
-    """As a circle about it holds no stop (Circle.bounding_boxes: none)."""
+    """As a circle about it holds no stop, however large (in_circle)."""
     assert handle.stations_nearest(latitude, longitude) == []
     assert handle.stations_nearest(latitude, longitude, limit=3) == []
+    assert _whole_globe(handle, latitude, longitude, None) == []
 
 
 @pytest.mark.parametrize("longitude", [*_FAR_LONGITUDES, 241.75, -478.25])
@@ -948,10 +965,10 @@ def test_stations_nearest_reads_past_a_far_corner_of_the_first_block() -> None:
     """The first block read holds a station in its far corner, but a nearer
     one is just past its edge: enough stations is not enough, the bound
     decides."""
-    corner = _stop(0, (10.099, 20.199), None, StopLocationType.STOP, "Corner")
+    corner = _stop(0, (10.099, 20.149), None, StopLocationType.STOP, "Corner")
     past = _stop(1, (10.101, 20.001), None, StopLocationType.STOP, "Past")
     handle = _detached([corner, past])
-    batches = _batches(PointGrid([(10.099, 20.199), (10.101, 20.001)]), 10.001, 20.001)
+    batches = _batches(PointGrid([(10.099, 20.149), (10.101, 20.001)]), 10.001, 20.001)
     assert batches[0][0] == [0]  # the corner first, alone
     near = handle.stations_nearest(10.001, 20.001, limit=1)
     assert [item.station.id for item in near] == ["s1"]
@@ -998,3 +1015,41 @@ def test_a_station_holds_its_platforms_left_unread() -> None:
     assert item.station == StationGroup("p0", "Station", ("s0", "s1"))
     assert item.stop_id == "s0"
     assert [item] == _whole_globe(handle, 0.0, 0.0, 1)
+
+
+@pytest.mark.parametrize(
+    ("latitude", "longitude", "rows", "half"),
+    [
+        # The centre near either side of its column: each column gap least.
+        (0.0, 0.04, (8, 8), 0),
+        (0.0, 0.01, (8, 8), 0),
+        (60.0, 0.04, (8, 8), 1),
+        (-60.0, -179.99, (8, 8), 2),
+        (89.9, 179.96, (2, 0), 30),
+        # The centre near either side of its row: each row gap least.
+        (10.049, 20.0, (1, 1), 40),
+        (10.001, 20.0, (1, 1), 40),
+    ],
+)
+def test_the_bound_is_short_of_the_cells_just_past_each_side(
+    latitude: float, longitude: float, rows: tuple[int, int], half: int
+) -> None:
+    """Just past each side of the block, on the centre's parallel or its
+    meridian, a point is farther than the bound: whichever side is nearest."""
+    row, column = _grid_row(latitude), _grid_column(longitude)
+    south, north = row - rows[0], row + rows[1]
+    bound = _beyond_m(latitude, longitude, south, north, half)
+    past = 1e-7  # degrees: a centimetre, into the next cell
+    outside = [
+        (south * _GRID_CELL_DEG - 90.0 - past, longitude),
+        ((north + 1) * _GRID_CELL_DEG - 90.0 + past, longitude),
+        (latitude, _equivalent((column - half) * _GRID_CELL_DEG - 180.0 - past)),
+        (latitude, _equivalent((column + half + 1) * _GRID_CELL_DEG - 180.0 + past)),
+    ]
+    for point in outside:
+        point_row, point_column = _grid_row(point[0]), _grid_column(point[1])
+        apart = (point_column - column) % _GRID_COLUMNS
+        assert (
+            not south <= point_row <= north or min(apart, _GRID_COLUMNS - apart) > half
+        )
+        assert great_circle_m(latitude, longitude, *point) > bound

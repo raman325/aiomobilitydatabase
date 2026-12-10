@@ -6343,21 +6343,27 @@ class TransitFeedHandle:
         without coordinates (which are in no zone, and so near no point;
         ``stations_by_id[item.station.id]`` has them too).
 
-        Synchronous and cheap, like :meth:`stations_near`, but its cost
-        follows the area it reads to find them, not the feed's size: it
+        Synchronous, and cheap near its answer -- but far from every stop
+        (or with ``limit=None``) it reads the whole feed, as the circle
+        would. Its cost follows the area it reads, not the feed's size: it
         reads the snapshot's grid outward from the point
         (:meth:`~.geo.PointGrid.widening`) and stops once it holds
         ``limit`` stations no farther than a bound every stop not yet read
         is beyond, so no station's nearest stop is left unread, and no
-        station unread could come before them. Far from every stop it reads
-        them all, as the circle would. It reads one snapshot throughout, so
-        a refresh can't mix two datasets in one answer.
+        station unread could come before them. It reads one snapshot
+        throughout, so a refresh can't mix two datasets in one answer.
 
-        A negative ``limit`` is a ``ValueError``, as is a latitude past a
-        pole (no place); ``limit=0`` gives ``[]``. A coordinate that isn't
-        finite is no place either, and nothing is near it: ``[]``, as a
-        circle about it holds no stop. The longitude, however far past 180,
+        A negative ``limit`` is a ``ValueError``; ``limit=0`` gives ``[]``.
+        A coordinate that isn't finite is no place, and nothing is near it:
+        ``[]``, as the circle about it holds no stop (see
+        :func:`~.geo.in_circle`). The longitude, however far past 180,
         names its meridian exactly (see :func:`great_circle_m`).
+
+        A latitude past a pole is a ``ValueError``: the one input where the
+        answer departs from the whole-globe :meth:`stations_near`, which
+        measures from it as from its mirror point (latitude 100 as 80, on
+        the opposite meridian) -- no place a caller means, and not one the
+        grid can search from.
         """
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
