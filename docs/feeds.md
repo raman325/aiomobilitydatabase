@@ -57,7 +57,8 @@ async def main() -> None:
         # every platform, is stations_by_id[station.id].
         whole = transit.stations_by_id[stations[0].id]
         # The 25 stations nearest a point, however far, nearest first (no
-        # radius; synchronous, reading only the stops around the point).
+        # radius; synchronous: cheap near the stops, as it reads only those
+        # around the point, but far from every stop it reads them all).
         nearest = transit.stations_nearest(45.52, -122.68, limit=25)
         for item in nearest:
             print(item.station.name, item.stop_id, round(item.distance_m))

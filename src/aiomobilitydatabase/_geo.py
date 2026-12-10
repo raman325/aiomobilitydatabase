@@ -57,11 +57,7 @@ class Circle:
         point has no box: a centre that isn't finite, a radius that is no
         number or negative, a centre off the globe by more than the radius.
         """
-        if not (
-            math.isfinite(self.latitude)
-            and math.isfinite(self.longitude)
-            and self.radius_m >= 0
-        ):
+        if _holds_nothing(self):
             return []
         padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         dlat_deg = padded_m / _M_PER_DEG_LAT
@@ -94,6 +90,26 @@ class Circle:
                 box(-_HALF_TURN_DEG, east - _FULL_TURN_DEG),
             ]
         return [box(west, east)]
+
+
+def _holds_nothing(zone: Circle) -> bool:
+    """Return whether a zone's values describe no circle, so it holds nothing.
+
+    A centre with a coordinate that isn't finite is no place, and a radius
+    that is NaN or negative is no radius (an infinite one holds the whole
+    globe; -0.0 is zero). Such a zone holds no point and meets no box or
+    polygon, whatever they are: every zone test answers so from this one
+    rule, before any comparison or trigonometry -- :func:`in_circle`,
+    :meth:`Circle.bounding_boxes`, ``PointGrid.candidates`` and
+    ``polygon_overlaps_circle``. (A zone may still hold no point of the
+    globe, centred off it by more than its radius; that is geometry, which
+    each test works out for itself.)
+    """
+    return not (
+        math.isfinite(zone.latitude)
+        and math.isfinite(zone.longitude)
+        and zone.radius_m >= 0
+    )
 
 
 def _wrapped_longitude(longitude: float) -> float:
@@ -132,8 +148,9 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     A longitude past 180, however far, is its meridian: each is wrapped
     exactly (see :func:`_wrapped_longitude`) before the difference, which
     is read modulo 360 (180 and -180 are one meridian). A coordinate that
-    isn't finite is no place, and has no distance: NaN, for an infinite
-    one as for a NaN (whose trigonometry would raise, not answer).
+    isn't finite is no place, and has no distance: NaN, for a NaN as its
+    trigonometry gives, and for an infinite one too (whose sine would raise
+    instead).
     """
     if not (
         math.isfinite(lat1)
@@ -180,16 +197,16 @@ def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
     zone near +180 and a point near -180 (or vice versa) as ~360 degrees
     apart, when the true angular separation may be a fraction of a degree.
 
-    A centre or point with a coordinate that isn't finite is no place: the
-    zone holds no point then, whatever its radius (as
-    :meth:`Circle.bounding_boxes` gives such a centre no box). Decided here,
-    once, for every caller, before any comparison or trigonometry.
+    A zone whose values describe no circle (:func:`_holds_nothing`: a centre
+    that isn't finite, a radius NaN or negative) holds no point, as it has
+    no box (:meth:`Circle.bounding_boxes`); nor is a point with a
+    coordinate that isn't finite in any zone, however large. Both are
+    decided before any comparison or trigonometry.
     """
-    if not (
-        math.isfinite(zone.latitude)
-        and math.isfinite(zone.longitude)
-        and math.isfinite(latitude)
-        and math.isfinite(longitude)
+    if (
+        _holds_nothing(zone)
+        or not math.isfinite(latitude)
+        or not math.isfinite(longitude)
     ):
         return False
     padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M

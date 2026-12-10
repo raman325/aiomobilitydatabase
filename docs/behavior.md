@@ -763,41 +763,49 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   with the snapshot, off the event loop, so they measure only the stops
   around the zone (every stop when the zone holds a pole or spans more
   cells than hold a stop).
-- **Nearest stations**: `stations_nearest(latitude, longitude, *,
-  limit=None)` returns the `limit` stations nearest a point, with no
-  radius: exactly what `stations_near` returns for a circle about the
-  point holding the whole globe (same records, same order and ties), each
-  station holding every boarding stop of it with coordinates. It reads the
-  same grid outward from the point, in blocks of cells doubling in reach,
-  and stops once it holds `limit` stations no farther than a lower bound
-  on the great-circle distance to every cell not yet read (valid on the
-  sphere: near the poles, where a block may wrap every longitude, and
-  across the antimeridian). So its cost follows the area it reads, not the
-  feed's size: near its answer it measures the stops around the point,
-  where a whole-globe `stations_near` measures every stop; far from every
-  stop (or with `limit=None`) it reads them all. A negative `limit` is a
+- **Nearest stations**:
+  `stations_nearest(latitude, longitude, *, limit=None)` returns the
+  `limit` stations nearest a point, with no radius: exactly what
+  `stations_near` returns for a circle about the point holding the whole
+  globe (same records, same order and ties), each station holding every
+  boarding stop of it with coordinates. It reads the same grid outward
+  from the point, in blocks of cells doubling in reach, and stops once it
+  holds `limit` stations no farther than a lower bound on the great-circle
+  distance to every cell not yet read (valid on the sphere: near the
+  poles, where a block may wrap every longitude, and across the
+  antimeridian). So its cost follows the area it reads, not the feed's
+  size: near its answer it measures the stops around the point, where a
+  whole-globe `stations_near` measures every stop; far from every stop (or
+  with `limit=None`) it reads them all. A negative `limit` is a
   `ValueError`; `limit=0` gives `[]`, as does a coordinate that isn't
-  finite (no place: a circle about it holds no stop, and `in_circle`
-  holds no point that isn't finite, centre or point, nor does
-  `great_circle_m` measure one: it gives NaN). A latitude past a pole is
-  a `ValueError`: the one input where the answer departs from the
-  whole-globe `stations_near`, which measures from it as from its mirror
-  point (latitude 100 as 80, on the opposite meridian). `great_circle_m`
-  and `in_circle` are exported for your own distances, and
+  finite (see below). A latitude past a pole is a `ValueError`: the one
+  input where the answer departs from the whole-globe `stations_near`,
+  which measures from it as from its mirror point (latitude 100 as 80, on
+  the opposite meridian).
+- **Distances and zones**: `great_circle_m` and `in_circle` are exported
+  for your own distances. One rule holds wherever the library tests a
+  zone: a `Circle` whose values describe no circle (a centre that isn't
+  finite, a radius that is NaN or negative) holds nothing -- no point
+  (`in_circle`), no stop (`stops_in`, `stations_in`, `stations_near`), no
+  GTFS-Flex zone or call (`locations_in`, `get_on_demand_services`,
+  `get_on_demand_windows`), no GBFS station or vehicle, and no box -- and
+  a point with a coordinate that isn't finite is in no zone, however
+  large; `great_circle_m` gives NaN for it. A GTFS-RT vehicle or GBFS
+  station or vehicle with such a coordinate has no position.
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's
   `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,
   however far, names the meridian it is equivalent to, exactly, wherever a
   zone or a point is measured: these, the stop grid, GTFS-Flex zones and
-  feeds' boxes. To find every feed
-  whose box meets a zone, use `get_gtfs_feeds_in(zone)` or
-  `get_gbfs_feeds_in(zone)` on the catalog client or the public catalog
-  (see [Catalog client](catalog.md)): the API client's `get_gtfs_feeds_in`
-  queries each box with both `bounding_filter_method` values (upstream,
-  `partially_enclosed` leaves out a feed whose box lies inside the query
-  box, and `completely_enclosed` one crossing its edge) and merges the
-  results; the GBFS method and the public catalog test every box locally.
-  All of them then test each feed's box against the circle itself.
+  feeds' boxes. To find every feed whose box meets a zone, use
+  `get_gtfs_feeds_in(zone)` or `get_gbfs_feeds_in(zone)` on the catalog
+  client or the public catalog (see [Catalog client](catalog.md)): the API
+  client's `get_gtfs_feeds_in` queries each box with both
+  `bounding_filter_method` values (upstream, `partially_enclosed` leaves
+  out a feed whose box lies inside the query box, and
+  `completely_enclosed` one crossing its edge) and merges the results; the
+  GBFS method and the public catalog test every box locally. All of them
+  then test each feed's box against the circle itself.
 - **Timestamps are tz-aware UTC** throughout the feeds layer.
 
 ## What this does not expose

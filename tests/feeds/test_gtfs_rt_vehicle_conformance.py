@@ -3,6 +3,7 @@ and the VehicleDescriptor's accessibility on boards and journeys."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
@@ -78,6 +79,45 @@ def test_a_vehicle_without_a_position_is_kept_and_in_no_zone() -> None:
 
     assert _run_feeds(_feed(), body, [], [message]) == (2, 1)
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
+
+
+def test_a_position_that_is_not_finite_is_no_position() -> None:
+    """A float field can carry NaN or infinity: a coordinate like that is
+    no place, so the vehicle has no position (as a GBFS one with such a
+    coordinate has none) -- listed, in no zone, and no zone query raises.
+    A bearing, speed or odometer reading like that is unknown alone."""
+    message, vehicle = _vehicle_message()
+    vehicle.position.latitude = 0.0
+    vehicle.position.longitude = 0.0
+    vehicle.position.bearing = math.nan
+    vehicle.position.speed = math.inf
+    vehicle.position.odometer = -math.inf
+    for index, (latitude, longitude) in enumerate(
+        [(math.inf, 0.0), (0.0, -math.inf), (math.nan, 0.0), (0.0, math.nan)]
+    ):
+        garbage = message.entity.add()
+        garbage.id = f"g{index}"
+        garbage.vehicle.position.latitude = latitude
+        garbage.vehicle.position.longitude = longitude
+        garbage.vehicle.position.bearing = 90.0
+        garbage.vehicle.position.speed = 5.0
+
+    [placed, *unplaced] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert (placed.latitude, placed.longitude) == (0.0, 0.0)
+    assert (placed.bearing, placed.speed, placed.odometer) == (None, None, None)
+    assert len(unplaced) == 4
+    for item in unplaced:
+        assert (item.latitude, item.longitude) == (None, None)
+        assert (item.bearing, item.speed, item.odometer) == (None, None, None)
+
+    async def body(handle: TransitFeedHandle) -> tuple[int, int]:
+        everywhere = await handle.get_vehicles()
+        near = await handle.get_vehicles(Circle(0.0, 0.0, 1000.0))
+        return len(everywhere), len(near)
+
+    assert _run_feeds(_feed(), body, [], [message]) == (5, 1)
 
 
 # --- D16: the message timestamp stands in ------------------------------------

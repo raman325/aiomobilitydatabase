@@ -330,10 +330,10 @@ class NearbyStation:
     the whole station is ``TransitFeedHandle.stations_by_id[station.id]``);
     from :meth:`TransitFeedHandle.stations_nearest`, which has no zone, it
     is what a circle holding the whole globe would give: every boarding
-    stop of the station with coordinates. ``stop_id`` is the one of them nearest the
-    centre (ties by stop id); ``distance_m`` its great-circle distance from
-    the centre, in meters, as :func:`great_circle_m` measures it (never
-    past a zone's radius).
+    stop of the station with coordinates. ``stop_id`` is the one of them
+    nearest the centre (ties by stop id); ``distance_m`` its great-circle
+    distance from the centre, in meters, as :func:`great_circle_m`
+    measures it (never past a zone's radius).
     """
 
     station: StationGroup
@@ -818,7 +818,10 @@ class VehiclePosition:
     ``latitude``/``longitude`` (and ``bearing``, ``speed``,
     ``odometer``) are None for a vehicle that reports no position: it may
     say only which trip it runs and where along it, as a docked
-    :class:`GbfsVehicle` may. A zone filter never includes it.
+    :class:`GbfsVehicle` may. A position with a coordinate that isn't
+    finite is none either (as for GBFS), and a ``bearing``, ``speed`` or
+    ``odometer`` that isn't finite is None alone. A zone filter never
+    includes a vehicle without a position.
 
     ``stop_id``/``current_stop_sequence`` identify the vehicle's current
     stop as the producer sent them (raw, unresolved). ``current_status``

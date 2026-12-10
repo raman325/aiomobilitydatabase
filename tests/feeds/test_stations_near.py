@@ -268,12 +268,21 @@ async def test_an_infinite_radius_holds_every_stop(handle: TransitFeedHandle) ->
         Circle(math.nan, 0.0, 1000.0),
         Circle(0.0, math.nan, 1000.0),
         Circle(0.0, math.inf, 1000.0),
+        Circle(-math.inf, 0.0, math.inf),
         Circle(0.0, 0.0, math.nan),
-        Circle(0.0, 0.0, math.inf),
+        Circle(0.0, 0.0, -1.0),
+        Circle(0.0, 0.0, -math.inf),
     ],
 )
-def test_a_zone_that_is_not_finite_scans_everything(zone: Circle) -> None:
-    assert PointGrid([(0.0, 0.0)]).candidates(zone) is None
+def test_a_zone_describing_no_circle_has_no_candidates(zone: Circle) -> None:
+    """It holds nothing (in_circle), so there is nothing to scan."""
+    assert PointGrid([(0.0, 0.0)]).candidates(zone) == []
+    assert not in_circle(zone, 0.0, 0.0)
+    assert zone.bounding_boxes() == []
+
+
+def test_an_infinite_radius_scans_everything() -> None:
+    assert PointGrid([(0.0, 0.0)]).candidates(Circle(0.0, 0.0, math.inf)) is None
 
 
 def test_a_circle_holding_a_pole_scans_everything() -> None:
@@ -857,6 +866,21 @@ def test_widening_needs_a_place(latitude: float, longitude: float, match: str) -
         PointGrid([(0.0, 0.0)]).widening(latitude, longitude)
 
 
+def _foot(latitude: float, longitude: float, meridian: float) -> float:
+    """The latitude of the meridian's nearest point to the centre.
+
+    The foot of the perpendicular from the centre, ``atan2(sin lat, cos lat
+    cos g)`` for a meridian ``g`` away, when that is on the meridian's half
+    (``cos g >= 0``); else the nearer pole.
+    """
+    g = math.radians(abs(_equivalent(meridian - longitude)))
+    phi = math.radians(latitude)
+    if math.cos(g) < 0:
+        return math.copysign(90.0, latitude)
+    foot = math.degrees(math.atan2(math.sin(phi), math.cos(phi) * math.cos(g)))
+    return min(max(foot, -90.0), 90.0)
+
+
 @settings(max_examples=1000, deadline=None)
 @given(
     data=st.data(),
@@ -878,7 +902,9 @@ def test_the_bound_is_short_of_every_point_outside_the_block(
     """Whatever block of cells widening has read, around the centre, a
     point in a cell outside it is farther than the bound: the derivation
     alone, at the block's edges and corners, near the poles and across the
-    antimeridian (whichever of its parts is least)."""
+    antimeridian -- and at each side's nearest point to the centre, on the
+    centre's meridian for a row side, at the foot of the perpendicular (or
+    the pole) for a column side."""
     row, column = _grid_row(latitude), _grid_column(longitude)
     south, north = max(0, row - rows[0]), min(_GRID_ROWS - 1, row + rows[1])
     if half is not None and 2 * half + 1 >= _GRID_COLUMNS:
@@ -893,6 +919,7 @@ def test_the_bound_is_short_of_every_point_outside_the_block(
     longitudes = [longitude, start * _GRID_CELL_DEG - 180.0]
     if half is not None:
         longitudes.append((column + half + 1) * _GRID_CELL_DEG - 180.0)
+        latitudes += [_foot(latitude, longitude, edge) for edge in longitudes[1:]]
     near_edge = st.floats(-0.2, 0.2) | st.sampled_from([0.0, -1e-12, 1e-12])
     point_latitudes = st.floats(-90.0, 90.0) | st.builds(
         lambda edge, delta: min(max(edge + delta, -90.0), 90.0),
@@ -1034,17 +1061,23 @@ def test_a_station_holds_its_platforms_left_unread() -> None:
 def test_the_bound_is_short_of_the_cells_just_past_each_side(
     latitude: float, longitude: float, rows: tuple[int, int], half: int
 ) -> None:
-    """Just past each side of the block, on the centre's parallel or its
-    meridian, a point is farther than the bound: whichever side is nearest."""
+    """Just past each side of the block, at its nearest point to the centre
+    -- on the centre's meridian for a row side, at the foot of the
+    perpendicular for a column side -- a point is farther than the bound,
+    whichever side is nearest; so is one on the centre's parallel."""
     row, column = _grid_row(latitude), _grid_column(longitude)
     south, north = row - rows[0], row + rows[1]
     bound = _beyond_m(latitude, longitude, south, north, half)
     past = 1e-7  # degrees: a centimetre, into the next cell
+    west = _equivalent((column - half) * _GRID_CELL_DEG - 180.0 - past)
+    east = _equivalent((column + half + 1) * _GRID_CELL_DEG - 180.0 + past)
     outside = [
         (south * _GRID_CELL_DEG - 90.0 - past, longitude),
         ((north + 1) * _GRID_CELL_DEG - 90.0 + past, longitude),
-        (latitude, _equivalent((column - half) * _GRID_CELL_DEG - 180.0 - past)),
-        (latitude, _equivalent((column + half + 1) * _GRID_CELL_DEG - 180.0 + past)),
+        (_foot(latitude, longitude, west), west),
+        (_foot(latitude, longitude, east), east),
+        (latitude, west),
+        (latitude, east),
     ]
     for point in outside:
         point_row, point_column = _grid_row(point[0]), _grid_column(point[1])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -661,6 +662,18 @@ def _lenient_start_secs(raw: str) -> int | None:
         return None
 
 
+def _measure(position: Any, name: str) -> float | None:
+    """Return one of a Position's optional numbers, else None (unknown).
+
+    None when unset, and when it isn't finite: a bearing, speed or
+    odometer reading of NaN or infinity says nothing.
+    """
+    if not position.HasField(name):
+        return None
+    value = float(getattr(position, name))
+    return value if math.isfinite(value) else None
+
+
 def _occupancy_percentage(holder: Any) -> int | None:
     """Read an occupancy_percentage, treating the proto's -1 as unset.
 
@@ -744,7 +757,14 @@ def vehicles_from_message(
             continue
         vehicle = entity.vehicle
         # Position is optional: a vehicle may say only which trip and stop.
-        positioned = vehicle.HasField("position")
+        # One with a coordinate that isn't finite (a float field can carry
+        # NaN or infinity) is no position, as GBFS's is: no place to show or
+        # to test against a zone, so the whole Position is left unread.
+        positioned = (
+            vehicle.HasField("position")
+            and math.isfinite(vehicle.position.latitude)
+            and math.isfinite(vehicle.position.longitude)
+        )
         route_id = (
             vehicle.trip.route_id or trip_routes.get(vehicle.trip.trip_id) or None
         )
@@ -790,12 +810,8 @@ def vehicles_from_message(
                 label=vehicle.vehicle.label or None,
                 latitude=vehicle.position.latitude if positioned else None,
                 longitude=vehicle.position.longitude if positioned else None,
-                bearing=vehicle.position.bearing
-                if vehicle.position.HasField("bearing")
-                else None,
-                speed=vehicle.position.speed
-                if vehicle.position.HasField("speed")
-                else None,
+                bearing=_measure(vehicle.position, "bearing") if positioned else None,
+                speed=_measure(vehicle.position, "speed") if positioned else None,
                 route_id=route_id,
                 route=routes_by_id.get(route_id) if route_id else None,
                 trip_id=vehicle.trip.trip_id or None,
@@ -805,9 +821,9 @@ def vehicles_from_message(
                 occupancy_percentage=_occupancy_percentage(vehicle),
                 carriages=_carriages(vehicle),
                 wheelchair_accessible=_rt_wheelchair(vehicle.vehicle),
-                odometer=vehicle.position.odometer
-                if vehicle.position.HasField("odometer")
-                else None,
+                odometer=(
+                    _measure(vehicle.position, "odometer") if positioned else None
+                ),
                 # Unset, 0 and unrepresentable all read as no timestamp.
                 timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
                 current_status=current_status,

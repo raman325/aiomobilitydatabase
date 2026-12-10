@@ -20,6 +20,7 @@ from .._geo import (
     _M_PER_DEG_LAT,
     _QUARTER_TURN_DEG,
     Circle,
+    _holds_nothing,
     _longitude_half_width,
     _wrapped_longitude,
     great_circle_m,
@@ -105,9 +106,11 @@ class PointGrid:
     def candidates(self, zone: Circle) -> list[int] | None:
         """Return the positions of the points ``zone`` may hold, ascending.
 
-        None (scan every point) when the zone holds a pole (its box spans
-        every longitude), its values aren't finite, or it covers more cells
-        than hold a point -- reading every point is then no slower. The
+        ``[]`` for a zone whose values describe no circle (a centre that
+        isn't finite, a radius NaN or negative): it holds nothing, so there
+        is nothing to scan. None (scan every point) when the zone holds a pole (its box
+        spans every longitude), its radius is infinite, or it covers more
+        cells than hold a point -- reading every point is then no slower. The
         centre's longitude is brought exactly into [-180, 180] first, as
         each point's is (see :func:`_wrapped_longitude`): far past 180 a
         float can't resolve the box's metre of padding, and the box would
@@ -117,8 +120,10 @@ class PointGrid:
         cell never decides, at a cell's edge, whether a point is a
         candidate -- however small the padding is against that edge.
         """
+        if _holds_nothing(zone):
+            return []
         padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
-        if not all(map(math.isfinite, (zone.latitude, zone.longitude, padded_m))):
+        if not math.isfinite(padded_m):
             return None
         longitude = _wrapped_longitude(zone.longitude)
         dlon_deg = _longitude_half_width(zone.latitude, padded_m)
@@ -493,8 +498,12 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     pole; beyond that the plane bends too far from the sphere. (Unlike
     :func:`in_circle`, which measures on the sphere at any radius.) A centre
     far past 180 is its meridian: wrapped exactly first (see
-    :func:`_wrapped_longitude`).
+    :func:`_wrapped_longitude`). A zone whose values describe no circle (a
+    centre that isn't finite, a radius NaN or negative) overlaps nothing,
+    as it holds no point (see :func:`in_circle`).
     """
+    if _holds_nothing(zone):
+        return False
     radius = zone.radius_m
     # Far past 180, the shift and the plane's differences would round away
     # the meridian the centre names.
