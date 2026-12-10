@@ -9,9 +9,10 @@ falls in it, with the records they name.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import Counter
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,61 @@ def test_locations_in_picks_the_zones_a_circle_overlaps(tmp_path: Path) -> None:
         ]
 
     assert _run(_flex_index(tmp_path), body) == [["TOWN"], [], ["TOWN"], []]
+
+
+# Zones whose values describe no circle, each about H2, inside TOWN: no
+# zone overlaps one, nothing serves one, and nothing raises.
+_NO_CIRCLES = [
+    Circle(41.01, math.inf, 1000.0),
+    Circle(41.01, -math.inf, 1000.0),
+    Circle(41.01, math.nan, 1000.0),
+    Circle(math.nan, -87.04, 1000.0),
+    Circle(math.inf, -87.04, 1000.0),
+    Circle(41.01, -87.04, math.nan),
+    Circle(41.01, -87.04, -1.0),
+]
+
+
+def _served(index: StaticIndex, zone: Circle) -> tuple[list[str], int, int, bool]:
+    """What serves ``zone``: the zones overlapping it, the calls and the
+    windows from a weekday on, and whether a polygon overlaps it."""
+
+    async def body(handle: TransitFeedHandle) -> tuple[list[str], int, int, bool]:
+        windows = await handle.get_on_demand_windows(
+            zone, start=datetime(2026, 1, 5, tzinfo=UTC), limit=5
+        )
+        overlapping = any(
+            polygon_overlaps_circle(part, zone)
+            for location in handle.flex_locations
+            for part in location.polygons
+        )
+        return (
+            [location.id for location in handle.locations_in(zone)],
+            len(await handle.get_on_demand_services(zone)),
+            len(windows),
+            overlapping,
+        )
+
+    return _run(index, body)
+
+
+def test_a_zone_at_h2_is_served_from_the_weekday(tmp_path: Path) -> None:
+    """The control for the zones below, about the same centre: a circle
+    there is served, by zones, calls and windows alike."""
+    locations, calls, windows, overlapping = _served(
+        _flex_index(tmp_path), Circle(41.01, -87.04, 1000.0)
+    )
+    assert locations == ["TOWN"]
+    assert calls > 0
+    assert windows == 5
+    assert overlapping
+
+
+@pytest.mark.parametrize("zone", _NO_CIRCLES)
+def test_a_zone_describing_no_circle_is_served_by_nothing(
+    tmp_path: Path, zone: Circle
+) -> None:
+    assert _served(_flex_index(tmp_path), zone) == ([], 0, 0, False)
 
 
 _WINDOWS = (

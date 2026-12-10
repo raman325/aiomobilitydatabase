@@ -41,6 +41,25 @@ def test_a_centre_inside_the_box_is_at_distance_zero() -> None:
     assert distance_to_box_m(Circle(0.5, 0.5, 0.0), _box(0, 1, 0, 1)) == 0.0
 
 
+@pytest.mark.parametrize(
+    "zone",
+    [
+        Circle(0.5, math.inf, 0.0),
+        Circle(0.5, -math.inf, 1000.0),
+        Circle(math.nan, 0.5, 0.0),
+        Circle(0.5, math.nan, 0.0),
+        Circle(math.inf, 0.5, 0.0),
+        Circle(0.5, 0.5, math.nan),
+        Circle(0.5, 0.5, -1.0),
+    ],
+)
+def test_a_zone_describing_no_circle_has_no_distance(zone: Circle) -> None:
+    """None, as for no box -- not a raise, and not 0.0 (inside) for a
+    centre or radius that is no value -- and so it meets no feed."""
+    assert distance_to_box_m(zone, _box(0, 1, 0, 1)) is None
+    assert feeds_in(zone, [_Feed("f", _box(0, 1, 0, 1))]) == []
+
+
 def test_a_centre_on_the_boxs_edge_is_at_distance_zero() -> None:
     assert distance_to_box_m(Circle(1.0, 0.5, 0.0), _box(0, 1, 0, 1)) == 0.0
     assert distance_to_box_m(Circle(0.5, 0.0, 0.0), _box(0, 1, 0, 1)) == 0.0

@@ -46,6 +46,43 @@ def test_great_circle_known_distance() -> None:
     assert 550 < dist < 700  # sanity band for this short hop
 
 
+@pytest.mark.parametrize(
+    ("zone", "point"),
+    [
+        (Circle(0.0, math.inf, 1000.0), (0.0, 0.0)),
+        (Circle(math.nan, 0.0, math.inf), (0.0, 0.0)),
+        (Circle(math.inf, 0.0, math.inf), (0.0, 0.0)),
+        (Circle(0.0, -math.inf, math.inf), (0.0, 0.0)),
+        (Circle(0.0, 0.0, 1000.0), (0.0, math.inf)),
+        (Circle(0.0, 0.0, math.inf), (-math.inf, 0.0)),
+        (Circle(0.0, 0.0, math.inf), (math.nan, 0.0)),
+    ],
+)
+def test_in_circle_holds_no_point_that_is_not_finite(
+    zone: Circle, point: tuple[float, float]
+) -> None:
+    """No place, centre or point, is in a circle -- even one holding the
+    whole globe -- and nothing raises."""
+    assert not in_circle(zone, *point)
+
+
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        (0.0, 0.0, 0.0, math.inf),
+        (0.0, -math.inf, 0.0, 0.0),
+        (math.inf, 0.0, 0.0, 0.0),
+        (0.0, 0.0, -math.inf, 0.0),
+        (math.nan, 0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0, math.nan),
+    ],
+)
+def test_great_circle_of_a_coordinate_that_is_not_finite_is_nan(
+    coordinates: tuple[float, float, float, float],
+) -> None:
+    assert math.isnan(great_circle_m(*coordinates))
+
+
 def test_in_circle_inside_and_outside() -> None:
     zone = Circle(latitude=LA[0], longitude=LA[1], radius_m=1000.0)
     assert in_circle(zone, LA[0] + 0.001, LA[1])  # ~111 m north

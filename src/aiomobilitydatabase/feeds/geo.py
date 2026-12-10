@@ -14,10 +14,13 @@ from typing import NamedTuple
 from .._geo import (
     _BBOX_PAD_M,
     _BBOX_SAFETY,
+    _EARTH_RADIUS_M,
     _FULL_TURN_DEG,
     _HALF_TURN_DEG,
     _M_PER_DEG_LAT,
+    _QUARTER_TURN_DEG,
     Circle,
+    _holds_nothing,
     _longitude_half_width,
     _wrapped_longitude,
     great_circle_m,
@@ -38,6 +41,12 @@ __all__ = [
 _GRID_CELL_DEG = 0.05
 _GRID_ROWS = 3600  # 180 degrees of latitude
 _GRID_COLUMNS = 7200  # 360 degrees of longitude, wrapping
+# PointGrid.widening's slack on its bound: a nanodegree on each gap to a cell
+# edge (a coordinate's division into its cell rounds by ~1e-13 degrees), and
+# a centimetre on the distance (great_circle_m and the bound's trigonometry
+# round by ~1e-7 m at the antipode).
+_CELL_SLACK_DEG = 1e-9
+_DISTANCE_SLACK_M = 0.01
 
 
 def _grid_row(latitude: float) -> int:
@@ -63,34 +72,59 @@ class PointGrid:
     candidates are the positions of the points in the cells covering the
     padded bounding box :func:`in_circle` prefilters with, so every point
     the circle holds is among them. A point with a non-finite coordinate
-    is in no cell: it is in no circle either.
+    is in no cell: it is in no circle either. :meth:`widening` reads the
+    same cells outward from a centre, for the points nearest it.
     """
 
     def __init__(self, points: Iterable[tuple[float, float]]) -> None:
         """Bucket ``points``; their positions are their indexes in the iterable."""
         cells: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+        off_globe: list[int] = []
         for position, (latitude, longitude) in enumerate(points):
             if math.isfinite(latitude) and math.isfinite(longitude):
                 cells[_grid_row(latitude), _grid_column(longitude)].append(position)
+                if abs(latitude) > _QUARTER_TURN_DEG:
+                    off_globe.append(position)
         self._cells = {cell: tuple(found) for cell, found in cells.items()}
+        # For widening: a point past a pole (no stop is: the build refuses
+        # one) is clamped into an edge row, but its distance is not that
+        # row's, so widening yields it at once and leaves it out of the rows.
+        self._off_globe = tuple(off_globe)
+        excluded = frozenset(off_globe)
+        by_row: defaultdict[int, list[tuple[int, tuple[int, ...]]]] = defaultdict(list)
+        for (row, column), found in sorted(self._cells.items()):
+            kept = tuple(p for p in found if p not in excluded) if excluded else found
+            if kept:
+                by_row[row].append((column, kept))
+        # Each occupied row's columns, ascending, and their points: a run of
+        # columns is two bisections away, however many cells it spans.
+        self._rows = {
+            row: ([column for column, _ in entries], [kept for _, kept in entries])
+            for row, entries in by_row.items()
+        }
 
     def candidates(self, zone: Circle) -> list[int] | None:
         """Return the positions of the points ``zone`` may hold, ascending.
 
-        None (scan every point) when the zone holds a pole (its box spans
-        every longitude), its values aren't finite, or it covers more cells
-        than hold a point -- reading every point is then no slower. The
-        centre's longitude is brought exactly into [-180, 180] first, as
-        each point's is (see :func:`_wrapped_longitude`): far past 180 a
-        float can't resolve the box's metre of padding, and the box would
-        shrink to the centre's column. The padded box encloses the circle by
-        a metre or more; it is still widened by a cell on each side, so the
-        rounding of the division that turns a longitude or latitude into its
-        cell never decides, at a cell's edge, whether a point is a
-        candidate -- however small the padding is against that edge.
+        ``[]`` for a zone whose values describe no circle (a centre that
+        isn't finite, a radius NaN or negative): it holds nothing, so there
+        is nothing to scan. None (scan every point) when the zone holds a
+        pole (its box spans every longitude), its radius is infinite, or it
+        covers more cells than hold a point -- reading every point is then
+        no slower. The centre's longitude is brought exactly into
+        [-180, 180] first, as each point's is (see
+        :func:`_wrapped_longitude`): far past 180 a float can't resolve the
+        box's metre of padding, and the box would shrink to the centre's
+        column. The padded box encloses the circle by a metre or more; it
+        is still widened by a cell on each side, so the rounding of the
+        division that turns a longitude or latitude into its cell never
+        decides, at a cell's edge, whether a point is a candidate --
+        however small the padding is against that edge.
         """
+        if _holds_nothing(zone):
+            return []
         padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
-        if not all(map(math.isfinite, (zone.latitude, zone.longitude, padded_m))):
+        if not math.isfinite(padded_m):
             return None
         longitude = _wrapped_longitude(zone.longitude)
         dlon_deg = _longitude_half_width(zone.latitude, padded_m)
@@ -114,6 +148,190 @@ class PointGrid:
         ]
         found.sort()
         return found
+
+    def widening(
+        self, latitude: float, longitude: float
+    ) -> Iterator[tuple[list[int], float]]:
+        """Yield the points outward from a centre, a batch at a time, with a bound.
+
+        Each batch is the positions of the points first reached (in no
+        particular order), and a distance in meters that every point not
+        yet yielded is farther from the centre than, as
+        :func:`great_circle_m` measures it: so a caller holding enough
+        points nearer than the bound may stop. The last batch's bound is
+        ``math.inf``, once every point has been yielded. A point with a
+        non-finite coordinate is never yielded (it has no distance); one
+        past a pole is in the first batch, as its cell is not its place.
+
+        The batches grow outward over the cells: rows ``2**k`` cells either
+        side of the centre's, and the columns covering a circle of that
+        many cells of latitude (every column once the circle would hold a
+        pole), so the cost follows the area searched, not the number of
+        points. The bound is a lower bound on the great-circle distance to
+        any cell not yet visited, read from the visited rectangle itself:
+
+        - A point in a row not visited is beyond the visited rows' edge
+          parallel; no point is nearer than its latitude difference
+          (``cos d <= cos(lat1 - lat2)``).
+        - A point in a column not visited differs in longitude by ``g`` at
+          least (the gap from the centre to the visited columns' nearer
+          edge, read modulo 360, so across the antimeridian too). A path to
+          it crosses the meridian ``g`` away or passes a pole, so it is no
+          nearer than that meridian: ``asin(cos lat0 sin g)`` for ``g`` up to
+          90 degrees, else the pole, ``90 - |lat0|`` away; computed as
+          ``atan2(cos lat0 sin g, hypot(sin lat0, cos lat0 cos g))``, which
+          stays accurate where ``asin`` nears 1.
+
+        The bound is the least of these (an edge of the grid, or every
+        column, bounds nothing), less a slack for rounding: a nanodegree on
+        each gap, for a coordinate's division into its cell, and a
+        centimetre on the distance, for the trigonometry on both sides --
+        each orders of magnitude more than they round by. So every point
+        not yet yielded measures strictly more than the bound, and a caller
+        may stop on a distance equal to it: no point left could tie.
+
+        The centre must be a place: finite, its latitude within [-90, 90]
+        (else ``ValueError``); its longitude is brought exactly into range
+        first (see :func:`_wrapped_longitude`).
+        """
+        if not (math.isfinite(latitude) and math.isfinite(longitude)):
+            raise ValueError(f"centre must be finite, got ({latitude}, {longitude})")
+        if abs(latitude) > _QUARTER_TURN_DEG:
+            raise ValueError(f"latitude must be within -90 to 90, got {latitude}")
+        return self._widening(latitude, _wrapped_longitude(longitude))
+
+    def _widening(
+        self, latitude: float, longitude: float
+    ) -> Iterator[tuple[list[int], float]]:
+        """:meth:`widening` for a valid centre, its longitude in range."""
+        centre_row, centre_column = _grid_row(latitude), _grid_column(longitude)
+        batch = list(self._off_globe)
+        # The visited rectangle: rows south..north (none yet), and columns
+        # ``half`` either side of the centre's (-1: none; None: every one).
+        visited_south, visited_north = centre_row + 1, centre_row
+        visited_half: int | None = -1
+        reach = 1
+        while True:
+            south = max(0, centre_row - reach)
+            north = min(_GRID_ROWS - 1, centre_row + reach)
+            # Never narrower than visited: the half-width grows with reach,
+            # and a circle holding a pole holds it at any larger reach.
+            half = _column_reach(latitude, reach)
+            for row in range(south, north + 1):
+                entry = self._rows.get(row)
+                if entry is None:
+                    continue
+                seen = visited_half if visited_south <= row <= visited_north else -1
+                for start, length in _new_columns(centre_column, seen, half):
+                    _gather(entry, start, length, batch)
+            visited_south, visited_north, visited_half = south, north, half
+            bound = _beyond_m(latitude, longitude, south, north, half)
+            yield batch, bound
+            if bound == math.inf:
+                return
+            batch = []
+            reach *= 2
+
+
+def _column_reach(latitude: float, reach: int) -> int | None:
+    """Return the columns either side of the centre's covering a circle.
+
+    The circle about the centre whose radius is ``reach`` cells of
+    latitude: the columns its longitude half-width spans (see
+    :func:`_longitude_half_width`). Enough, with no column to spare: the
+    centre is in its own column, so the gap to the columns beyond is at
+    least ``half`` columns, the half-width at least, and the meridian that
+    far is at least the radius away -- no nearer than the rows beyond.
+    None for every column: the circle holds a pole, or the columns would
+    wrap the globe.
+    """
+    half_width = _longitude_half_width(
+        latitude, reach * _GRID_CELL_DEG * _M_PER_DEG_LAT
+    )
+    if half_width is None:
+        return None
+    half = math.ceil(half_width / _GRID_CELL_DEG)
+    return None if 2 * half + 1 >= _GRID_COLUMNS else half
+
+
+def _beyond_m(
+    latitude: float, longitude: float, south: int, north: int, half: int | None
+) -> float:
+    """Return a distance every point outside a block of cells is farther than.
+
+    The block: rows ``south`` to ``north``, and the columns ``half`` either
+    side of the centre's (None: every column); the centre is in it, its
+    longitude in range. The derivation is :meth:`PointGrid.widening`'s: the
+    least of the latitude gaps to the rows outside, and the distance to the
+    meridian the column gap away (or to the pole), less the slack;
+    ``math.inf`` when nothing is outside.
+    """
+    arcs = [math.inf]
+    if south > 0:
+        edge = south * _GRID_CELL_DEG - _QUARTER_TURN_DEG
+        arcs.append(math.radians(latitude - edge - _CELL_SLACK_DEG))
+    if north < _GRID_ROWS - 1:
+        edge = (north + 1) * _GRID_CELL_DEG - _QUARTER_TURN_DEG
+        arcs.append(math.radians(edge - latitude - _CELL_SLACK_DEG))
+    if half is not None:
+        across = longitude + _HALF_TURN_DEG
+        # The centre's place across its column, about [0, 0.05) degrees
+        # (its column unwrapped: 180 is past the last column's start).
+        offset = across - math.floor(across / _GRID_CELL_DEG) * _GRID_CELL_DEG
+        gap = min(offset + half * _GRID_CELL_DEG, (half + 1) * _GRID_CELL_DEG - offset)
+        g = math.radians(min(gap - _CELL_SLACK_DEG, _QUARTER_TURN_DEG))
+        phi = math.radians(latitude)
+        sin_phi, cos_phi = abs(math.sin(phi)), math.cos(phi)
+        arcs.append(
+            math.atan2(
+                cos_phi * math.sin(g), math.hypot(sin_phi, cos_phi * math.cos(g))
+            )
+        )
+    arc = min(arcs)
+    return math.inf if arc == math.inf else arc * _EARTH_RADIUS_M - _DISTANCE_SLACK_M
+
+
+def _new_columns(
+    centre: int, seen: int | None, half: int | None
+) -> list[tuple[int, int]]:
+    """Return the runs of columns, ``(start, length)``, ``half`` reaches anew.
+
+    Columns ``half`` either side of ``centre`` that are not ``seen`` either
+    side of it (-1: none seen; None: every column, as for ``half``). A
+    start may fall off the grid's ends: :func:`_gather` reads it modulo
+    the columns. ``half`` is never narrower than ``seen``.
+    """
+    if seen is None:
+        return []
+    if half is None:
+        if seen < 0:
+            return [(0, _GRID_COLUMNS)]
+        return [(centre + seen + 1, _GRID_COLUMNS - 2 * seen - 1)]
+    if seen < 0:
+        return [(centre - half, 2 * half + 1)]
+    grown = half - seen
+    return [(centre - half, grown), (centre + seen + 1, grown)]
+
+
+def _gather(
+    row: tuple[list[int], list[tuple[int, ...]]],
+    start: int,
+    length: int,
+    found: list[int],
+) -> None:
+    """Add the points of a row's columns ``start`` on, ``length`` of them.
+
+    The run wraps past the last column to the first (``length`` is at most
+    every column): at most two ranges of the row's sorted columns.
+    """
+    columns, members = row
+    start %= _GRID_COLUMNS
+    end = start + length
+    for low, high in ((start, min(end, _GRID_COLUMNS)), (0, end - _GRID_COLUMNS)):
+        for index in range(
+            bisect.bisect_left(columns, low), bisect.bisect_left(columns, high)
+        ):
+            found.extend(members[index])
 
 
 # -- Circle and polygon overlap ------------------------------------------------
@@ -281,8 +499,12 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     pole; beyond that the plane bends too far from the sphere. (Unlike
     :func:`in_circle`, which measures on the sphere at any radius.) A centre
     far past 180 is its meridian: wrapped exactly first (see
-    :func:`_wrapped_longitude`).
+    :func:`_wrapped_longitude`). A zone whose values describe no circle (a
+    centre that isn't finite, a radius NaN or negative) overlaps nothing,
+    as it holds no point (see :func:`in_circle`).
     """
+    if _holds_nothing(zone):
+        return False
     radius = zone.radius_m
     # Far past 180, the shift and the plane's differences would round away
     # the meridian the centre names.

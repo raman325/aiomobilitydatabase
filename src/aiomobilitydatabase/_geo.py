@@ -57,11 +57,7 @@ class Circle:
         point has no box: a centre that isn't finite, a radius that is no
         number or negative, a centre off the globe by more than the radius.
         """
-        if not (
-            math.isfinite(self.latitude)
-            and math.isfinite(self.longitude)
-            and self.radius_m >= 0
-        ):
+        if _holds_nothing(self):
             return []
         padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         dlat_deg = padded_m / _M_PER_DEG_LAT
@@ -94,6 +90,27 @@ class Circle:
                 box(-_HALF_TURN_DEG, east - _FULL_TURN_DEG),
             ]
         return [box(west, east)]
+
+
+def _holds_nothing(zone: Circle) -> bool:
+    """Return whether a zone's values describe no circle, so it holds nothing.
+
+    A centre with a coordinate that isn't finite is no place, and a radius
+    that is NaN or negative is no radius (an infinite one holds the whole
+    globe; -0.0 is zero). Such a zone holds no point and meets no box or
+    polygon, whatever they are: every zone test answers so from this one
+    rule, before any comparison or trigonometry -- :func:`in_circle`,
+    :meth:`Circle.bounding_boxes` (and so :func:`feeds_in`),
+    :func:`distance_to_box_m`, ``PointGrid.candidates`` and
+    ``polygon_overlaps_circle``. (A zone may still hold no point of the
+    globe, centred off it by more than its radius; that is geometry, which
+    each test works out for itself.)
+    """
+    return not (
+        math.isfinite(zone.latitude)
+        and math.isfinite(zone.longitude)
+        and zone.radius_m >= 0
+    )
 
 
 def _wrapped_longitude(longitude: float) -> float:
@@ -131,8 +148,18 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     precision over the short distances this library actually queries.
     A longitude past 180, however far, is its meridian: each is wrapped
     exactly (see :func:`_wrapped_longitude`) before the difference, which
-    is read modulo 360 (180 and -180 are one meridian).
+    is read modulo 360 (180 and -180 are one meridian). A coordinate that
+    isn't finite is no place, and has no distance: NaN, for a NaN as its
+    trigonometry gives, and for an infinite one too (whose sine would raise
+    instead).
     """
+    if not (
+        math.isfinite(lat1)
+        and math.isfinite(lon1)
+        and math.isfinite(lat2)
+        and math.isfinite(lon2)
+    ):
+        return math.nan
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     # Each wrapped first, exactly: a longitude far past 180 is still its
     # meridian, which the difference of two such floats would round away.
@@ -170,7 +197,19 @@ def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
     comparison wraps around the antimeridian: a naive linear delta treats a
     zone near +180 and a point near -180 (or vice versa) as ~360 degrees
     apart, when the true angular separation may be a fraction of a degree.
+
+    A zone whose values describe no circle (:func:`_holds_nothing`: a centre
+    that isn't finite, a radius NaN or negative) holds no point, as it has
+    no box (:meth:`Circle.bounding_boxes`); nor is a point with a
+    coordinate that isn't finite in any zone, however large. Both are
+    decided before any comparison or trigonometry.
     """
+    if (
+        _holds_nothing(zone)
+        or not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+    ):
+        return False
     padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
     dlat_deg = padded_m / _M_PER_DEG_LAT
     if latitude < zone.latitude - dlat_deg or latitude > zone.latitude + dlat_deg:
@@ -292,10 +331,13 @@ def distance_to_box_m(zone: Circle, box: BoundingBox | None) -> float | None:
     The great-circle distance (:func:`great_circle_m`) to the box's nearest
     point: 0 when the centre is inside it or on its edge. None for no box:
     none at all, a bound missing or not finite, or a minimum above its
-    maximum.
+    maximum; and None for a zone whose values describe no circle
+    (:func:`_holds_nothing`): no zone to measure from.
     """
     found = _box_of(box)
-    return None if found is None else _distance_m(zone.latitude, zone.longitude, found)
+    if found is None or _holds_nothing(zone):
+        return None
+    return _distance_m(zone.latitude, zone.longitude, found)
 
 
 def _meet(a: _Box, b: _Box) -> bool:
