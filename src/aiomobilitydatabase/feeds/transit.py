@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import heapq
+import math
 import shutil
 import sqlite3
 import tempfile
@@ -30,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
 
+from .._geo import _QUARTER_TURN_DEG
 from ..exceptions import MobilityDatabaseError
 from ..models import (
     DataType,
@@ -2533,6 +2536,27 @@ class _Snapshot:
         )
 
 
+def _located_station(snapshot: _Snapshot, station_id: str) -> StationGroup:
+    """Return a station with its boarding stops that have coordinates.
+
+    What :meth:`TransitFeedHandle.stations_near` holds of it for a circle
+    holding every stop: the whole station (``snapshot.stations_by_id``) but
+    the stops without coordinates, in the same order, under the same name.
+    """
+    whole = snapshot.stations_by_id[station_id]
+    stops = snapshot.stops_by_id
+    return StationGroup(
+        whole.id,
+        whole.name,
+        tuple(
+            stop_id
+            for stop_id in whole.stop_ids
+            if stops[stop_id].latitude is not None
+            and stops[stop_id].longitude is not None
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class _Loaded:
     """An index with its snapshot, as acquisition hands them to a handle."""
@@ -2954,8 +2978,9 @@ class TransitFeedHandle:
         (by name, then id); read-only, built off the event loop with the
         dataset and swapped with it on refresh. Its keys are the ids
         :meth:`stations_in` and :meth:`stations_near` return, which keep
-        only a station's boarding stops inside the zone: the whole station
-        is ``stations_by_id[station.id]``.
+        only a station's boarding stops inside the zone, and
+        :meth:`stations_nearest`, which keeps those with coordinates: the
+        whole station is ``stations_by_id[station.id]``.
         """
         return self._snapshot.stations_by_id
 
@@ -6302,6 +6327,74 @@ class TransitFeedHandle:
             near.append(NearbyStation(station, stop_id, distances[stop_id]))
         near.sort(key=lambda item: (item.distance_m, item.station.id))
         return near[:limit]
+
+    def stations_nearest(
+        self, latitude: float, longitude: float, *, limit: int | None = None
+    ) -> list[NearbyStation]:
+        """Return the stations nearest a point, nearest first, with no radius.
+
+        The answer :meth:`stations_near` gives for a circle holding the
+        whole globe about the point, the same records in the same order:
+        each station with its boarding stop nearest the point (ties by stop
+        id) and that stop's great-circle distance; ordered by distance,
+        then station id; cut to ``limit`` (None: every station, which reads
+        every stop). Each station holds every boarding stop of it with
+        coordinates, as that circle would: the whole station but those
+        without coordinates (which are in no zone, and so near no point;
+        ``stations_by_id[item.station.id]`` has them too).
+
+        Synchronous and cheap, like :meth:`stations_near`, but its cost
+        follows the area it reads to find them, not the feed's size: it
+        reads the snapshot's grid outward from the point
+        (:meth:`~.geo.PointGrid.widening`) and stops once it holds
+        ``limit`` stations no farther than a bound every stop not yet read
+        is beyond, so no station's nearest stop is left unread, and no
+        station unread could come before them. Far from every stop it reads
+        them all, as the circle would. It reads one snapshot throughout, so
+        a refresh can't mix two datasets in one answer.
+
+        A negative ``limit`` is a ``ValueError``, as is a latitude past a
+        pole (no place); ``limit=0`` gives ``[]``. A coordinate that isn't
+        finite is no place either, and nothing is near it: ``[]``, as a
+        circle about it holds no stop. The longitude, however far past 180,
+        names its meridian exactly (see :func:`great_circle_m`).
+        """
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        if not (math.isfinite(latitude) and math.isfinite(longitude)):
+            return []
+        if abs(latitude) > _QUARTER_TURN_DEG:
+            raise ValueError(f"latitude must be within -90 to 90, got {latitude}")
+        if limit == 0:
+            return []
+        snapshot = self._snapshot
+        located = snapshot.located
+        # Each station reached: its nearest stop read so far, (distance, id).
+        best: dict[str, tuple[float, str]] = {}
+        for positions, bound in snapshot.grid.widening(latitude, longitude):
+            for position in positions:
+                stop, lat, lon = located[position]
+                station_id = snapshot.station_of.get(stop.id)
+                if station_id is None:
+                    continue  # not a boarding stop
+                entry = (great_circle_m(latitude, longitude, lat, lon), stop.id)
+                held = best.get(station_id)
+                if held is None or entry < held:
+                    best[station_id] = entry
+            if limit is not None and len(best) >= limit:
+                # Every stop not yet read is beyond the bound: the limit-th
+                # station, and each before it, can't gain a nearer stop, and
+                # a station not yet reached can't come before it.
+                distance, _ = heapq.nsmallest(
+                    limit, ((held[0], sid) for sid, held in best.items())
+                )[-1]
+                if distance <= bound:
+                    break
+        ranked = sorted(best.items(), key=lambda item: (item[1][0], item[0]))
+        return [
+            NearbyStation(_located_station(snapshot, station_id), stop_id, distance_m)
+            for station_id, (distance_m, stop_id) in ranked[:limit]
+        ]
 
     async def get_routes_serving(self, stop_id: str) -> list[Route]:
         """Routes with scheduled service at the stop (route-filter picker)."""

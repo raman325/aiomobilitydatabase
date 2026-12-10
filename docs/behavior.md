@@ -397,7 +397,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   keep only a station's boarding stops inside the zone, under the same id
   and name, so `transit.stations_by_id[station.id]` is the whole station
   (its platforms just outside the circle included), with no scan of the
-  stops. `await get_routes_serving_stops(stop_ids)` answers several
+  stops. `stations_nearest`, which has no zone, keeps every boarding stop
+  with coordinates (the whole station but any stop without them). `await get_routes_serving_stops(stop_ids)` answers several
   stops (a station's platforms) in one query: the routes with a scheduled
   call at any of them, each once, by id; an empty `stop_ids` is `[]` with
   no read. `await get_headsigns_serving_stops(stop_ids, route_ids=...)`
@@ -761,7 +762,22 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   It, `stops_in` and `stations_in` read a grid of 0.05-degree cells built
   with the snapshot, off the event loop, so they measure only the stops
   around the zone (every stop when the zone holds a pole or spans more
-  cells than hold a stop). `great_circle_m`
+  cells than hold a stop).
+- **Nearest stations**: `stations_nearest(latitude, longitude, *,
+  limit=None)` returns the `limit` stations nearest a point, with no
+  radius: exactly what `stations_near` returns for a circle about the
+  point holding the whole globe (same records, same order and ties), each
+  station holding every boarding stop of it with coordinates. It reads the
+  same grid outward from the point, in blocks of cells doubling in reach,
+  and stops once it holds `limit` stations no farther than a lower bound
+  on the great-circle distance to every cell not yet read (valid on the
+  sphere: near the poles, where a block may wrap every longitude, and
+  across the antimeridian). So its cost follows the area it reads, not the
+  feed's size: near its answer it measures the stops around the point,
+  where a whole-globe `stations_near` measures every stop; far from every
+  stop (or with `limit=None`) it reads them all. A negative `limit` or a
+  latitude past a pole is a `ValueError`; `limit=0`, or a coordinate that
+  isn't finite, gives `[]`. `great_circle_m`
   and `in_circle` are exported for your own distances, and
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
   antimeridian; none for a circle that holds no point) for the catalog's

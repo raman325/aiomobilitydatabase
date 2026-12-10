@@ -56,6 +56,11 @@ async def main() -> None:
         # stations_in keeps the platforms inside the zone; the whole station,
         # every platform, is stations_by_id[station.id].
         whole = transit.stations_by_id[stations[0].id]
+        # The 25 stations nearest a point, however far, nearest first (no
+        # radius; synchronous, reading only the stops around the point).
+        nearest = transit.stations_nearest(45.52, -122.68, limit=25)
+        for item in nearest:
+            print(item.station.name, item.stop_id, round(item.distance_m))
 
         # Scheduled arrivals merged with realtime (delays, cancellations,
         # new and replacement trips) when the feed publishes TripUpdates.
