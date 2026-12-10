@@ -4282,8 +4282,10 @@ class TransitFeedHandle:
         """
         missing = sorted(set(rt_keys) - memo.calls.keys())
         if missing:
-            for run in await self._index_read(self._index.instance_trip_calls, missing):
-                memo.calls[(run.trip_id, run.service_date)] = run.calls
+            for trip_run in await self._index_read(
+                self._index.instance_trip_calls, missing
+            ):
+                memo.calls[(trip_run.trip_id, trip_run.service_date)] = trip_run.calls
             for instance in missing:
                 memo.calls.setdefault(instance, [])
         resolved: dict[_TripInstance, TripPredictions] = {}
