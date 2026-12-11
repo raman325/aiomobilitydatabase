@@ -656,8 +656,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   not listed, and a catalog version listing no other has no endpoints.
   A GBFS 2.x system publishing several languages lists every file once
   per language: the handle reads English's (`en-US` counts), else the
-  first language listed, whether from the catalog record or from the
-  system's own `gbfs.json`, never a mix of two.
+  language listing the most files, then the tag first in sorted order --
+  never the listing order -- whether from the catalog record or from the
+  system's own `gbfs.json`, and never a mix of two. A file the catalog
+  lists with no language (as it lists `gbfs` for a 2.x system whose
+  `gbfs.json` doesn't list itself) is no language of its own: it joins
+  the language read, whose own files win, and is read alone only when
+  no language lists any.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is

@@ -573,18 +573,42 @@ def _add_endpoint(table: dict[str, str], name: object, url: object) -> None:
 def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
     """Return one language's endpoint table, from one per language listed.
 
-    GBFS 2.x lists every feed once per language the system publishes: the
-    library's preferred language is read if it lists a usable endpoint,
-    else the first language listed that does -- as :func:`_localized`
-    picks text -- and never a mix of two. One listing nothing usable (an
-    empty "en" beside a full "fr") names no endpoints to prefer. ``{}``
-    when no language lists any.
+    GBFS 2.x lists every feed once per language the system publishes, and
+    one language's set is read, never a mix of two: the library's
+    preferred language, else the language listing the most endpoints,
+    then the tag first in sorted order -- so the listing order never
+    picks it. A language listing nothing usable (an empty "en" beside a
+    full "fr") offers nothing to prefer.
+
+    Endpoints listed with no language (none, or a blank tag) are no
+    language of their own. MobilityData's catalog adds ``gbfs`` that way
+    to a 2.x version whose gbfs.json doesn't list itself, and drops a tag
+    it can't read to none. They join the language read, whose own entries
+    win, and are read alone only when no language lists any (every 3.x
+    table). ``{}`` when nothing usable is listed.
     """
-    usable = [(tag, table) for tag, table in tables.items() if table]
-    for tag, table in usable:
-        if is_preferred_language(tag):
-            return table
-    return usable[0][1] if usable else {}
+    shared: dict[str, str] = {}
+    languages: dict[str, dict[str, str]] = {}
+    # Untagged tables merge in a fixed order (None first, then by tag),
+    # so two naming one endpoint differently never depend on listing order.
+    for tag in sorted(
+        (tag for tag in tables if plain_text(tag) is None),
+        key=lambda tag: (tag is not None, str(tag)),
+    ):
+        shared.update(tables[tag])
+    for tag, table in tables.items():
+        if isinstance(tag, str) and plain_text(tag) is not None and table:
+            languages[tag] = table
+    if not languages:
+        return dict(shared)
+    preferred = [tag for tag in languages if is_preferred_language(tag)]
+
+    def merged_size(tag: str) -> int:
+        own = languages[tag]
+        return len(shared) + sum(1 for name in own if name not in shared)
+
+    best = min(preferred or languages, key=lambda tag: (-merged_size(tag), tag))
+    return {**shared, **languages[best]}
 
 
 class GbfsFeedHandle:
