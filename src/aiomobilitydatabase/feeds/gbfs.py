@@ -247,6 +247,27 @@ def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
     return latitude, longitude
 
 
+def _stated_position(
+    row: Mapping[str, Any], found: tuple[float, float] | None
+) -> tuple[str, ...]:
+    """Name each of a row's ``lat``/``lon`` it states but that isn't shown.
+
+    ``found`` is the row's :func:`_position`. Without one, a coordinate
+    the row states (not null, not a blank string) is unreadable: not a
+    finite number, part of a position that is no place, or half a
+    position. Listed by :func:`_unreadable`, ``lat`` before ``lon``.
+    """
+    latitude, longitude = found or (None, None)
+    return _unreadable(
+        {
+            name: None if isinstance(value, str) and not plain_text(value) else value
+            for name in ("lat", "lon")
+            if (value := row.get(name)) is not None
+        },
+        {"lat": latitude, "lon": longitude},
+    )
+
+
 def _vehicle_types(value: Any) -> Mapping[str, int] | None:
     """Normalize a station's ``vehicle_types_available`` to id -> count.
 
@@ -903,7 +924,8 @@ class GbfsFeedHandle:
         status_by_id = {_record_id(row.get("station_id")): row for row in status_rows}
         stations: list[GbfsStation] = []
         for info in info_rows:
-            latitude, longitude = _position(info) or (None, None)
+            found = _position(info)
+            latitude, longitude = found or (None, None)
             if zone is not None and (
                 latitude is None
                 or longitude is None
@@ -952,6 +974,7 @@ class GbfsFeedHandle:
                         status.get("vehicle_types_available")
                     ),
                     rental_uris=_rental_uris(info.get("rental_uris")),
+                    unreadable_fields=_stated_position(info, found),
                 )
             )
         return stations
@@ -1057,9 +1080,12 @@ class GbfsFeedHandle:
                     pricing_plan_id=_record_id(row.get("pricing_plan_id")),
                     rental_uris=_rental_uris(row.get("rental_uris")),
                     available_until=available_until,
-                    unreadable_fields=_unreadable(
-                        {"available_until": until},
-                        {"available_until": available_until},
+                    unreadable_fields=(
+                        *_stated_position(row, found),
+                        *_unreadable(
+                            {"available_until": until},
+                            {"available_until": available_until},
+                        ),
                     ),
                 )
             )

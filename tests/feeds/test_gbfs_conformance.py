@@ -224,6 +224,7 @@ async def test_a_docked_vehicle_without_coordinates_is_kept(
     by_id = {v.id: v for v in await handle.get_vehicles()}
     assert set(by_id) == {"docked", "elsewhere", "loose"}
     assert (by_id["docked"].latitude, by_id["docked"].station_id) == (None, "here")
+    assert by_id["docked"].unreadable_fields == ()  # it states none
     zone = Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
     zoned = await handle.get_vehicles(zone)
     assert sorted(v.id for v in zoned) == ["docked", "loose"]
@@ -237,7 +238,8 @@ async def test_a_latitude_past_a_pole_is_no_position(
     past a pole has no position. The station is listed with None
     coordinates and is in no zone; a docked vehicle is placed at its
     station; a free-floating one past a pole is invalid, as with no
-    coordinates at all."""
+    coordinates at all. Each lists the coordinates it states in
+    ``unreadable_fields``: its None is unknown, not left out."""
     _mock_catalog(mock_api)
     bikes = [
         {"bike_id": "docked", "station_id": "here", "lat": 95.0, "lon": 0.0},
@@ -260,14 +262,67 @@ async def test_a_latitude_past_a_pole_is_no_position(
     by_id = {v.id: v for v in await handle.get_vehicles()}
     assert set(by_id) == {"docked", "loose"}
     assert (by_id["docked"].latitude, by_id["docked"].longitude) == (None, None)
+    assert by_id["docked"].unreadable_fields == ("lat", "lon")
+    assert by_id["loose"].unreadable_fields == ()
     zone = Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
-    assert sorted(v.id for v in await handle.get_vehicles(zone)) == ["docked", "loose"]
+    zoned = {v.id: v for v in await handle.get_vehicles(zone)}
+    assert sorted(zoned) == ["docked", "loose"]
+    # Placed at its station for the zone; the record stays as published.
+    assert (zoned["docked"].latitude, zoned["docked"].unreadable_fields) == (
+        None,
+        ("lat", "lon"),
+    )
     stations_by_id = {s.id: s for s in await handle.get_stations()}
+    assert stations_by_id["here"].unreadable_fields == ()
     for station_id in ("north", "south"):
         found = stations_by_id[station_id]
         assert (found.latitude, found.longitude) == (None, None)
+        assert found.unreadable_fields == ("lat", "lon")
     pole = Circle(latitude=90.0, longitude=0.0, radius_m=math.inf)
     assert [s.id for s in await handle.get_stations(pole)] == ["here"]
+
+
+async def test_a_coordinate_stated_but_not_shown_is_unreadable(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """Half a position is no position, so the half stated is listed; a
+    blank or null coordinate is absent, not listed. ``lat`` and ``lon``
+    come first, in the record's order, before ``available_until``."""
+    _mock_catalog(mock_api)
+    bikes = [
+        {
+            "bike_id": "half",
+            "station_id": "here",
+            "lat": 34.05,
+            "available_until": "tomorrow",
+        },
+        {"bike_id": "blank", "station_id": "here", "lat": "  ", "lon": ""},
+        {"bike_id": "null", "station_id": "here", "lat": None, "lon": None},
+        {"bike_id": "junk", "station_id": "here", "lat": "x", "lon": -118.25},
+    ]
+    stations = [
+        {"station_id": "here", "lat": 34.05, "lon": -118.25},
+        {"station_id": "half", "lon": -118.25},
+        {"station_id": "blank", "lat": " ", "lon": " "},
+    ]
+    mock_api.get("/gbfs/free_bike_status.json", payload=_doc({"bikes": bikes}))
+    mock_api.get("/gbfs/station_information.json", payload=_doc({"stations": stations}))
+    mock_api.get("/gbfs/station_status.json", payload=_doc({"stations": []}))
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    vehicles = {v.id: v.unreadable_fields for v in await handle.get_vehicles()}
+    assert vehicles == {
+        "half": ("lat", "available_until"),
+        "blank": (),
+        "null": (),
+        "junk": ("lat", "lon"),
+    }
+    found = {s.id: s for s in await handle.get_stations()}
+    assert {s.id: s.unreadable_fields for s in found.values()} == {
+        "here": (),
+        "half": ("lon",),
+        "blank": (),
+    }
+    assert (found["half"].latitude, found["half"].longitude) == (None, None)
 
 
 async def test_a_failed_discovery_re_read_keeps_the_last_table(

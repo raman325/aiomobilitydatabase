@@ -581,6 +581,10 @@ async def test_station_coordinates_normalized_and_zone_filter_stays_total(
     assert by_id["stringy"].latitude == 34.05
     assert by_id["junk"].latitude is None
     assert by_id["boolean"].latitude is None
+    # Stated but unusable: both halves of the position are listed.
+    assert by_id["stringy"].unreadable_fields == ()
+    assert by_id["junk"].unreadable_fields == ("lat", "lon")
+    assert by_id["boolean"].unreadable_fields == ("lat", "lon")
     zoned = await handle.get_stations(
         zone=Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
     )

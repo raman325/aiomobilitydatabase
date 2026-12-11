@@ -698,6 +698,52 @@ def _measure(position: Any, name: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _unreadable_measure(position: Any, name: str) -> bool:
+    """Whether a Position states one of its optional numbers unreadably.
+
+    Set, yet not finite: :func:`_measure` reads it as None.
+    """
+    return bool(position.HasField(name)) and not math.isfinite(
+        float(getattr(position, name))
+    )
+
+
+def _vehicle_unreadable(vehicle: gtfs_realtime_pb2.VehiclePosition) -> tuple[str, ...]:
+    """Name the fields a VehiclePosition states but that can't be read.
+
+    Spelled as the spec's fields, from the VehiclePosition message, in the
+    order :class:`VehiclePosition` holds what they become. A position
+    that is no place (a coordinate not finite, a latitude past a pole)
+    lists both coordinates: neither is shown. A bearing, speed or
+    odometer that isn't finite lists itself; so does a start that can't
+    be read (:func:`_unreadable_starts`), and a timestamp no datetime holds
+    (None: the message's stands in only for one not sent). Unset, blank or
+    0 (a timestamp's unset value) is absent, not listed.
+    """
+    position = vehicle.position
+    no_place = vehicle.HasField("position") and (
+        _place(position.latitude, position.longitude) is None
+    )
+    starts = _unreadable_starts(vehicle.trip)
+    return tuple(
+        name
+        for name, unreadable in (
+            ("position.latitude", no_place),
+            ("position.longitude", no_place),
+            ("position.bearing", _unreadable_measure(position, "bearing")),
+            ("position.speed", _unreadable_measure(position, "speed")),
+            ("trip.start_date", "start_date" in starts),
+            ("trip.start_time", "start_time" in starts),
+            ("position.odometer", _unreadable_measure(position, "odometer")),
+            (
+                "timestamp",
+                bool(vehicle.timestamp) and _epoch_to_utc(vehicle.timestamp) is None,
+            ),
+        )
+        if unreadable
+    )
+
+
 def _occupancy_percentage(holder: Any) -> int | None:
     """Read an occupancy_percentage, treating the proto's -1 as unset.
 
@@ -772,7 +818,8 @@ def vehicles_from_message(
     """Extract vehicle positions, resolving route via trip when unset.
 
     A vehicle without a timestamp takes the message's: "consumers must use
-    the message timestamp".
+    the message timestamp". One whose own timestamp no datetime holds has
+    None, named in ``unreadable_fields``.
     """
     vehicles: list[VehiclePosition] = []
     sent = feed_timestamp(message)
@@ -851,8 +898,12 @@ def vehicles_from_message(
                 carriages=_carriages(vehicle),
                 wheelchair_accessible=_rt_wheelchair(vehicle.vehicle),
                 odometer=_measure(vehicle.position, "odometer"),
-                # Unset, 0 and unrepresentable all read as no timestamp.
-                timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
+                # Unset or 0 (its unset value): the message's stands in.
+                # One no datetime holds is the vehicle's own, unreadable:
+                # None, never the feed's time credited to the vehicle.
+                timestamp=(
+                    _epoch_to_utc(vehicle.timestamp) if vehicle.timestamp else sent
+                ),
                 current_status=current_status,
                 congestion_level=congestion,
                 stop_id=stop_id,
@@ -863,6 +914,7 @@ def vehicles_from_message(
                     else None
                 ),
                 license_plate=plain_text(vehicle.vehicle.license_plate),
+                unreadable_fields=_vehicle_unreadable(vehicle),
             )
         )
     return vehicles
@@ -1302,9 +1354,29 @@ def names_no_run(trip: _Started) -> bool:
     TripUpdate, a vehicle's run claim and an alert selector naming no run
     are left out; a blank start is an absent one.
     """
-    return bool(
-        (plain_text(trip.start_date) and _trip_start_date(trip) is None)
-        or (plain_text(trip.start_time) and _trip_start_secs(trip) is None)
+    return bool(_unreadable_starts(trip))
+
+
+def _unreadable_starts(trip: _Started) -> tuple[str, ...]:
+    """Name the starts a descriptor states but that can't be read.
+
+    ``start_date`` then ``start_time``, each when present (not blank) yet
+    read as None: it doesn't parse, or the time is past what a timedelta
+    holds. A blank or absent start is not listed.
+    """
+    return tuple(
+        name
+        for name, unreadable in (
+            (
+                "start_date",
+                plain_text(trip.start_date) and _trip_start_date(trip) is None,
+            ),
+            (
+                "start_time",
+                plain_text(trip.start_time) and _trip_start_secs(trip) is None,
+            ),
+        )
+        if unreadable
     )
 
 

@@ -272,9 +272,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `None` (as a docked GBFS vehicle's are), and no zone includes it. Any
   vehicle's `current_status` is `None` without a `current_stop_sequence`
   (the spec ignores it then), and its `timestamp` falls back to the
-  message's when it sends none. A start stated but unreadable reads as
+  message's when it sends none (or 0, its unset value) -- never when it
+  sends one no datetime holds: that one is the vehicle's own, unreadable,
+  so `timestamp` is `None`, not the feed's time credited to the vehicle. A start stated but unreadable reads as
   `None`, as an absent one does, but the vehicle rides no run (see
-  "An unreadable start names no run").
+  "An unreadable start names no run"). As on GBFS records and
+  `BookingRule`, `unreadable_fields` names what the vehicle states but
+  can't be read, so `None` alone means it wasn't stated. Names are the
+  spec's fields of the VehiclePosition message, in the record's order:
+  `position.latitude` and `position.longitude` (a position that is no
+  place; both are listed), `position.bearing`, `position.speed`,
+  `trip.start_date`, `trip.start_time`, `position.odometer` and
+  `timestamp`. A blank start, or a `timestamp` of 0, is absent and not
+  listed.
 - **Rows name their service day**: `StopArrival.service_date` and
   `UpcomingTrip.service_date` are the GTFS service day of the run a row
   belongs to (an after-midnight departure of Thursday's service, shown
@@ -414,7 +424,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   GTFS-RT vocabularies are: a value newer than this library is `None`, and
   its field is named in the record's `unreadable_fields`, so `None` alone
   means the document left the field out. So is a vehicle's
-  `available_until` when it is stated but names no instant. An
+  `available_until` when it is stated but names no instant, and a
+  station's or vehicle's `lat`/`lon` when stated (not null or blank) but
+  making no usable position -- not a finite number, no place, or half a
+  position -- in the record's order (`lat`, `lon`, then
+  `available_until`). An
   alert has `applies_to(station_id=..., region_id=...)` (no stations or
   regions listed: the whole system) and `is_active(at)`, shaped like a
   GTFS-RT alert's (a naive `at` raises `ValueError`).
@@ -541,7 +555,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one is left out, a DUPLICATED update whose TripProperties start can't
   be read makes no copy, an alert selector with one names nothing, and a
   vehicle with one rides no run's row (a scheduled trip's or a NEW
-  trip's) though it is still returned by `get_vehicles()`. A trip
+  trip's), though `get_vehicles()` still returns it, naming the start in
+  its `unreadable_fields`. A trip
   modification's `start_times` entry that can't be read adds no run (a
   list with no readable entry detours none); a blank entry is no entry,
   so a list of only blanks restricts nothing.
@@ -868,9 +883,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   vehicle, no feed and no box -- and a point that is no place is in no
   zone, however large; `great_circle_m` gives NaN for it. A GTFS-RT
   vehicle or GBFS station or vehicle with such coordinates has no
-  position (both coordinates `None`) but keeps its other readings (a GBFS
-  vehicle at a station is then placed at its station, as one without
-  coordinates is): a GTFS-RT vehicle's
+  position (both coordinates `None`, each one it states named in
+  `unreadable_fields`) but keeps its other readings (a GBFS
+  vehicle at a station is then placed at its station for a zone, as one
+  without coordinates is -- its `station_id` says where it is -- while
+  the record keeps `None` and the list): a GTFS-RT vehicle's
   `bearing`, `speed` and `odometer` are each `None` only when unset or
   not finite themselves.
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the

@@ -832,7 +832,8 @@ class VehiclePosition:
     is IN_TRANSIT_TO, which "is assumed".
     ``timestamp`` is when the position was measured, or, for a vehicle
     that does not say, when the message was built (the spec has consumers
-    "use the message timestamp"); None only when neither says.
+    "use the message timestamp"); None when neither says, and when the
+    vehicle's own can't be read (listed in ``unreadable_fields``).
     ``congestion_level`` is None when unset (its protobuf default,
     UNKNOWN_CONGESTION_LEVEL, carries no information to synthesize);
     ``license_plate`` is the vehicle descriptor's verbatim plate.
@@ -847,8 +848,18 @@ class VehiclePosition:
     start of the service day, as GTFS-Flex windows are) -- the pair that pins
     WHICH instance of a trip this vehicle is running. Without them a
     frequency-based trip's concurrent repetitions cannot be told apart.
-    Both degrade to None on absent or malformed values, like every other
-    RT descriptor here.
+    Both are None when absent or blank, and when stated but unreadable.
+
+    ``unreadable_fields`` names the fields the vehicle states but that
+    can't be read, spelled as the spec's fields of the VehiclePosition
+    message, in this record's order: ``position.latitude`` and
+    ``position.longitude`` (a position that is no place: both listed,
+    both None), ``position.bearing``, ``position.speed`` and
+    ``position.odometer`` (not finite), ``trip.start_date`` and
+    ``trip.start_time`` (they don't parse, or a time past what a duration
+    holds: the vehicle then rides no run), and ``timestamp`` (no datetime
+    holds it: None, where the message's stands in only for a vehicle that
+    sends none). None there means unknown, not absent.
     """
 
     vehicle_id: str | None
@@ -874,6 +885,7 @@ class VehiclePosition:
     stop: Stop | None
     current_stop_sequence: int | None
     license_plate: str | None
+    unreadable_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1111,6 +1123,12 @@ class GbfsStation:
     ``vehicle_types_available`` maps vehicle type id -> count; {} when the
     station publishes an empty breakdown (zero of every type), None when it
     is absent or has no usable entries.
+
+    ``latitude``/``longitude`` are None when the station states no usable
+    position: a coordinate that isn't a finite number, a latitude past a
+    pole, or only half a position. ``unreadable_fields`` then names each
+    of ``lat``/``lon`` the station states (not blank), so None alone means
+    the document left it out.
     """
 
     id: str
@@ -1134,6 +1152,7 @@ class GbfsStation:
     region_id: str | None
     vehicle_types_available: Mapping[str, int] | None
     rental_uris: Mapping[str, str] | None
+    unreadable_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze mapping fields given as plain dicts."""
@@ -1158,7 +1177,9 @@ class GbfsVehicle:
     GBFS reads as "available indefinitely". A value stated but unreadable
     (no offset, so no instant; not a Datetime string at all) is None too,
     and is then named in ``unreadable_fields``, so None alone keeps its
-    spec meaning.
+    spec meaning. So are ``lat``/``lon`` when stated (not blank) but
+    making no usable position, as on :class:`GbfsStation`: a docked
+    vehicle like that is kept, and a zone places it at its station.
     """
 
     id: str
