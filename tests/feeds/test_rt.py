@@ -824,15 +824,24 @@ async def test_a_query_auth_feed_is_revalidated_conditionally(
     assert all(r.query["k"] == "v" for r in mock_api.requests)
 
 
-async def test_a_query_auth_key_named_in_the_url_s_query_still_revalidates(
-    mock_api: MockApi,
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        ("?k=PLACEHOLDER", [("k", "v")]),
+        # Every value of the name goes; the key stands where the first did.
+        ("?a=1&k=x&b=2&k=y", [("a", "1"), ("k", "v"), ("b", "2")]),
+        ("?a=1", [("a", "1"), ("k", "v")]),
+    ],
+    ids=["placeholder", "repeated-among-others", "absent"],
+)
+async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
+    mock_api: MockApi, query: str, sent: list[tuple[str, str]]
 ) -> None:
-    """The producer URL already names the key's parameter: the key is
-    appended beside it, as aiohttp appends params, and the validators kept
-    from that answer name that very URL -- so the next request carries
-    them. (Comparing it with the key put IN PLACE of the URL's value never
-    matched what was sent, and the feed was downloaded every time.)"""
-    url = mock_api.url("/rt") + "?k=PLACEHOLDER"
+    """The producer URL already names the key's parameter: the key replaces
+    it, so the producer sees one value, the key -- as a header key replaces
+    a custom header of its name. The validators kept from that answer name
+    the URL as sent, so the next request carries them."""
+    url = mock_api.url("/rt") + query
     fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
     mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
     mock_api.get("/rt", status=304, headers=fresh)
@@ -847,9 +856,7 @@ async def test_a_query_auth_key_named_in_the_url_s_query_still_revalidates(
         None,
         '"v1"',
     ]
-    assert all(
-        r.query_items == [("k", "PLACEHOLDER"), ("k", "v")] for r in mock_api.requests
-    )
+    assert all(r.query_items == sent for r in mock_api.requests)
 
 
 async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:

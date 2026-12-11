@@ -163,8 +163,11 @@ async def fetch_feed_message(
     ``api_key`` wins over a same-named custom header (case-insensitively:
     the producer sees one header, under ``api_key_name``'s own casing,
     carrying the explicit key) rather than being silently shadowed. Under
-    query auth the key never touches the headers, so a same-named custom
-    header is a different namespace and passes through untouched. Parsing
+    query auth the key likewise replaces a parameter of its name in
+    ``url``'s query (the producer sees one value, the key, where the URL's
+    first one stood), and never touches the headers, so a same-named
+    custom header is a different namespace and passes through untouched.
+    Parsing
     runs in a thread (CPU-bound for large feeds).
 
     With ``validators`` the request is conditional, and a ``304`` comes
