@@ -502,7 +502,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   record). A frequencies.txt trip's call is one entry however many times
   it repeats: its trip's own id, its windows as stated, `frequencies` its
   rows in file order (each a `Frequency`: `start_time`, `end_time`,
-  `headway_secs`, `exact_times`, as frequencies.txt spells them) and
+  `headway_secs`, `exact_times`, as frequencies.txt spells them; a row
+  whose `end_time` is not after its `start_time` makes no start and is
+  left out) and
   `template_departure` the departure of the trip's first timed call. A
   repetition starting at S is the call moved by S minus
   `template_departure`, named `{trip_id}#{S in seconds}`, with the

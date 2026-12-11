@@ -1325,10 +1325,12 @@ def _require_storable_repetitions(
 ) -> None:
     """Refuse a frequency trip whose repetitions shift a time past storage.
 
-    Every time was storable as read, but a repetition adds its shift: one
-    past what SQLite stores -- an INTEGER, as every GTFS time here is --
-    fails the build here, in words, as an unstorable cell does. Checked
-    against the last repetition's start (see :meth:`_Repetitions.latest_by`).
+    Every time was storable as read, but a repetition, made at query time,
+    adds its shift: one whose times would pass what a stored time can be
+    (an SQLite INTEGER) fails the build here, in words, as an unstorable
+    cell does -- so every time a query reads or makes keeps that bound.
+    Checked against the last repetition's start (see
+    :meth:`_Repetitions.latest_by`).
     """
     times = [
         *(secs for row in template for secs in row[1:3]),
@@ -2482,8 +2484,10 @@ class StaticIndex:
         of its first TIMED call by stop_sequence (the loader already lets a
         lone arrival or departure stand for both; sequences never repeat
         within a trip); a trip of one call starts at its arrival. Matches
-        :meth:`_trip_spans`. Runs once all stop_times, frequency
-        repetitions included, are loaded.
+        :meth:`_trip_spans`. Runs once all stop_times are loaded, a
+        frequency trip's calls moved to the template tables: no repetition
+        is stored, nor its first departure (its start, made at query time),
+        and the trip itself, left without calls, has none.
         """
         # Separate statements, not executescript: that commits first, and the
         # build must stay one transaction (see build).
@@ -2804,9 +2808,10 @@ class StaticIndex:
         and stores no more. The trip's own trips row stays, with no calls
         and no first departure, so realtime lookups keyed by the bare
         template id (e.g. vehicle positions) still resolve a route; each
-        repetition reads its trip's row, and carries ``(source_trip_id,
-        start_secs)`` = (template trip id, repetition start), the identity
-        a GTFS-RT TripDescriptor (trip_id + start_time) addresses. A trip
+        repetition reads its trip's row, its id naming the trip and its
+        start (see :func:`_repetition_of`) -- the identity a GTFS-RT
+        TripDescriptor (trip_id + start_time) addresses, which a query's
+        answer carries as ``source_trip_id`` and ``start_secs``. A trip
         whose rows hold no start has no repetition, and no calls. A row
         referencing a trip with no stop_times template is skipped,
         matching the loaders' no-referential-checks policy. A trip id the

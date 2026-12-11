@@ -1337,6 +1337,8 @@ class BookingRule:
 class Frequency:
     """One frequencies.txt row: when a frequency-based trip repeats.
 
+    Only a row that makes a start is one: a row whose ``end_time`` is not
+    after its ``start_time`` repeats the trip at no time, and is left out.
     Field names are the spec's. The trip repeats at ``start_time``, then
     every ``headway_secs`` seconds, while before ``end_time`` (both GTFS
     times: time since the start of the service day; None past what a
@@ -1370,14 +1372,15 @@ class OnDemandService:
     A frequency-based trip's call is one entry, however often the trip
     repeats: ``trip_id`` is the trip's own, the windows are the ones the
     feed states for it, ``frequencies`` are its frequencies.txt rows in file
-    order, and ``template_departure`` is the time its repetitions start from
-    -- the departure of its first timed call that is not a GTFS-Flex window
-    (None, like a window, past what a duration holds). The trip repeats at
-    each start a row makes (a start two rows make is made once, by the row
-    listed first), and its repetition starting at ``S`` is this call moved
-    by ``S - template_departure``: trip id ``{trip_id}#{S in seconds}``,
-    each window moved (None if that falls before the service day starts),
-    and ``exact_times`` that of the row making ``S``. A dated window of a
+    order (those making a start: see :class:`Frequency`), and
+    ``template_departure`` is the time its repetitions start from -- the
+    departure of its first timed call that is not a GTFS-Flex window (None,
+    like a window, past what a duration holds). The trip repeats at each
+    start a row makes (a start two rows make is made once, by the row listed
+    first), and its repetition starting at ``S`` is this call moved by ``S -
+    template_departure``: trip id ``{trip_id}#{S in seconds}``, each window
+    moved (None if that falls before the service day starts), and
+    ``exact_times`` that of the row making ``S``. A dated window of a
     repetition (:class:`OnDemandWindow`) carries that repetition as its
     ``service``. On every other call ``frequencies`` is empty and
     ``template_departure`` None.
