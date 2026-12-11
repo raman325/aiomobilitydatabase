@@ -1268,6 +1268,21 @@ def _record_trip_id(
     return alternative.get(ref, "") if ref is not None else ""
 
 
+def _reported_again(
+    vehicle: VehiclePosition, claimants: Sequence[VehiclePosition]
+) -> bool:
+    """Whether ``vehicle`` is one of ``claimants`` reported a second time.
+
+    A vehicle id names its vehicle, so the same id is the same vehicle. A
+    vehicle reporting no id is named by its report alone: an identical one
+    (two feeds, or one url listed twice) is that vehicle again, while two
+    different id-less reports are two vehicles.
+    """
+    if vehicle.vehicle_id:
+        return any(other.vehicle_id == vehicle.vehicle_id for other in claimants)
+    return any(not other.vehicle_id and other == vehicle for other in claimants)
+
+
 def _vehicle_index(
     claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
     positions: Sequence[VehiclePosition],
@@ -1280,8 +1295,8 @@ def _vehicle_index(
     two of those vehicles claim the same run: that is a genuinely ambiguous
     feed, not a resolvable one, and guessing would put the wrong vehicle on
     the map. One vehicle reported twice (two feeds, or one url listed
-    twice) is one claimant, not two. The vehicle itself keeps what it
-    reported.
+    twice) is one claimant, not two (see :func:`_reported_again`). The
+    vehicle itself keeps what it reported.
     """
     by_vehicle_id = {
         vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
@@ -1294,10 +1309,7 @@ def _vehicle_index(
         held = best.get(key)
         if held is None or precedence > held[0]:
             best[key] = (precedence, [vehicle])
-        elif precedence == held[0] and not (
-            vehicle.vehicle_id
-            and any(other.vehicle_id == vehicle.vehicle_id for other in held[1])
-        ):
+        elif precedence == held[0] and not _reported_again(vehicle, held[1]):
             held[1].append(vehicle)
     # Only ids the schedule does not know: a vehicle on a scheduled trip
     # rides that trip's run, never an extra trip reusing its id.
@@ -1305,10 +1317,7 @@ def _vehicle_index(
     for vehicle in positions:
         if vehicle.trip_id and vehicle.trip_id not in scheduled_trip_ids:
             named = by_trip.setdefault(vehicle.trip_id, [])
-            if not (
-                vehicle.vehicle_id
-                and any(other.vehicle_id == vehicle.vehicle_id for other in named)
-            ):
+            if not _reported_again(vehicle, named):
                 named.append(vehicle)
     return _Vehicles(
         by_vehicle_id,
