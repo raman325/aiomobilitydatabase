@@ -739,12 +739,12 @@ _TYPE_CELLS = st.one_of(
     ),
     st.sampled_from([("", None), ("real", None)]),
 )
-# Text survives a CSV round trip except a bare carriage return (read as a
-# newline) and control characters.
+# Text survives a CSV round trip but for control characters, and loses
+# the whitespace around it (GTFS: extra spaces "should be removed"): a cell
+# of whitespace alone is blank.
 _TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), max_size=6)
-_TEXT_CELLS = _TEXT.map(lambda text: (text, text or None))
-# An id cell of whitespace alone is blank.
-_ID_CELLS = _TEXT.map(lambda text: (text, text if text.strip() else None))
+_TEXT_CELLS = _TEXT.map(lambda text: (text, text.strip() or None))
+_ID_CELLS = _TEXT_CELLS
 
 _NOTICE_COLUMNS = (
     "prior_notice_duration_min",
@@ -826,7 +826,7 @@ def _location_group_files(
             max_size=8,
         )
     )
-    names = {group_id: name or None for group_id, name in groups if group_id}
+    names = {group_id: name.strip() or None for group_id, name in groups if group_id}
     stops: dict[str, dict[str, None]] = {}
     for group_id, stop_id in members:
         if group_id and stop_id:

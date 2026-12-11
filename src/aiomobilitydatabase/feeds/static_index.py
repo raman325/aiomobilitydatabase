@@ -696,9 +696,38 @@ _READ_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+class _TrimmedCells:
+    """A csv reader whose every cell, the header's too, is read trimmed.
+
+    GTFS: "Extra spaces between fields or field names should be removed.
+    Many parsers consider the spaces to be part of the value, which may
+    cause errors." Whitespace around a cell is not part of its value, nor
+    of a field name: `` stop_id`` names the stop_id column, and a cell of
+    spaces is an empty one (as MobilityData's validator reads them). One
+    rule for every file and every cell, so no loader trims, or forgets
+    to, on its own. Whitespace inside a value is the value's.
+    """
+
+    def __init__(self, reader: Iterator[list[str]], line_num: Callable[[], int]):
+        self._reader = reader
+        self._line_num = line_num
+
+    def __iter__(self) -> _TrimmedCells:
+        return self
+
+    def __next__(self) -> list[str]:
+        return [cell.strip() for cell in next(self._reader)]
+
+    @property
+    def line_num(self) -> int:
+        """The source line reached, as csv's own reader counts it."""
+        return self._line_num()
+
+
 class _FullRowReader(csv.DictReader[str]):
     """A DictReader that refuses a row whose cells don't fit the header.
 
+    Its cells and field names are read trimmed (see :class:`_TrimmedCells`).
     RFC 4180 has each record carry the header's field count (maintainer's
     choices, in every file):
 
@@ -711,6 +740,11 @@ class _FullRowReader(csv.DictReader[str]):
       Extra cells that are all blank (``a,b,c,,``) are harmless and dropped.
     """
 
+    def __init__(self, f: Iterable[str]) -> None:
+        super().__init__(f)
+        raw = self.reader
+        self.reader = _TrimmedCells(raw, lambda: raw.line_num)  # type: ignore[assignment]
+
     def __next__(self) -> dict[str, str]:
         row = super().__next__()
         if None in row.values():
@@ -719,7 +753,7 @@ class _FullRowReader(csv.DictReader[str]):
             )
         # DictReader keeps a long row's extra cells as a list under restkey.
         extras: list[str] = row.pop(self.restkey, [])  # type: ignore[assignment]
-        if any(cell.strip() for cell in extras):
+        if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
         return row
 
@@ -748,11 +782,16 @@ def _read_csv[T](
     error being handled would become the new one's ``__context__``, and
     contextlib's frame, kept on the traceback, would still hold it as a
     local (a codec error carries the file's bytes).
+
+    The text is read with ``newline=""``, as the csv module requires: line
+    endings reach csv untranslated, so a quoted field keeps a CR or CRLF it
+    holds (RFC 4180) instead of reading back as LF.
     """
     fp = _open_member(archive, filename)
     with fp:
         try:
-            return read(fp, _FullRowReader(io.TextIOWrapper(fp, encoding="utf-8-sig")))
+            text = io.TextIOWrapper(fp, encoding="utf-8-sig", newline="")
+            return read(fp, _FullRowReader(text))
         except _READ_ERRORS as err:
             reason = _reason(err)
     raise FeedParseError(f"Malformed {filename}: {reason}")
@@ -1560,7 +1599,8 @@ class StaticIndex:
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
         catalog's ``timezone_name`` is used only when agency.txt names no
-        valid zone (absent file, blank cell, unknown name).
+        valid zone in any row (absent file, blank cells, unknown names): the
+        first row's unknown name doesn't hide a later row's valid one.
         """
         _stop_if_cancelled(cancelled)
         step = _checkpointed(progress, cancelled)
@@ -1748,18 +1788,22 @@ class StaticIndex:
 
     @staticmethod
     def _timezone_from_agency(archive: zipfile.ZipFile, names: set[str]) -> str | None:
-        """Return the first non-blank agency_timezone in agency.txt, if any.
+        """Return the first valid agency_timezone in agency.txt, if any.
 
-        Read before the loaders run, so an unreadable file (not UTF-8, a
-        ragged row) fails here as the loaders would: FeedParseError.
+        GTFS requires every agency to name the same zone, so the first one
+        that is a zone at all is the feed's: a blank cell or an unknown name
+        on an earlier row is passed over, not taken as agency.txt naming
+        none. Read before the loaders run, so an unreadable file (not
+        UTF-8, a ragged row) fails here as the loaders would:
+        FeedParseError.
         """
         if "agency.txt" not in names:
             return None
 
         def first_zone(_fp: IO[bytes], reader: csv.DictReader[str]) -> str | None:
             for row in reader:
-                tz_name = (row.get("agency_timezone") or "").strip()
-                if tz_name:
+                tz_name = row.get("agency_timezone") or ""
+                if tz_name and _valid_zone(tz_name):
                     return tz_name
             return None
 
@@ -2013,7 +2057,21 @@ class StaticIndex:
         stop_sequence values "MUST increase along the trip": a trip
         repeating one among its calls, fixed or Flex, fails the build (see
         :meth:`_refuse_repeated_sequences`).
+
+        A call names its place by ``stop_id``, ``location_id`` or
+        ``location_group_id`` (stop_id is required where neither of the
+        others is defined): a header with none of these columns -- field
+        names are case-sensitive -- states no call's place and fails the
+        build, rather than every row being skipped into an empty schedule.
         """
+        if reader.fieldnames is not None and not {
+            "stop_id",
+            *_FLEX_PLACE_COLUMNS,
+        } & set(reader.fieldnames):
+            raise _RefusedError(
+                "no stop_id, location_id or location_group_id column names a "
+                "call's place"
+            )
         rows: list[tuple[object, ...]] = []
         flex_rows: list[tuple[object, ...]] = []
         sql = "INSERT INTO stop_times VALUES (?,?,?,?,?,?,?,?,?)"

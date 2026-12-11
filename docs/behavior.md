@@ -321,6 +321,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   no accessibility information, black-on-white route colours).
   Out-of-vocabulary values degrade to `None`, so descriptive metadata never
   fails a build. Consumers decide what to keep.
+- **Every dataset file is read as RFC 4180 CSV, one rule for all**: a
+  quoted field keeps the line breaks it holds, CR and CRLF included, as
+  written. Whitespace around a field name or value is not part of it (GTFS:
+  extra spaces "should be removed. Many parsers consider the spaces to be
+  part of the value, which may cause errors"), so ` stop_id ` names the
+  `stop_id` column, a padded value is read without its padding, and a cell
+  of whitespace alone is an empty one wherever it appears. Field names are
+  otherwise case-sensitive: a `stop_times.txt` with no `stop_id`,
+  `location_id` or `location_group_id` column names no call's place and
+  fails the build. The feed's zone is the first valid `agency_timezone` in
+  `agency.txt`, whichever row states it.
 - **Numbers are ASCII-strict, and strictness follows the field's role**: a
   GTFS number must be plain ASCII digits, so a Unicode decimal (`٨`), a sign
   prefix, or Python's `1_0` underscore grouping is never quietly reinterpreted
