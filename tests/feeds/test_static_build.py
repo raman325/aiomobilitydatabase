@@ -676,7 +676,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_trips_source",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        13,
+        14,
         {
             "agencies": [
                 "email",

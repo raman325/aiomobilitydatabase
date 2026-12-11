@@ -59,12 +59,15 @@ from .models import (
 # v5: calendar and calendar_dates dates stored canonical (YYYYMMDD, or NULL
 #     when unparseable) -- same columns, different contents, so old caches
 #     must not be reused.
+# v14: every cell read trimmed and CR kept in quoted cells, so text and
+#     blank cells store differently; agency.txt's first VALID zone in meta.
+#     Same columns, different contents.
 # BUMP THIS whenever _SCHEMA changes. A cache stamped with an older
 # version is discarded and rebuilt; leaving the number alone makes a
 # stale cache pass validation and then fail on the first query for a
 # column it does not have. test_schema_fingerprint_matches_version
 # fails if the two drift apart.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _BATCH_SIZE = 5000
 _SECONDS_OR_MINUTES_PER_UNIT = 60
 
