@@ -337,7 +337,10 @@ def _text_plans(root: Any) -> dict[str, _TextPlan | None]:
             if entry is not None and entry.GetOptions().map_entry:
                 key, value = entry.fields_by_name["key"], entry.fields_by_name["value"]
                 string_keys = key.type == key.TYPE_STRING
-                if string_keys or leads(value):
+                # Planned whatever the keys: string keys alone must not
+                # leave the values' own type unplanned, and so unvisited.
+                value_leads = leads(value)
+                if string_keys or value_leads:
                     maps.append((described.name, string_keys, value))
             elif not leads(described):
                 continue
