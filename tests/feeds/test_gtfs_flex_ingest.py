@@ -741,10 +741,12 @@ _TYPE_CELLS = st.one_of(
     st.sampled_from([("", None), ("real", None)]),
 )
 # Text survives a CSV round trip but for control characters, and loses
-# the whitespace around it (GTFS: extra spaces "should be removed"): a cell
-# of whitespace alone is blank.
+# the spaces around it (GTFS: extra spaces "should be removed"; every
+# character at or below U+0020, as MobilityData's validator trims): a cell
+# of those alone is blank.
+_GTFS_SPACES = "".join(map(chr, range(0x21)))
 _TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), max_size=6)
-_TEXT_CELLS = _TEXT.map(lambda text: (text, text.strip() or None))
+_TEXT_CELLS = _TEXT.map(lambda text: (text, text.strip(_GTFS_SPACES) or None))
 _ID_CELLS = _TEXT_CELLS
 
 _NOTICE_COLUMNS = (
@@ -803,7 +805,7 @@ def _booking_rules_files(draw: st.DrawFn) -> tuple[str, list[BookingRule]]:
         unreadable = tuple(
             column
             for column in _NOTICE_COLUMNS
-            if row.get(column, "").strip() and values[column] is None
+            if row.get(column, "").strip(_GTFS_SPACES) and values[column] is None
         )
         if rule_id:
             expected[rule_id] = BookingRule(
@@ -827,7 +829,11 @@ def _location_group_files(
             max_size=8,
         )
     )
-    names = {group_id: name.strip() or None for group_id, name in groups if group_id}
+    names = {
+        group_id: name.strip(_GTFS_SPACES) or None
+        for group_id, name in groups
+        if group_id
+    }
     stops: dict[str, dict[str, None]] = {}
     for group_id, stop_id in members:
         if group_id and stop_id:

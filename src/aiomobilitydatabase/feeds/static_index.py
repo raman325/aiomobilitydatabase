@@ -442,6 +442,18 @@ class _RefusedError(ValueError):
     """A cell or row the library refused, in the library's own words."""
 
 
+# Around a cell, what GTFS's "extra spaces" are trimmed as: every character
+# at or below U+0020 -- as MobilityData's validator trims (Java's
+# String.trim) -- and never other Unicode whitespace, which is the value's:
+# a name of U+3000 alone is that name, and U+00A0 before a number no space.
+_TRIMMED = "".join(map(chr, range(0x21)))
+
+
+def _trim(text: str) -> str:
+    """Return ``text`` without the characters at or below U+0020 around it."""
+    return text.strip(_TRIMMED)
+
+
 def _coordinate(value: str, field: str, limit: float) -> float | None:
     """Parse a stop_lat/stop_lon cell: None when blank.
 
@@ -453,9 +465,9 @@ def _coordinate(value: str, field: str, limit: float) -> float | None:
     the value as written, not its double: ``90.000000000000001`` is past
     the pole, though its double is 90.0 (see :func:`_past_limit`).
     """
-    if not value.strip():
+    if not _trim(value):
         return None
-    parsed = ascii_number(value)  # spaces and tabs only: no Unicode strip
+    parsed = ascii_number(value)  # trimmed (see _trim): no Unicode strip
     if parsed is None:
         raise _RefusedError(f"{field} is not a finite decimal number: {value!r}")
     if _past_limit(parsed, limit, lambda: exact_number(value)):
@@ -532,7 +544,7 @@ def _strict_int(value: str, field: str) -> int:
     ``parse_gtfs_time``, and the same reasoning: a corrupt structural
     value that silently parses is worse than a failed build.
     """
-    if (parsed := _ascii_int(value.strip())) is None:
+    if (parsed := _ascii_int(_trim(value))) is None:
         raise FeedParseError(f"Invalid GTFS {field}: {value!r}")
     return parsed
 
@@ -559,7 +571,7 @@ def parse_gtfs_time(value: str) -> int | None:
     is, so an 18-digit hour converts and then overflows at INSERT. The
     total is checked here instead.
     """
-    value = value.strip()
+    value = _trim(value)
     if not value:
         return None
     parts = value.split(":")
@@ -598,7 +610,7 @@ def _lenient_int(value: str | None) -> int | None:
     """
     if value is None:
         return None
-    return _ascii_int(value.strip())
+    return _ascii_int(_trim(value))
 
 
 _GTFS_DATE_LENGTH = 8  # YYYYMMDD
@@ -614,7 +626,7 @@ def _lenient_date(value: str | None) -> date | None:
     """
     if value is None:
         return None
-    value = value.strip()
+    value = _trim(value)
     if len(value) != _GTFS_DATE_LENGTH or not _ascii_digits(value):
         return None
     try:
@@ -668,7 +680,7 @@ def _stored_timepoint(value: str | None) -> int | None:
     the column must mean "unknown", not "absent" -- the absent-means-exact
     default would otherwise be indistinguishable from a bad value.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return 1
     parsed = _lenient_int(value)
     return parsed if parsed in (0, 1) else None
@@ -684,14 +696,14 @@ def _defaulted_int(value: str | None, default: int) -> int | None:
     blank cell is ``default``, not unknown. Anything else parses as
     :func:`_lenient_int` does: garbage stays NULL, surfacing as None.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return default
     return _lenient_int(value)
 
 
 def _defaulted_text(value: str | None, default: str) -> str:
     """Return a text cell, or GTFS's default when omitted or empty (colours)."""
-    return value if value is not None and value.strip() else default
+    return value if value is not None and _trim(value) else default
 
 
 # What a corrupt archive can raise while it, or one of its members, is
@@ -747,11 +759,13 @@ class _TrimmedCells:
 
     GTFS: "Extra spaces between fields or field names should be removed.
     Many parsers consider the spaces to be part of the value, which may
-    cause errors." Whitespace around a cell is not part of its value, nor
-    of a field name: `` stop_id`` names the stop_id column, and a cell of
-    spaces is an empty one (as MobilityData's validator reads them). One
-    rule for every file and every cell, so no loader trims, or forgets
-    to, on its own. Whitespace inside a value is the value's.
+    cause errors." Spaces around a cell are not part of its value, nor of
+    a field name: `` stop_id`` names the stop_id column, and a cell of
+    spaces is an empty one (as MobilityData's validator reads them, see
+    :func:`_trim`: every character at or below U+0020, no other Unicode
+    whitespace). One rule for every file and every cell, so no loader
+    trims, or forgets to, on its own. Whitespace inside a value is the
+    value's.
     """
 
     def __init__(self, reader: Iterator[list[str]], line_num: Callable[[], int]):
@@ -759,7 +773,7 @@ class _TrimmedCells:
         self._line_num = line_num
 
     def __next__(self) -> list[str]:
-        return [cell.strip() for cell in next(self._reader)]
+        return [_trim(cell) for cell in next(self._reader)]
 
     @property
     def line_num(self) -> int:
@@ -1003,7 +1017,7 @@ def _location_row(feature: object) -> tuple[str, str | None, str | None, str] | 
     if not isinstance(feature, dict) or feature.get("type") != "Feature":
         return None
     location_id = _geojson_text(feature.get("id"))
-    if location_id is None or not location_id.strip():
+    if location_id is None or not _trim(location_id):
         return None
     polygons = _polygons(feature.get("geometry"))
     if polygons is None:
@@ -1244,7 +1258,7 @@ def _later(when: datetime | None, shift: timedelta) -> datetime | None:
 def _cell(row: dict[str, str], column: str) -> str | None:
     """Return a row's cell, or None when absent or blank."""
     value = row.get(column) or ""
-    return value if value.strip() else None
+    return value if _trim(value) else None
 
 
 _FLEX_INSERT_SQL = "INSERT INTO flex_stop_times VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -3133,7 +3147,7 @@ class StaticIndex:
                 if parse is _lenient_time and gtfs_time_offset(value) is None:
                     value = None  # past timedelta's range: not a usable time
                 notice[field] = value
-                if value is None and cell is not None and cell.strip():
+                if value is None and cell is not None and _trim(cell):
                     unreadable.append(field)
             rows.append(
                 (

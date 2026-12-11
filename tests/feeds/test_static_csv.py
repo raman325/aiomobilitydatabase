@@ -87,6 +87,38 @@ def test_whitespace_around_a_name_or_value_is_not_part_of_it(
     assert _dump(_build(tmp_path, padded)) == plain
 
 
+@pytest.mark.parametrize("pad", ["\x00", "\x1f", "\x0b\x0c"])
+def test_every_character_up_to_a_space_is_trimmed(tmp_path: Path, pad: str) -> None:
+    """MobilityData's validator trims every character at or below U+0020,
+    control characters too: the padded dataset builds as the plain one."""
+    plain = _dump(_build(tmp_path, _FILES))
+    padded = {member: _padded(content, pad) for member, content in _FILES.items()}
+    assert _dump(_build(tmp_path, padded)) == plain
+
+
+def test_other_unicode_whitespace_is_part_of_a_value(tmp_path: Path) -> None:
+    """Beyond U+0020 whitespace is the value's: a name of an ideographic
+    space alone is that name, not a missing one."""
+    stops = _FILES["stops.txt"] + "S9,\u3000,34.0,-118.0,,\n"
+    index = _build(tmp_path, {**_FILES, "stops.txt": stops})
+    try:
+        names = {stop.id: stop.name for stop in index.stops()}
+    finally:
+        index.close()
+    assert names["S9"] == "\u3000"
+
+
+@pytest.mark.parametrize("pad", ["\u00a0", "\u3000", "\u2003"])
+def test_a_coordinate_beside_other_whitespace_is_no_number(
+    tmp_path: Path, pad: str
+) -> None:
+    """``U+00A0 1`` is no decimal: the build refuses it, as any other cell
+    that spells no coordinate."""
+    stops = _FILES["stops.txt"] + f"S9,Nine,{pad}1,-118.0,,\n"
+    with pytest.raises(FeedParseError, match="stop_lat is not a finite decimal"):
+        _build(tmp_path, {**_FILES, "stops.txt": stops}).close()
+
+
 def test_a_whitespace_only_weekday_is_an_empty_one(tmp_path: Path) -> None:
     """calendar.txt: a weekday cell holding only spaces builds exactly as
     an empty one does, never fails the build where the empty one doesn't."""

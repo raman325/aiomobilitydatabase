@@ -126,7 +126,7 @@ class _Feed(NamedTuple):
 
 
 def _exactness(cell: str) -> int | None:
-    if not cell.strip():
+    if not cell.strip("".join(map(chr, range(0x21)))):
         return 0
     return int(cell) if cell in ("0", "1") else None
 
