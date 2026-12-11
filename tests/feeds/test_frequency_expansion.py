@@ -123,6 +123,7 @@ class _Feed(NamedTuple):
     repetitions: dict[str, _Repetition]
     trip_ids: list[str]  # every trip id the feed states, repetitions too
     sources: list[str]  # every trip id a producer could name
+    base_day: date  # the first of the days queries ask about
 
 
 def _exactness(cell: str) -> int | None:
@@ -205,10 +206,23 @@ def _draw_calls(rnd: random.Random) -> list[_Call]:
 
 
 def _draw_rows(rnd: random.Random) -> list[tuple[int, int, int, str]]:
-    """frequencies.txt rows: past 24:00, overlapping, empty, long-reaching."""
+    """frequencies.txt rows: past 24:00, overlapping, empty, long-reaching,
+    seconds apart, or many."""
     rows: list[tuple[int, int, int, str]] = []
+    if rnd.random() < 0.1:  # many rows, a few repetitions each
+        for _ in range(rnd.randint(10, 80)):
+            start = rnd.randint(0, 30 * 3600)
+            headway = rnd.randint(1, 900)
+            span = headway * rnd.randint(1, 3) - rnd.randint(0, headway - 1)
+            rows.append((start, start + span, headway, rnd.choice(("", "0", "1"))))
+        return rows
     for _ in range(rnd.randint(1, 3)):
         exact = rnd.choice(("", "0", "1", "x"))
+        if rnd.random() < 0.1:  # a headway of seconds
+            headway = rnd.randint(1, 30)
+            start = rnd.randint(0, 30 * 3600)
+            rows.append((start, start + rnd.randint(1, 300), headway, exact))
+            continue
         if rnd.random() < 0.15:  # repetitions reaching days past their day
             headway = rnd.randint(36_000, 200_000)
             start = rnd.randint(0, 30 * 3600)
@@ -268,22 +282,36 @@ def _repeated(call: _Call, trip_id: str, shift: int, exact: int | None) -> str:
 type _Template = tuple[list[_Call], list[tuple[int, int, int, str]]]
 
 
+def _gtfs_date(day: date) -> str:
+    return f"{day.year:04d}{day.month:02d}{day.day:02d}"
+
+
 def _draw_feed(  # noqa: PLR0915 -- one draw per feed file, kept in file order
-    rnd: random.Random, given: Sequence[_Template] | None = None
+    rnd: random.Random,
+    given: Sequence[_Template] | None = None,
+    base_day: date = _BASE_DAY,
 ) -> _Feed:
-    """Draw a feed, or one with the ``given`` frequency templates (calls, rows)."""
+    """Draw a feed, or one with the ``given`` frequency templates (calls, rows).
+
+    Its service runs ``_DAYS`` days from ``base_day`` -- or, one time in
+    five, years either side of them (a long calendar), within datetime's.
+    """
     timezone = rnd.choice(("UTC", "America/New_York"))
     weekdays = [rnd.choice(("0", "1")) for _ in range(7)]
     weekdays[rnd.randrange(7)] = "1"
-    end_day = (_BASE_DAY + timedelta(days=_DAYS - 1)).strftime("%Y%m%d")
-    start_day = _BASE_DAY.strftime("%Y%m%d")
+    first, last = base_day, base_day + timedelta(days=_DAYS - 1)
+    if given is None and rnd.random() < 0.2:
+        first -= timedelta(days=min(rnd.randint(1, 4000), (first - date.min).days))
+        last += timedelta(days=min(rnd.randint(1, 4000), (date.max - last).days))
+    end_day = _gtfs_date(last)
+    start_day = _gtfs_date(first)
     calendar = (
         "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
         "start_date,end_date\n"
         f"WK,{','.join(weekdays)},{start_day},{end_day}\n"
         f"ALL,1,1,1,1,1,1,1,{start_day},{end_day}\n"
     )
-    removed = (_BASE_DAY + timedelta(days=rnd.randrange(_DAYS))).strftime("%Y%m%d")
+    removed = _gtfs_date(base_day + timedelta(days=rnd.randrange(_DAYS)))
     calendar_dates = "service_id,date,exception_type\n"
     if given is None:
         calendar_dates += f"ALL,{removed},2\n"
@@ -413,7 +441,7 @@ def _draw_feed(  # noqa: PLR0915 -- one draw per feed file, kept in file order
             ]
         ),
     }
-    return _Feed(files, expanded, repetitions, trip_ids, sources)
+    return _Feed(files, expanded, repetitions, trip_ids, sources, base_day)
 
 
 class _Pair(NamedTuple):
@@ -444,15 +472,29 @@ class _Pair(NamedTuple):
         return value
 
 
-def _instant(rnd: random.Random) -> datetime:
-    start = datetime.combine(_BASE_DAY, datetime.min.time(), tzinfo=UTC)
-    return start + timedelta(seconds=rnd.randint(-86_400, (_DAYS + 3) * 86_400))
+def _instant(rnd: random.Random, base_day: date) -> datetime:
+    """An instant from the day before ``base_day`` to days after the feed's."""
+    start = datetime.combine(base_day, datetime.min.time(), tzinfo=UTC)
+    room = (datetime.max.replace(tzinfo=UTC) - start) // timedelta(seconds=1)
+    return start + timedelta(
+        seconds=rnd.randint(-86_400, min((_DAYS + 3) * 86_400, room))
+    )
 
 
-def _check_windows(pair: _Pair, rnd: random.Random) -> None:
+def _days(base_day: date) -> list[date]:
+    """The days queries name: the feed's own, and one either side (if any)."""
+    room = (date.max - base_day).days
+    return [
+        base_day + timedelta(days=offset)
+        for offset in range(-1, _DAYS + 1)
+        if offset <= room
+    ]
+
+
+def _check_windows(pair: _Pair, rnd: random.Random, base_day: date) -> None:
     lazy, stored = pair.lazy, pair.stored
     for _ in range(3):
-        now = _instant(rnd)
+        now = _instant(rnd, base_day)
         lookahead = timedelta(seconds=rnd.randint(0, 40 * 3600))
         grace = rnd.choice((timedelta(0), timedelta(hours=1)))
         stops = rnd.sample(_STOPS, rnd.randint(1, len(_STOPS)))
@@ -482,10 +524,15 @@ def _check_windows(pair: _Pair, rnd: random.Random) -> None:
 
 def _check_runs(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
     lazy, stored = pair.lazy, pair.stored
-    days = [_BASE_DAY + timedelta(days=offset) for offset in range(-1, _DAYS + 1)]
+    days = _days(feed.base_day)
     named = [*feed.trip_ids, "F1#x", "F1#", "nope", "F2#7#", "F3#-60"]
     instances = [
         (rnd.choice(named), rnd.choice(days)) for _ in range(rnd.randint(0, 12))
+    ]
+    # And runs of the last day, whose long-reaching times pass datetime's
+    # last instant from a day near it.
+    instances += [
+        (trip_id, days[-1]) for trip_id in rnd.sample(named, min(len(named), 8))
     ]
     stops = rnd.sample(_STOPS, rnd.randint(1, len(_STOPS)))
     assert lazy.instance_trip_calls(instances) == pair.identity(
@@ -501,7 +548,7 @@ def _check_runs(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
     )
     assert lazy.routes_for_trips(named) == stored.routes_for_trips(named)
     assert lazy.trip_summaries(named) == stored.trip_summaries(named)
-    now = _instant(rnd)
+    now = _instant(rnd, feed.base_day)
     plain = [trip_id for trip_id in named if trip_id not in pair.repetitions]
     assert lazy.current_service_dates(named, now) == (
         stored.current_service_dates(plain, now)
@@ -509,7 +556,7 @@ def _check_runs(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
     assert lazy.plain_trip_starts(named) == stored.plain_trip_starts(plain)
 
 
-def _check_places(pair: _Pair, rnd: random.Random) -> None:
+def _check_places(pair: _Pair, rnd: random.Random, base_day: date) -> None:
     lazy, stored = pair.lazy, pair.stored
     for stop_id in _STOPS:
         assert lazy.routes_serving(stop_id) == stored.routes_serving(stop_id)
@@ -548,7 +595,7 @@ def _check_places(pair: _Pair, rnd: random.Random) -> None:
     assert by_call(repeated_rows(calls)) == by_call(
         pair.identity(stored.on_demand_rows([], ["G1"], list(_STOPS)))
     )
-    _check_on_demand_windows(pair, calls, rnd)
+    _check_on_demand_windows(pair, calls, rnd, base_day)
 
 
 def _datable(row: OnDemandRow) -> DatableCall | None:
@@ -593,14 +640,23 @@ def _dated(
 
 
 def _check_on_demand_windows(
-    pair: _Pair, calls: list[OnDemandRow], rnd: random.Random
+    pair: _Pair, calls: list[OnDemandRow], rnd: random.Random, base_day: date
 ) -> None:
     """Dated windows: a repetition's are those of its trip written out."""
     stored_calls = pair.stored.on_demand_rows([], ["G1"], list(_STOPS))
     for _ in range(3):
         # Half a second past one: a window ending in that second is gone.
-        start = _instant(rnd) + rnd.choice([timedelta(0), timedelta(seconds=0.5)])
-        end = rnd.choice([None, start + timedelta(hours=rnd.randint(0, 60))])
+        start = _instant(rnd, base_day) + rnd.choice(
+            [timedelta(0), timedelta(seconds=0.5)]
+        )
+        latest = datetime.max.replace(tzinfo=UTC)
+        end = rnd.choice(
+            [
+                None,
+                min(latest - timedelta(hours=60), start)
+                + timedelta(hours=rnd.randint(0, 60)),
+            ]
+        )
         limit = rnd.choice([1, 3, 40]) if end is None else rnd.choice([None, 2])
         assert _dated(pair.lazy, calls, start, end, limit) == _dated(
             pair.stored, stored_calls, start, end, limit
@@ -632,7 +688,7 @@ def _check_realtime(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
             if stored.trips_serving(by_template.get(source, [source]), stops)
         }
         assert lazy.trips_serving(named, stops) == expected
-    days = [_BASE_DAY + timedelta(days=offset) for offset in range(-1, _DAYS + 1)]
+    days = _days(feed.base_day)
     keys: list[tuple[str, date | None, int | None]] = []
     for _ in range(12):
         source = rnd.choice(named)
@@ -716,30 +772,94 @@ def _slot_runs(
     return found
 
 
+def _check_skip(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
+    """Repetitions left out by ``skip`` are those the stored answer drops."""
+    templates = sorted({r.template for r in feed.repetitions.values()})
+    skip: dict[tuple[str, date], list[tuple[int, int]]] = {}
+    for _ in range(rnd.randint(0, 6) if templates else 0):
+        template, day = rnd.choice(templates), rnd.choice(_days(feed.base_day))
+        starts = [r.start for r in feed.repetitions.values() if r.template == template]
+        lo = rnd.choice([*starts, rnd.randint(-100, 200_000)])
+        hi = lo + rnd.choice([0, 1, 600, 5000, 100_000])
+        skip.setdefault((template, day), []).append((lo, hi))
+
+    def kept(rows: list[Any]) -> list[Any]:
+        return [
+            row
+            for row in rows
+            if (repetition := feed.repetitions.get(row.trip_id)) is None
+            or not any(
+                lo <= repetition.start <= hi
+                for lo, hi in skip.get((repetition.template, row.service_date), ())
+            )
+        ]
+
+    for _ in range(3):
+        now = _instant(rnd, feed.base_day)
+        lookahead = timedelta(seconds=rnd.randint(0, 40 * 3600))
+        grace = rnd.choice((timedelta(0), timedelta(hours=1)))
+        stops = rnd.sample(_STOPS, rnd.randint(1, len(_STOPS)))
+        assert pair.lazy.upcoming_departures(
+            stops, None, now, lookahead, None, grace=grace, skip=skip
+        ) == kept(
+            pair.identity(
+                pair.stored.upcoming_departures(
+                    stops, None, now, lookahead, None, grace=grace
+                )
+            )
+        )
+        origin, destination = rnd.choice(_STOPS), rnd.choice(_STOPS)
+        assert pair.lazy.upcoming_trips(
+            origin, destination, now, lookahead, grace=grace, skip=skip
+        ) == kept(
+            pair.identity(
+                pair.stored.upcoming_trips(
+                    origin, destination, now, lookahead, grace=grace
+                )
+            )
+        )
+
+
+# Days at datetime's ends too: around the last instant a scan reads
+# (9999-12-01), runs whose times pass datetime's last (a calendar ending
+# 9999-12-31), and days that start before its first or near it.
+_BASE_DAYS = [
+    _BASE_DAY,
+    date(9999, 11, 27),
+    date(9999, 12, 20),
+    date(9999, 12, 26),
+    date(1, 1, 4),
+    date(1, 1, 5),
+]
+
+
+@pytest.mark.parametrize("base_day", _BASE_DAYS)
 @settings(
     max_examples=60,
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
 )
 @given(st.integers(0, 2**32))
-def test_queries_answer_as_stored_repetitions_do(seed: int) -> None:
+def test_queries_answer_as_stored_repetitions_do(base_day: date, seed: int) -> None:
     """Every schedule query sees each repetition as if it were stored.
 
     Generated feeds hold exact_times 0, 1, empty and unparseable rows,
     spans past 24:00:00 and days past their service day, rows sharing
     starts (the first row listed wins one), rows with no repetition,
-    templates timed backwards, departing before arriving, starting on
-    Flex windows, with untimed stops, with no trips.txt row, and trip ids
-    shaped like repetition ids that are none.
+    headways of seconds, trips of many rows, calendars of years, templates
+    timed backwards, departing before arriving, starting on Flex windows,
+    with untimed stops, with no trips.txt row, and trip ids shaped like
+    repetition ids that are none; days at datetime's ends included.
     """
     rnd = random.Random(seed)
-    feed = _draw_feed(rnd)
+    feed = _draw_feed(rnd, base_day=base_day)
     pair = _Pair(_zip_index(feed.files), _zip_index(feed.expanded), feed.repetitions)
     try:
-        _check_windows(pair, rnd)
+        _check_windows(pair, rnd, base_day)
         _check_runs(pair, feed, rnd)
-        _check_places(pair, rnd)
+        _check_places(pair, rnd, base_day)
         _check_realtime(pair, feed, rnd)
+        _check_skip(pair, feed, rnd)
     finally:
         pair.lazy.close()
         pair.stored.close()

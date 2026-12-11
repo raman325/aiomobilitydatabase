@@ -4280,7 +4280,9 @@ class StaticIndex:
         can be placed by arithmetic: the caller starts at the service's
         first day and skips windows ending before ``at``. Day starts only
         increase, so it is the day after the one ``at - secs`` falls in,
-        unless that day starts exactly then.
+        unless that day starts exactly then. Past the range's last instant
+        the day is placed from that instant instead: an earlier day, whose
+        windows ending before ``at`` the caller skips alike.
         """
         try:
             point = at - timedelta(seconds=secs)
@@ -4288,6 +4290,7 @@ class StaticIndex:
             return None
         if point < _EARLIEST_INSTANT:
             return None
+        point = min(point, _LATEST_INSTANT - timedelta(microseconds=1))
         day = self._service_day_of(point)
         if self._service_day_start(day) == point:
             return day
@@ -5196,7 +5199,7 @@ class StaticIndex:
         window_start = now - grace
         # Clamped so a window reaching the end of datetime (an explicit far
         # end, or a calendar running "forever") never overflows date math.
-        window_end = min(now + lookahead, _LATEST_INSTANT)
+        window_end = now + min(lookahead, _LATEST_INSTANT - now)
         if self._first_service_date() is None:
             return  # no service can run on any day
         local_today = window_start.astimezone(self._tz).date()
@@ -6049,8 +6052,10 @@ class _OnDemandDating:
                     continue
                 return  # past the end of datetime: nothing later dates
             if window_end < self._start:
-                # Before start: only near the dated range's start, where
+                # Before start: only near the dated range's ends, where
                 # _first_day_reaching can't place the first reaching day.
+                if candidate == date.max:
+                    return
                 candidate = index._next_service_day(
                     call.service_id, candidate + timedelta(days=1)
                 )

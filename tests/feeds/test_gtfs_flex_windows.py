@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.geo import Circle
 from aiomobilitydatabase.feeds.models import BookingType, Frequency, OnDemandWindow
-from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.static_index import DatableCall, StaticIndex
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
@@ -410,6 +410,48 @@ def test_a_window_ending_before_start_is_skipped_in_year_one(
     start = datetime(1, 1, 3, 8, 30, tzinfo=UTC)
     windows = _windows(_build(tmp_path, feed), _AT_Z, start=start, limit=2)
     assert [w.service_date for w in windows] == [date(1, 1, 3), date(1, 1, 4)]
+
+
+def test_a_start_on_datetimes_last_day_dates_nothing_and_never_overflows(
+    tmp_path: Path,
+) -> None:
+    """Asked at noon on 9999-12-31 -- past the last instant a scan dates
+    (the handle refuses it; the index answers) -- a plain and a repeated
+    call on a calendar through that day date nothing: no window reaching
+    then starts by 9999-12-01."""
+    feed = _feed(
+        trips="route_id,service_id,trip_id\nR,S,T\nR,S,U\n",
+        stop_times=_REPEATED_ZONE_CALL + "U,,,,Z,08:05:00,09:00:00,1,2,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\n"
+        "T,08:00:00,08:30:00,3600\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991201,99991231\n",
+    )
+    feed["locations.geojson"] = _ZONE
+    index = _build(tmp_path, feed)
+    try:
+        rows = index.on_demand_rows(["Z"], [], [])
+        calls = [
+            DatableCall(
+                row.trip_id,
+                row.stop_sequence,
+                row.service_id,
+                row.start_window_secs,
+                row.end_window_secs,
+                None,
+                None,
+                tuple((f.start, f.end, f.headway) for f in row.frequencies),
+                row.template_departure_secs,
+            )
+            for row in rows
+            if row.start_window_secs is not None and row.end_window_secs is not None
+        ]
+        assert len(calls) == 2
+        start = datetime(9999, 12, 31, 12, tzinfo=UTC)
+        assert index.on_demand_windows(calls, start, None, 3) == []
+        assert index.upcoming_departures(["S0"], None, start, timedelta(days=1)) == []
+    finally:
+        index.close()
 
 
 def test_a_blank_service_id_counts_calendar_days(tmp_path: Path) -> None:
