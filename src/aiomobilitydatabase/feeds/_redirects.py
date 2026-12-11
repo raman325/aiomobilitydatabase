@@ -212,21 +212,53 @@ def _resource(url: URL) -> URL:
     return url.with_user(None).with_fragment(None)
 
 
+def _query_name(part: str) -> str:
+    """Return the name one raw query part gives, decoded as yarl reads it."""
+    return next(iter(URL.build(query_string=part, encoded=True).query), "")
+
+
+def _with_param(query: str, name: str, value: str) -> str:
+    """Return the raw ``query`` carrying ``value``, and only it, as ``name``.
+
+    The encoded ``name=value`` stands where the first part naming ``name``
+    stood (each part's name decoded as yarl reads it), the others naming
+    it go, and it is appended when none does. Every other part is kept
+    byte for byte: a flag without ``=``, ``%20`` or ``+``, a ``;``.
+    """
+    pair = URL.build(query={name: value}).raw_query_string
+    parts: list[str] = []
+    placed = False
+    for part in query.split("&") if query else ():
+        if not part or _query_name(part) != name:
+            parts.append(part)
+        elif not placed:
+            parts.append(pair)
+            placed = True
+    if placed:
+        return "&".join(parts)
+    return f"{query}{pair}" if not query or query.endswith("&") else f"{query}&{pair}"
+
+
 def requested(url: str, params: Mapping[str, str]) -> URL:
     """Return the resource a first hop asks for: ``url`` with ``params``.
 
     The one rule for what a request names (see :func:`_resource`). Each of
     ``params`` replaces every value the URL's own query gives its name, in
-    the place of the first (``update_query``): the request carries one
-    value per name, the given one -- an API key in place of a placeholder
-    the producer URL holds under the key's name, as a header key replaces a
-    custom header of its name. :func:`get_withholding` sends exactly this
-    URL, so the URL a response answers for (``response.url``), the one
-    validators kept from it name, and the one a later request asks for are
-    one value.
+    the place of the first, and the rest of the query is sent as written
+    (see :func:`_with_param`): the request carries one value per name, the
+    given one -- an API key in place of a placeholder the producer URL
+    holds under the key's name, as a header key replaces a custom header
+    of its name. :func:`get_withholding` sends exactly this URL, so the URL
+    a response answers for (``response.url``), the one validators kept
+    from it name, and the one a later request asks for are one value.
     """
     resource = _resource(URL(url))
-    return resource.update_query(params) if params else resource
+    if not params:
+        return resource
+    query = resource.raw_query_string
+    for name, value in params.items():
+        query = _with_param(query, name, value)
+    return URL(f"{resource.with_query(None)}?{query}", encoded=True)
 
 
 def _resolve(base: URL, location: str, session: aiohttp.ClientSession, url: str) -> URL:

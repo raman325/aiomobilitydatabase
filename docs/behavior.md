@@ -858,7 +858,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   distinct from the refresh token used to authenticate with the catalog itself.
   The key replaces whatever the producer URL already gives its name (a
   placeholder query parameter, or a custom header in any casing): the
-  request carries one value, the key.
+  request carries one value, the key, in the place of the first, and the
+  rest of the producer URL's query exactly as written.
   The one key goes to every GTFS-RT feed the catalog links to the handle and
   marks as needing authentication, at each feed's own origin -- which can be
   another vendor's than the agency's that issued the key, as the catalog

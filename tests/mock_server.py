@@ -32,6 +32,8 @@ class RecordedRequest:
     # the query string (aiohttp's raw_path includes it when present).
     raw_path: str = ""
     query_items: list[tuple[str, str]] = field(default_factory=list)
+    # The query exactly as the request line carried it (no "?").
+    raw_query: str = ""
 
 
 @dataclass
@@ -104,6 +106,7 @@ class MockApi:
                 headers=dict(request.headers),
                 raw_path=request.raw_path.split("?", 1)[0],
                 query_items=list(request.query.items()),
+                raw_query=request.raw_path.partition("?")[2],
             )
         )
         queue = self._queues.get((request.method, request.path), deque())

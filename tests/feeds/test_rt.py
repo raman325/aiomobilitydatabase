@@ -825,22 +825,33 @@ async def test_a_query_auth_feed_is_revalidated_conditionally(
 
 
 @pytest.mark.parametrize(
-    ("query", "sent"),
+    ("query", "name", "key", "sent"),
     [
-        ("?k=PLACEHOLDER", [("k", "v")]),
+        pytest.param("?k=PLACEHOLDER", "k", "v", "k=v", id="placeholder"),
         # Every value of the name goes; the key stands where the first did.
-        ("?a=1&k=x&b=2&k=y", [("a", "1"), ("k", "v"), ("b", "2")]),
-        ("?a=1", [("a", "1"), ("k", "v")]),
+        pytest.param("?a=1&k=x&b=2&k=y", "k", "v", "a=1&k=v&b=2", id="repeated"),
+        pytest.param("?a=1", "k", "v", "a=1&k=v", id="absent"),
+        pytest.param("", "k", "v", "k=v", id="no-query"),
+        pytest.param("?a=1&", "k", "v", "a=1&k=v", id="trailing-separator"),
+        # Every other part goes byte for byte, as the producer wrote it.
+        pytest.param("?flag&k=PH", "k", "v", "flag&k=v", id="flag-without-value"),
+        pytest.param("?a=b%20c&d=e+f&k=PH", "k", "v", "a=b%20c&d=e+f&k=v", id="space"),
+        pytest.param("?a=1;b=2&k=PH", "k", "v", "a=1;b=2&k=v", id="semicolon"),
+        # A part names the key by its decoded name, as yarl reads it.
+        pytest.param("?k%26=PH&a=1", "k&", "v", "k%26=v&a=1", id="encoded-name"),
+        pytest.param("?k+y=PH&k%20y=x", "k y", "v", "k+y=v", id="spaced-name"),
+        # The key itself is encoded as a query value.
+        pytest.param("?a=1", "k", "a b&c", "a=1&k=a+b%26c", id="encoded-key"),
     ],
-    ids=["placeholder", "repeated-among-others", "absent"],
 )
 async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
-    mock_api: MockApi, query: str, sent: list[tuple[str, str]]
+    mock_api: MockApi, query: str, name: str, key: str, sent: str
 ) -> None:
     """The producer URL already names the key's parameter: the key replaces
     it, so the producer sees one value, the key -- as a header key replaces
-    a custom header of its name. The validators kept from that answer name
-    the URL as sent, so the next request carries them."""
+    a custom header of its name -- and every other part of the query as
+    the producer wrote it, on the request line. The validators kept from
+    that answer name the URL as sent, so the next request carries them."""
     url = mock_api.url("/rt") + query
     fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
     mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
@@ -848,7 +859,12 @@ async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
     cache: FreshnessCache[gtfs_realtime_pb2.FeedMessage] = FreshnessCache()
     async with aiohttp.ClientSession() as session:
         fetch = partial(
-            fetch_feed_message, session, url, auth_type=1, api_key_name="k", api_key="v"
+            fetch_feed_message,
+            session,
+            url,
+            auth_type=1,
+            api_key_name=name,
+            api_key=key,
         )
         first = await cache.get(url, fetch)
         assert await cache.get(url, fetch) is first
@@ -856,7 +872,7 @@ async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
         None,
         '"v1"',
     ]
-    assert all(r.query_items == sent for r in mock_api.requests)
+    assert [r.raw_query for r in mock_api.requests] == [sent, sent]
 
 
 async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:
