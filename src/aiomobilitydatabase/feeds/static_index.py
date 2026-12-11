@@ -1099,37 +1099,82 @@ def _stored_polygons(value: object) -> tuple[FlexPolygon, ...]:
 type _StopRow = tuple[Any, ...]
 
 
-def _ancestor(
-    by_id: Mapping[str, _StopRow],
-    row: _StopRow,
-    climb: Callable[[_StopRow], bool],
-) -> _StopRow:
-    """Walk ``parent_station`` up from ``row`` while ``climb(row)`` holds.
+def _chain_tops(by_id: Mapping[str, _StopRow]) -> dict[str, str]:
+    """Map each stop to the top of its ``parent_station`` chain.
 
-    Stops at the first row with no (known) parent, or before revisiting a
-    stop: a ``parent_station`` cycle ends the chain instead of looping.
+    The stop a walk up from it ends at: the first with no (known) parent,
+    or -- the walk stopping before it revisits a stop -- on a cycle, the
+    cycle member just before where the walk entered it. Each chain is
+    followed once, iteratively, and its answer kept for every stop on it,
+    so the work is linear in the stops however long their chains (a walk
+    per stop was quadratic).
     """
-    seen = {row[0]}
-    while climb(row) and (parent := by_id.get(row[4])) is not None:
-        if parent[0] in seen:
-            break
-        seen.add(parent[0])
-        row = parent
-    return row
+    tops: dict[str, str] = {}
+    for first in by_id:
+        path: list[str] = []
+        on_path: dict[str, int] = {}
+        stop_id = first
+        while stop_id not in tops:
+            on_path[stop_id] = len(path)
+            path.append(stop_id)
+            parent = by_id[stop_id][4]
+            if parent not in by_id:
+                top = stop_id  # no (known) parent: the chain's top
+                break
+            if parent in on_path:
+                # A cycle path[entry:]: a walk from any member goes round
+                # and stops at the member before it; one from below stops
+                # at the member before the entry, the cycle's last.
+                entry = on_path[parent]
+                cycle = path[entry:]
+                for index, member in enumerate(cycle):
+                    tops[member] = cycle[index - 1]
+                top = cycle[-1]
+                path = path[:entry]
+                break
+            stop_id = parent
+        else:
+            top = tops[stop_id]
+        for stop_id in path:
+            tops[stop_id] = top
+    return tops
 
 
-def _resolved_boarding(by_id: Mapping[str, _StopRow], row: _StopRow) -> int | None:
-    """Resolve a stop's wheelchair_boarding through GTFS's parent inheritance.
+def _resolved_boardings(by_id: Mapping[str, _StopRow]) -> dict[str, int | None]:
+    """Resolve each stop's wheelchair_boarding through GTFS's parent inheritance.
 
     0 or empty (stored 0) "will inherit ... from the parent station, if
     specified in the parent": the nearest ancestor saying 1 or 2 decides;
-    none doing so (a 0, an unusable cell, a cycle) leaves 0.
+    none doing so (a 0, an unusable cell, a cycle) leaves 0. Another value
+    is the stop's own. Each chain is followed once, as in
+    :func:`_chain_tops`: a cycle reached through 0s alone is all 0s, so it
+    resolves to 0.
     """
-    own: int | None = row[8]
-    if own != 0:
-        return own
-    source: int | None = _ancestor(by_id, row, lambda r: r[8] == 0)[8]
-    return source if source in (1, 2) else 0
+    resolved: dict[str, int | None] = {}
+    for first, row in by_id.items():
+        if row[8] != 0:
+            resolved[first] = row[8]
+            continue
+        path: list[str] = []
+        on_path: set[str] = set()
+        stop_id = first
+        while True:
+            path.append(stop_id)
+            on_path.add(stop_id)
+            parent = by_id.get(by_id[stop_id][4])
+            if parent is None or parent[0] in on_path:
+                value: int | None = 0  # no parent, or a cycle of 0s
+                break
+            if parent[8] != 0:
+                value = parent[8] if parent[8] in (1, 2) else 0
+                break
+            if parent[0] in resolved:
+                value = resolved[parent[0]]
+                break
+            stop_id = parent[0]
+        for stop_id in path:
+            resolved[stop_id] = value
+    return resolved
 
 
 def _valid_zone(name: str) -> bool:
@@ -2846,6 +2891,9 @@ class StaticIndex:
         resolve through the parent's own resolved value, so a boarding area
         under a platform under a station reads the station's. A parent id
         naming no stop, or a ``parent_station`` cycle, ends the chain there.
+        Every chain is resolved once, its answers kept for the stops below
+        (see :func:`_chain_tops`): linear in the stops, however long their
+        chains.
         """
         rows = self._query(
             "SELECT id, name, lat, lon, parent_station, location_type, "
@@ -2854,6 +2902,8 @@ class StaticIndex:
             "FROM stops ORDER BY name, id"
         )
         by_id = {row[0]: row for row in rows}
+        tops = _chain_tops(by_id)
+        boardings = _resolved_boardings(by_id)
         return [
             Stop(
                 id=row[0],
@@ -2864,14 +2914,11 @@ class StaticIndex:
                 location_type=_enum_or_none(StopLocationType, row[5]),
                 stop_code=row[6],
                 platform_code=row[7],
-                wheelchair_boarding=_enum_or_none(
-                    WheelchairAccess, _resolved_boarding(by_id, row)
-                ),
+                wheelchair_boarding=_enum_or_none(WheelchairAccess, boardings[row[0]]),
                 description=row[9],
                 url=row[10],
                 zone_id=row[11],
-                timezone=_ancestor(by_id, row, lambda _: True)[12]
-                or self.timezone_name,
+                timezone=by_id[tops[row[0]]][12] or self.timezone_name,
             )
             for row in rows
         ]
