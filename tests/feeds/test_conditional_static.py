@@ -1109,10 +1109,30 @@ async def test_what_a_request_is_predicted_to_carry() -> None:
         pytest.param(
             {}, "u:p@", {"authorization": "Bearer t"}, id="credentials-replace-header"
         ),
+        # A name the caller's headers repeat goes once, its first value
+        # (get_withholding sends them as a dict), credentials or not.
+        pytest.param(
+            {},
+            "",
+            CIMultiDict([("X-A", "1"), ("X-A", "2")]),
+            id="repeated-request-header",
+        ),
+        pytest.param(
+            {},
+            "",
+            CIMultiDict([("Host", "a.example"), ("Host", "b.example")]),
+            id="repeated-request-host",
+        ),
+        pytest.param(
+            {},
+            "u:p@",
+            CIMultiDict([("X-A", "1"), ("X-A", "2")]),
+            id="repeated-request-header-with-credentials",
+        ),
     ],
 )
 async def test_the_prediction_is_every_field_the_request_carries(
-    defaults: Mapping[str, str], userinfo: str, headers: dict[str, str]
+    defaults: Mapping[str, str], userinfo: str, headers: Mapping[str, str]
 ) -> None:
     # The oracle is the request as a server receives it: every field the
     # prediction names, with exactly its values, and nothing else but the

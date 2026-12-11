@@ -176,20 +176,22 @@ def _with_userinfo(
     return {**kept, "Authorization": _basic(*userinfo)}, bool(authorization)
 
 
-def sent_headers(url: str, headers: Mapping[str, str]) -> Mapping[str, str]:
+def sent_headers(url: str, headers: Mapping[str, str]) -> dict[str, str]:
     """Return the headers :func:`get_withholding` sends ``url``'s first hop.
 
-    ``headers`` with the URL's credentials as the Basic auth that replaces
-    any Authorization among them (see :func:`_with_userinfo`); the cache's
-    validators aside. What a prediction of the request's fields starts
-    from (:func:`._freshness.request_fields`). (A key placed in
-    Authorization beside them refuses the request instead: nothing to
-    predict.)
+    ``headers`` as it sends them, ``dict(headers)`` (a name a multidict
+    repeats goes once, with its first value), with the URL's credentials as
+    the Basic auth that replaces any Authorization among them (see
+    :func:`_with_userinfo`); the cache's validators aside. What a
+    prediction of the request's fields starts from
+    (:func:`._freshness.request_fields`). (A key placed in Authorization
+    beside them refuses the request instead: nothing to predict.)
     """
+    sent = dict(headers)
     parsed = URL(url)
     if not has_credentials(parsed):
-        return headers  # as given: a multidict may repeat a name
-    return _with_userinfo(headers, (parsed.user, parsed.password), None, url)[0]
+        return sent
+    return _with_userinfo(sent, (parsed.user, parsed.password), None, url)[0]
 
 
 def _remaining(deadline: float | None, url: str) -> float | None:
@@ -355,7 +357,7 @@ async def get_withholding(
     withheld = CREDENTIAL_HEADERS | ({secret.lower()} if secret else set())
     history: list[aiohttp.ClientResponse] = []
     target = URL(url)
-    sent = dict(headers)
+    sent = dict(headers)  # the one reading of them sent_headers() predicts
     # Credentials in the URL: sent for the first hop, and kept while the
     # chain stays in their origin. Sent as Basic auth by the library, the URL
     # stripped of them: whether aiohttp derives auth from a URL (3.10 skips a
