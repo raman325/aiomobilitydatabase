@@ -1119,23 +1119,48 @@ def _box(ring: Sequence[_IntPoint]) -> tuple[int, int, int, int]:
 def _holes_overlap(holes: list[list[_IntPoint]]) -> bool:
     """Return whether any two holes overlap (rings meeting only at vertices).
 
-    Swept by box: only holes whose boxes overlap are compared, each way --
-    if no arc of either lies inside the other, their interiors are apart.
+    Two such holes overlap exactly when a point of one, on an arc between
+    vertices it shares with another hole, lies inside the other: each arc
+    lies wholly on one side of every other ring (see :func:`_arc_points`;
+    split at every vertex shared with any hole, each arc is within one
+    split at the vertices shared with any one). Only holes whose boxes
+    overlap are paired, by a sweep; each pair hands each hole the other's
+    points inside its box (a bisection by x), and each hole then places
+    all the points it was handed in one pass over its edges
+    (:func:`_positions`). So a hole is read once, not once per hole near
+    it: many small holes in a detailed hole's box cost its edges once.
     """
     boxes = [_box(hole) for hole in holes]
-    corners = [set(hole) for hole in holes]
+    rings_at: defaultdict[_IntPoint, int] = defaultdict(int)
+    for hole in holes:
+        for point in set(hole):
+            rings_at[point] += 1
+    shared = {point for point, count in rings_at.items() if count > 1}
+    points = [sorted(_arc_points(hole, shared)) for hole in holes]
+    xs = [[point[0] for point in found] for found in points]
+    handed: defaultdict[int, list[_IntPoint]] = defaultdict(list)
+
+    def hand(source: int, target: int) -> None:
+        """Hand ``target`` the points of ``source`` inside its box."""
+        x0, y0, x1, y1 = boxes[target]
+        low = bisect.bisect_left(xs[source], x0)
+        high = bisect.bisect_right(xs[source], x1)
+        handed[target].extend(
+            point for point in points[source][low:high] if y0 <= point[1] <= y1
+        )
+
     active: list[int] = []
     for h in sorted(range(len(holes)), key=lambda k: boxes[k][0]):
         active = [g for g in active if boxes[g][2] >= boxes[h][0]]
         for g in active:
             if boxes[g][3] < boxes[h][1] or boxes[h][3] < boxes[g][1]:
                 continue
-            for inner, outer in ((h, g), (g, h)):
-                shared = corners[inner] & corners[outer]
-                if 1 in _positions(_arc_points(holes[inner], shared), holes[outer]):
-                    return True
+            hand(h, g)
+            hand(g, h)
         active.append(h)
-    return False
+    return any(
+        1 in _positions(found, holes[target]) for target, found in handed.items()
+    )
 
 
 def _interior_disconnected(rings: list[list[_IntPoint]]) -> bool:

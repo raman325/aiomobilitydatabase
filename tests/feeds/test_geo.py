@@ -606,6 +606,65 @@ def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
     assert time.perf_counter() - started < 10
 
 
+def _crescent(count: int) -> list[tuple[float, float]]:
+    """A detailed crescent of radius 9 to 10, open on the east."""
+    outer = [
+        (10 * math.cos(math.radians(a)), 10 * math.sin(math.radians(a)))
+        for a in (10 + 340 * k / count for k in range(count + 1))
+    ]
+    inner = [
+        (9 * math.cos(math.radians(a)), 9 * math.sin(math.radians(a)))
+        for a in (350 - 340 * k / count for k in range(count + 1))
+    ]
+    return _ring(*outer, *inner)
+
+
+def test_small_holes_in_a_detailed_hole_s_box_read_its_edges_once() -> None:
+    """400 small holes inside a 20,000-edge hole's box, though outside the
+    hole: each hole is read once with every point handed to it, not once
+    per hole near it (400 reads of 20,000 edges)."""
+    side = 20
+    holes = [
+        _ring(
+            (-6 + 12 * i / side, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side + 0.01),
+            (-6 + 12 * i / side, -6 + 12 * j / side + 0.01),
+        )
+        for i in range(side)
+        for j in range(side)
+    ]
+    exterior = _ring((-20, -20), (20, -20), (20, 20), (-20, 20))
+    rings = [exterior, _crescent(10_000), *holes]
+    read: list[int] = []
+    positions = geo._positions
+
+    def counted(points: Any, ring: Any) -> list[int]:
+        read.append(len(ring))
+        return positions(points, ring)
+
+    with patch.object(geo, "_positions", counted):
+        assert polygon_is_valid(rings)
+    assert sum(read) <= 2 * sum(len(ring) for ring in rings)
+    # A small hole inside the crescent's band is still found.
+    band = _ring((9.4, -0.01), (9.5, -0.01), (9.5, 0.01), (9.4, 0.01))
+    rotated = [(-x, y) for x, y in band]
+    assert not polygon_is_valid([exterior, _crescent(10_000), *holes, rotated])
+
+
+def test_holes_overlapping_between_shared_vertices_overlap() -> None:
+    """Each hole's first edge lies outside the other, but the diagonal of
+    the triangle, between the two corners it shares with the square, runs
+    through the square: the arcs are split at shared vertices. (Holes
+    sharing two vertices also cut the interior apart, which
+    polygon_is_valid refuses anyway; the overlap test stands alone.)"""
+    square = [(4, 4), (0, 4), (0, 0), (4, 0), (4, 4)]
+    triangle = [(4, 4), (5, -1), (0, 0), (4, 4)]
+    holes = _exact_rings([square, triangle])
+    assert geo._holes_overlap(holes)
+    assert geo._holes_overlap(holes[::-1])
+
+
 def test_fine_detail_in_a_coarse_zone_stays_near_linear() -> None:
     """A dense run of tiny edges inside one coarse cell is split finer,
     not paired all against all."""
