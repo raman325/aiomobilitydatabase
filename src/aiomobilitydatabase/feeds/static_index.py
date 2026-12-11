@@ -21,6 +21,7 @@ import sys
 import tempfile
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -842,9 +843,9 @@ class _FullRowReader(csv.DictReader[str]):
         if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
         if self._duplicated is None:
-            names = self.fieldnames or ()
+            counts = Counter(self.fieldnames or ())
             self._duplicated = frozenset(
-                name for name in names if names.count(name) > 1
+                name for name, count in counts.items() if count > 1
             )
         return _DuplicatedColumnsRow(row, self._duplicated) if self._duplicated else row
 

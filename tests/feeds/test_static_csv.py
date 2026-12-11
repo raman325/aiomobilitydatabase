@@ -1,6 +1,7 @@
 """How the static build reads a dataset file's CSV: one rule for every file."""
 
 import io
+import time
 import zipfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -149,6 +150,21 @@ def test_an_unread_column_named_twice_changes_nothing(tmp_path: Path) -> None:
         _with_column(_FILES["stops.txt"], "tts_stop_name", "a"), "tts_stop_name", "b"
     )
     assert _dump(_build(tmp_path, {**_FILES, "stops.txt": stops})) == plain
+
+
+def test_a_wide_header_is_read_at_once(tmp_path: Path) -> None:
+    """60,000 columns, two of them a repeated unread one: finding the
+    repeated names counts each name once, never each against every other."""
+    header, *rows = _FILES["stops.txt"].splitlines()
+    extra = [f"x{n}" for n in range(60_000)] + ["x0"]
+    wide = "".join(
+        f"{line},{','.join(cells)}\n"
+        for line, cells in [(header, extra)]
+        + [(row, [""] * len(extra)) for row in rows]
+    )
+    started = time.perf_counter()
+    _build(tmp_path, {**_FILES, "stops.txt": wide}).close()
+    assert time.perf_counter() - started < 5
 
 
 def test_a_whitespace_only_weekday_is_an_empty_one(tmp_path: Path) -> None:
