@@ -773,6 +773,53 @@ async def test_a_query_auth_feed_is_revalidated_conditionally(
     assert all(r.query["k"] == "v" for r in mock_api.requests)
 
 
+async def test_a_query_auth_key_named_in_the_url_s_query_still_revalidates(
+    mock_api: MockApi,
+) -> None:
+    """The producer URL already names the key's parameter: the key is
+    appended beside it, as aiohttp appends params, and the validators kept
+    from that answer name that very URL -- so the next request carries
+    them. (Comparing it with the key put IN PLACE of the URL's value never
+    matched what was sent, and the feed was downloaded every time.)"""
+    url = mock_api.url("/rt") + "?k=PLACEHOLDER"
+    fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
+    mock_api.get("/rt", status=304, headers=fresh)
+    cache: FreshnessCache[gtfs_realtime_pb2.FeedMessage] = FreshnessCache()
+    async with aiohttp.ClientSession() as session:
+        fetch = partial(
+            fetch_feed_message, session, url, auth_type=1, api_key_name="k", api_key="v"
+        )
+        first = await cache.get(url, fetch)
+        assert await cache.get(url, fetch) is first
+    assert [r.headers.get("If-None-Match") for r in mock_api.requests] == [
+        None,
+        '"v1"',
+    ]
+    assert all(
+        r.query_items == [("k", "PLACEHOLDER"), ("k", "v")] for r in mock_api.requests
+    )
+
+
+async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:
+    """A fragment is no part of the resource (RFC 9110 section 7.1) and is
+    never sent: validators kept from the answer revalidate a URL that has
+    one."""
+    url = mock_api.url("/rt") + "#vehicles"
+    fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
+    mock_api.get("/rt", status=304, headers=fresh)
+    cache: FreshnessCache[gtfs_realtime_pb2.FeedMessage] = FreshnessCache()
+    async with aiohttp.ClientSession() as session:
+        fetch = partial(fetch_feed_message, session, url)
+        first = await cache.get(url, fetch)
+        assert await cache.get(url, fetch) is first
+    assert [r.headers.get("If-None-Match") for r in mock_api.requests] == [
+        None,
+        '"v1"',
+    ]
+
+
 async def test_a_credentialed_fetch_revalidates_across_origins(
     mock_api: MockApi,
 ) -> None:

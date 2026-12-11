@@ -473,6 +473,29 @@ async def test_direct_gbfs_non_preferred_language_fallback(
     assert len(await handle.get_stations()) == 2
 
 
+async def test_a_discovery_url_with_a_fragment_revalidates_with_its_etag(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """The fragment is never sent nor part of the resource (RFC 9110
+    section 7.1): the discovery document's re-read is a conditional
+    request, not a download."""
+    base = mock_api.url()
+    validators = {"ETag": '"d1"', "Cache-Control": "no-cache"}
+    mock_api.get(
+        "/gbfs3/gbfs.json",
+        payload=_current(with_base(DISCOVERY_30, base)),
+        headers=validators,
+    )
+    mock_api.get("/gbfs3/gbfs.json", status=304, headers=validators)
+    mock_api.get("/gbfs3/system_information.json", payload=SYSTEM_INFO_30)
+    handle = await direct_client.get_gbfs_feed_from_url(
+        mock_api.url("/gbfs3/gbfs.json") + "#en"
+    )
+    assert (await handle.get_system_info()).system_id == "test-bikes-3"
+    discovery = [r for r in mock_api.requests if r.path == "/gbfs3/gbfs.json"]
+    assert [r.headers.get("If-None-Match") for r in discovery] == [None, '"d1"']
+
+
 async def test_direct_gbfs_discovery_without_feeds_raises(
     mock_api: MockApi, direct_client: MobilityFeedsClient
 ) -> None:

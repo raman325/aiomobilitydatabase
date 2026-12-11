@@ -188,19 +188,28 @@ def _remaining(deadline: float | None, url: str) -> float | None:
     return remaining
 
 
-def _same_resource(target: URL, query: Mapping[str, str] | None, other: URL) -> bool:
-    """Whether a hop requesting ``target`` (plus ``query``) asks for ``other``.
+def _resource(url: URL) -> URL:
+    """Return the resource a request for ``url`` asks for, as it is compared.
 
-    Credentials in the URL aren't part of the resource; query parameters
-    are, in any order.
+    Credentials aren't part of it (they go as Basic auth), nor is a fragment:
+    the target URI excludes it (RFC 9110 section 7.1) and no request carries
+    one. The query is, exactly as sent.
     """
-    asked = target.with_user(None)
-    if query:
-        asked = asked.update_query(query)
-    other = other.with_user(None)
-    return asked.with_query(None) == other.with_query(None) and sorted(
-        asked.query.items()
-    ) == sorted(other.query.items())
+    return url.with_user(None).with_fragment(None)
+
+
+def requested(url: str, params: Mapping[str, str]) -> URL:
+    """Return the resource a first hop asks for: ``url`` with ``params``.
+
+    The one rule for what a request names (see :func:`_resource`). ``params``
+    are appended to the URL's own query as aiohttp appends them
+    (``extend_query``): a name the query already holds is sent twice, both
+    values in order. :func:`get_withholding` sends exactly this URL, so the
+    URL a response answers for (``response.url``), the one validators kept
+    from it name, and the one a later request asks for are one value.
+    """
+    resource = _resource(URL(url))
+    return resource.extend_query(params) if params else resource
 
 
 def _resolve(base: URL, location: str, session: aiohttp.ClientSession, url: str) -> URL:
@@ -270,9 +279,14 @@ async def get_withholding(
     (``secret``) is the exception: the key is the caller's and the URL's
     credentials the data's, so neither is sent and the request raises.
 
+    The first hop asks for :func:`requested` (``url`` with ``params``, no
+    fragment), and is sent exactly that URL, as each later hop is sent its
+    Location's.
+
     ``conditional`` are the cache's validators (If-None-Match and
     If-Modified-Since), for the resource at ``conditional_url`` (None:
-    ``url``): sent only on a hop asking for exactly that resource. Never
+    the first hop's): sent only on a hop asking for exactly that resource
+    (credentials and fragment aside, the query exactly as sent). Never
     carried along a redirect to another (RFC 9110 section 15.4 step 2.4),
     and never sent to a URL that redirected to the one they came from
     (RFC 9111 section 4.3.1) -- whose own request then gets them.
@@ -293,26 +307,27 @@ async def get_withholding(
     history: list[aiohttp.ClientResponse] = []
     target = URL(url)
     sent = dict(headers)
-    validated = URL(conditional_url) if conditional_url is not None else target
-    query = params or None
     # Credentials in the URL: sent for the first hop, and kept while the
     # chain stays in their origin. Sent as Basic auth by the library, the URL
     # stripped of them: whether aiohttp derives auth from a URL (3.10 skips a
     # password without a user; 3.14 deprecates its auth) no longer decides.
     userinfo = (target.user, target.password) if has_credentials(target) else None
     own_userinfo = userinfo is not None
-    target = target.with_user(None)
+    # Each hop sends exactly the resource it compares (see requested()).
+    target = requested(url, params)
+    validated = (
+        _resource(URL(conditional_url)) if conditional_url is not None else target
+    )
     while True:
         remaining = _remaining(deadline, url)
         # The validators go to the resource they came from, and only to it.
-        asked = _same_resource(target, query, validated)
+        asked = target == validated
         hop_headers = {**sent, **conditional} if conditional and asked else sent
         hop_headers, replaced = _with_userinfo(hop_headers, userinfo, secret, url)
         response = await network(
             session.request(
                 method,
                 target,
-                params=query,
                 headers=hop_headers or None,
                 timeout=aiohttp.ClientTimeout(total=remaining, sock_read=sock_read),
                 **REQUEST_OPTIONS,
@@ -356,7 +371,6 @@ async def get_withholding(
             # Credentials the Location gives are addressed to its origin.
             userinfo = (following.user, following.password)
             own_userinfo = False
-            following = following.with_user(None)
         if response.status == HTTPStatus.SEE_OTHER and method != "HEAD":
             method = "GET"
-        target, query = following, None
+        target = _resource(following)
