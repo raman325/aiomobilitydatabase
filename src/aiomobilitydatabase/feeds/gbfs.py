@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -86,12 +86,19 @@ def _json_number(text: str) -> int | float:
     A whole one (``7.0``, ``1e2``, ``9007199254740993.0``) is the integer
     its digits spell, which its double may not be past 2**53; one whose
     double is whole only by rounding is :class:`_Fractional`. Anything
-    else is its double, as ``json`` reads it.
+    else is its double, as ``json`` reads it. An exponent too large for
+    Decimal (past about 10**18) leaves a double of 0.0 (one of inf isn't
+    whole): zero digits are 0, at any exponent; other digits are a
+    fraction too small for any double, :class:`_Fractional` 0.0.
     """
     double = float(text)
     if not double.is_integer():  # a fraction, or past every double
         return double
-    exact = Decimal(text)
+    try:
+        exact = Decimal(text)
+    except InvalidOperation:
+        digits = text.partition("e")[0].partition("E")[0]
+        return 0 if not digits.strip("-0.") else _Fractional(double)
     if exact == exact.to_integral_value():
         return int(exact)
     return _Fractional(double)
