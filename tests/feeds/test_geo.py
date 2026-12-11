@@ -18,6 +18,8 @@ from hypothesis import strategies as st
 from aiomobilitydatabase import BoundingBox
 from aiomobilitydatabase._geo import (
     _EARTH_RADIUS_M,
+    _M_PER_DEG_LAT,
+    _place,
     _wrapped_longitude,
     distance_to_box_m,
 )
@@ -602,6 +604,65 @@ def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
     started = time.perf_counter()
     assert polygon_is_valid([exterior, *holes])
     assert time.perf_counter() - started < 10
+
+
+def _crescent(count: int) -> list[tuple[float, float]]:
+    """A detailed crescent of radius 9 to 10, open on the east."""
+    outer = [
+        (10 * math.cos(math.radians(a)), 10 * math.sin(math.radians(a)))
+        for a in (10 + 340 * k / count for k in range(count + 1))
+    ]
+    inner = [
+        (9 * math.cos(math.radians(a)), 9 * math.sin(math.radians(a)))
+        for a in (350 - 340 * k / count for k in range(count + 1))
+    ]
+    return _ring(*outer, *inner)
+
+
+def test_small_holes_in_a_detailed_hole_s_box_read_its_edges_once() -> None:
+    """400 small holes inside a 20,000-edge hole's box, though outside the
+    hole: each hole is read once with every point handed to it, not once
+    per hole near it (400 reads of 20,000 edges)."""
+    side = 20
+    holes = [
+        _ring(
+            (-6 + 12 * i / side, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side + 0.01),
+            (-6 + 12 * i / side, -6 + 12 * j / side + 0.01),
+        )
+        for i in range(side)
+        for j in range(side)
+    ]
+    exterior = _ring((-20, -20), (20, -20), (20, 20), (-20, 20))
+    rings = [exterior, _crescent(10_000), *holes]
+    read: list[int] = []
+    positions = geo._positions
+
+    def counted(points: Any, ring: Any) -> list[int]:
+        read.append(len(ring))
+        return positions(points, ring)
+
+    with patch.object(geo, "_positions", counted):
+        assert polygon_is_valid(rings)
+    assert sum(read) <= 2 * sum(len(ring) for ring in rings)
+    # A small hole inside the crescent's band is still found.
+    band = _ring((9.4, -0.01), (9.5, -0.01), (9.5, 0.01), (9.4, 0.01))
+    rotated = [(-x, y) for x, y in band]
+    assert not polygon_is_valid([exterior, _crescent(10_000), *holes, rotated])
+
+
+def test_holes_overlapping_between_shared_vertices_overlap() -> None:
+    """Each hole's first edge lies outside the other, but the diagonal of
+    the triangle, between the two corners it shares with the square, runs
+    through the square: the arcs are split at shared vertices. (Holes
+    sharing two vertices also cut the interior apart, which
+    polygon_is_valid refuses anyway; the overlap test stands alone.)"""
+    square = [(4, 4), (0, 4), (0, 0), (4, 0), (4, 4)]
+    triangle = [(4, 4), (5, -1), (0, 0), (4, 4)]
+    holes = _exact_rings([square, triangle])
+    assert geo._holes_overlap(holes)
+    assert geo._holes_overlap(holes[::-1])
 
 
 def test_fine_detail_in_a_coarse_zone_stays_near_linear() -> None:
@@ -1237,6 +1298,59 @@ def test_a_boundary_point_overlaps_at_radius_zero(
 
 
 @given(
+    south=st.integers(-60 * 1024, 60 * 1024),
+    west=st.integers(-170 * 1024, 170 * 1024),
+    rise=st.integers(-4000, 4000).filter(bool),
+    run=st.integers(-4000, 4000).filter(bool),
+    eighths=st.integers(1, 7),
+    side=st.sampled_from([1, -1]),
+    radius=st.sampled_from([5e-324, 1e-13, 1e-11, 1e-10, 1e-6]),
+)
+@example(
+    south=int(45.9912109375 * 1024),
+    west=int(-130.4033203125 * 1024),
+    rise=int((44.021484375 - 45.9912109375) * 1024),
+    run=int((-132.8720703125 + 130.4033203125) * 1024),
+    eighths=3,
+    side=1,
+    radius=1e-11,
+)
+@settings(max_examples=500)
+def test_a_tiny_circle_centred_on_a_diagonal_edge_overlaps(  # noqa: PLR0917
+    south: int, west: int, rise: int, run: int, eighths: int, side: int, radius: float
+) -> None:
+    """Centred exactly on an edge, a circle reaches it at any radius, on
+    either side of the polygon: a float distance off by a rounding residue
+    of about 1e-11 m once missed a smaller circle."""
+    lat_a, lon_a = south / 1024, west / 1024
+    dlat, dlon = rise / 1024, run / 1024
+    centre = (lat_a + dlat * eighths / 8, lon_a + dlon * eighths / 8)
+    third = (lat_a + dlat / 2 - side * dlon, lon_a + dlon / 2 + side * dlat)
+    triangle = FlexPolygon(
+        exterior=((lat_a, lon_a), (lat_a + dlat, lon_a + dlon), third, (lat_a, lon_a)),
+        holes=(),
+    )
+    assert polygon_overlaps_circle(triangle, Circle(*centre, radius))
+
+
+@pytest.mark.parametrize("ulps", [1, 3, 1000])
+def test_a_tiny_circle_beside_an_edge_reaches_it_only_as_far_as_its_radius(
+    ulps: int,
+) -> None:
+    """Near the boundary the answer is the exact distance's: a circle a
+    few ulps of latitude north of an edge (some 1e-11 m) reaches it at a
+    radius of that gap, and not at the double just below it."""
+    lat = 1.0 + ulps * math.ulp(1.0)
+    gap = (Fraction(lat) - 1) * Fraction(_M_PER_DEG_LAT)
+    polygon = _box(0.0, 0.0, 1.0, 1.0)
+    above = float(gap) if Fraction(float(gap)) >= gap else math.nextafter(float(gap), 1)
+    below = math.nextafter(above, 0)
+    assert Fraction(below) < gap <= Fraction(above)
+    assert not polygon_overlaps_circle(polygon, Circle(lat, 0.5, below))
+    assert polygon_overlaps_circle(polygon, Circle(lat, 0.5, above))
+
+
+@given(
     origin=st.tuples(_LATS, _LONS),
     count=st.integers(3, 9),
     radius=st.floats(50, 2000),
@@ -1502,6 +1616,140 @@ def test_in_circle_is_the_great_circle_distance_within_the_radius(
     assert in_circle(zone, lat, lon) is expected
 
 
+def _past_a_pole(latitude: float, longitude: float, form: int) -> tuple[float, float]:
+    """Write a point another way: over a pole, or round the globe again."""
+    over = longitude + 180.0
+    return [
+        (latitude, longitude),
+        (180.0 - latitude, over),
+        (-180.0 - latitude, over),
+        (latitude + 360.0, longitude),
+        (latitude - 720.0, longitude + 360.0),
+    ][form]
+
+
+@given(
+    zone_lat=st.floats(-90, 90),
+    zone_lon=st.floats(-180, 180),
+    radius=st.sampled_from([1.0, 500.0, 50_000.0, 3_000_000.0]).flatmap(
+        lambda scale: st.floats(0, scale)
+    ),
+    bearing=st.floats(0, 2 * math.pi),
+    reach=st.floats(0, 1.5),
+    zone_form=st.integers(0, 4),
+    point_form=st.integers(0, 4),
+)
+@example(
+    zone_lat=89.9999,
+    zone_lon=180.0,
+    radius=0.0,
+    bearing=0.0,
+    reach=0.0,
+    zone_form=1,
+    point_form=0,
+)
+@settings(max_examples=1000)
+def test_a_point_past_a_pole_is_held_by_its_distance(  # noqa: PLR0917
+    zone_lat: float,
+    zone_lon: float,
+    radius: float,
+    bearing: float,
+    reach: float,
+    zone_form: int,
+    point_form: int,
+) -> None:
+    """A centre or a point past a pole is the point over it: in_circle,
+    the grid and the boxes hold it exactly when great_circle_m puts it
+    within the radius (a centre just past 90 was turned away by the
+    prefilter, which compared its latitude as written)."""
+    lat, lon = _destination(zone_lat, zone_lon, bearing, radius * reach)
+    centre = _past_a_pole(zone_lat, zone_lon, zone_form)
+    point = _past_a_pole(lat, lon, point_form)
+    zone = Circle(*centre, radius)
+    held = in_circle(zone, *point)
+    assert held is (great_circle_m(*centre, *point) <= radius)
+    if held:
+        candidates = PointGrid([point]).candidates(zone)
+        assert candidates is None or candidates == [0]
+        place = _place(*point)
+        assert any(
+            box.minimum_latitude <= place[0] <= box.maximum_latitude
+            and box.minimum_longitude <= place[1] <= box.maximum_longitude
+            for box in zone.bounding_boxes()
+            if box.minimum_latitude is not None
+            and box.maximum_latitude is not None
+            and box.minimum_longitude is not None
+            and box.maximum_longitude is not None
+        )
+
+
+@pytest.mark.parametrize("pole", [90.0, -90.0])
+@pytest.mark.parametrize(
+    ("lon1", "lon2"), [(0.0, 100.0), (-180.0, 77.0), (12.5, 1e300), (180.0, -0.0)]
+)
+def test_a_pole_is_one_place_at_every_longitude(
+    pole: float, lon1: float, lon2: float
+) -> None:
+    """The same pole at two longitudes is no distance apart, and a
+    zero-radius circle there holds it; from a pole, a point's distance
+    doesn't depend on either longitude."""
+    assert great_circle_m(pole, lon1, pole, lon2) == 0.0
+    assert in_circle(Circle(pole, lon1, 0.0), pole, lon2)
+    assert PointGrid([(pole, lon2)]).candidates(Circle(pole, lon1, 0.0)) in (
+        None,
+        [0],
+    )
+    assert great_circle_m(pole, lon1, 45.0, 30.0) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(45.0, 30.0, pole, lon1) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(pole, lon1, -pole, lon2) == great_circle_m(
+        pole, 0.0, -pole, 0.0
+    )
+
+
+@pytest.mark.parametrize("latitude", [9e306, 1e308, -1.7e308, 1.5e300, 450.0])
+def test_a_huge_latitude_is_in_the_cell_of_its_place(latitude: float) -> None:
+    """A finite latitude, however large, is a place along its meridian
+    (folded exactly): the grid buckets it there rather than overflowing,
+    and finds it as in_circle does."""
+    grid = PointGrid([(latitude, 7.0), (0.0, 0.0)])
+    place = _place(latitude, 7.0)
+    assert -90.0 <= place[0] <= 90.0
+    zone = Circle(latitude, 7.0, 0.0)
+    assert in_circle(zone, *place)
+    assert in_circle(Circle(*place, 0.0), latitude, 7.0)
+    candidates = grid.candidates(zone)
+    assert candidates is None or 0 in candidates
+    batches = list(grid.widening(*place))
+    assert 0 in batches[0][0]
+    assert great_circle_m(*place, latitude, 7.0) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("given", "place"),
+    [
+        ((100.0, 10.0), (80.0, -170.0)),
+        ((-100.0, -170.0), (-80.0, 10.0)),
+        ((180.0, 0.0), (0.0, 180.0)),
+        ((-180.0, -0.0), (0.0, 180.0)),
+        ((270.0, 5.0), (-90.0, 5.0)),
+        ((450.0, 5.0), (90.0, 5.0)),
+        ((-270.0, 5.0), (90.0, 5.0)),
+        ((-300.0, 5.0), (60.0, 5.0)),
+        ((370.0, 540.0), (10.0, -180.0)),
+        ((90.0, 200.0), (90.0, -160.0)),
+        ((-45.0, 30.0), (-45.0, 30.0)),
+    ],
+)
+def test_a_point_s_place(
+    given: tuple[float, float], place: tuple[float, float]
+) -> None:
+    assert _place(*given) == place
+
+
 @pytest.mark.parametrize(
     ("zone", "point"),
     [
@@ -1757,3 +2005,29 @@ def test_180_and_minus_180_are_one_meridian(latitude: float) -> None:
         )
         assert distance_to_box_m(zone, west) == 0.0
         assert distance_to_box_m(zone, east) == 0.0
+
+
+@given(
+    lat1=st.floats(-90, 90),
+    lat2=st.floats(-90, 90),
+    longitude=st.floats(-540, 540),
+)
+@example(lat1=-0.8216843234506257, lat2=-9.091608338027143, longitude=-88.1751507338082)
+@example(lat1=8.783777049867538, lat2=36.547337171813666, longitude=-117.71733543154167)
+@settings(max_examples=500)
+def test_180_and_minus_180_measure_alike_from_any_point(
+    lat1: float, lat2: float, longitude: float
+) -> None:
+    """One meridian, one distance, to the last bit: the difference past
+    180 is turned exactly, not rounded twice (once by the subtraction,
+    again by the turn)."""
+    for lat_a, lon_a, lat_b, lon_b in (
+        (lat1, 180.0, lat2, longitude),
+        (lat2, longitude, lat1, 180.0),
+    ):
+        flipped = (
+            (lat_a, -180.0, lat_b, lon_b)
+            if lon_a == 180.0
+            else (lat_a, lon_a, lat_b, -180.0)
+        )
+        assert great_circle_m(lat_a, lon_a, lat_b, lon_b) == great_circle_m(*flipped)

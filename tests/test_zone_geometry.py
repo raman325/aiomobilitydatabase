@@ -262,7 +262,6 @@ def test_an_inverted_box_is_no_box() -> None:
         pytest.param(Circle(0.0, 0.0, -1.0), id="negative-radius"),
         pytest.param(Circle(0.0, 0.0, math.nan), id="nan-radius"),
         pytest.param(Circle(math.nan, 0.0, 1e9), id="nan-centre"),
-        pytest.param(Circle(95.0, 0.0, 100_000.0), id="off-the-globe"),
     ],
 )
 def test_a_circle_holding_no_point_holds_no_feed(zone: Circle) -> None:
@@ -270,16 +269,15 @@ def test_a_circle_holding_no_point_holds_no_feed(zone: Circle) -> None:
     assert feeds_in(zone, [_Feed("mdb-1", _box(-90, 90, -180, 180))]) == []
 
 
-def test_a_feed_the_catalogs_filter_cant_return_is_out() -> None:
-    """A centre off the globe within its radius measures as its mirror
-    across the pole; the feed is near that mirror but outside every box
-    the catalog is asked about, so neither client has it."""
+def test_a_centre_past_a_pole_holds_the_feeds_near_its_place() -> None:
+    """A centre past a pole is the point over it (89 at 180 for 91 at 0):
+    its boxes are that place's, so a feed near it, which great_circle_m
+    puts within the radius, is in."""
     zone = Circle(91.0, 0.0, 300_000.0)
-    (box,) = zone.bounding_boxes()
-    assert box.minimum_latitude is not None and box.minimum_latitude > 88.0
-    near_mirror = _Feed("mdb-1", _box(87.5, 88.0, 175, 179))
+    near_place = _Feed("mdb-1", _box(87.5, 88.0, 175, 179))
     assert great_circle_m(91.0, 0.0, 88.0, 177.0) < zone.radius_m
-    assert feeds_in(zone, [near_mirror]) == []
+    assert feeds_in(zone, [near_place]) == [near_place]
+    assert zone.bounding_boxes() == Circle(89.0, 180.0, 300_000.0).bounding_boxes()
 
 
 def test_a_box_past_180_degrees_is_out_as_the_catalogs_filter_has_it() -> None:

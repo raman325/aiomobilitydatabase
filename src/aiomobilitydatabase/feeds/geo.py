@@ -22,6 +22,7 @@ from .._geo import (
     Circle,
     _holds_nothing,
     _longitude_half_width,
+    _place,
     _wrapped_longitude,
     great_circle_m,
     in_circle,
@@ -72,30 +73,24 @@ class PointGrid:
     candidates are the positions of the points in the cells covering the
     padded bounding box :func:`in_circle` prefilters with, so every point
     the circle holds is among them. A point with a non-finite coordinate
-    is in no cell: it is in no circle either. :meth:`widening` reads the
-    same cells outward from a centre, for the points nearest it.
+    is in no cell: it is in no circle either. Any other point is in the
+    cell of its place, as :func:`in_circle` reads it (see :func:`_place`):
+    past a pole, the point over it; far past 180, its meridian.
+    :meth:`widening` reads the same cells outward from a centre, for the
+    points nearest it.
     """
 
     def __init__(self, points: Iterable[tuple[float, float]]) -> None:
         """Bucket ``points``; their positions are their indexes in the iterable."""
         cells: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
-        off_globe: list[int] = []
-        for position, (latitude, longitude) in enumerate(points):
-            if math.isfinite(latitude) and math.isfinite(longitude):
+        for position, (given_lat, given_lon) in enumerate(points):
+            if math.isfinite(given_lat) and math.isfinite(given_lon):
+                latitude, longitude = _place(given_lat, given_lon)
                 cells[_grid_row(latitude), _grid_column(longitude)].append(position)
-                if abs(latitude) > _QUARTER_TURN_DEG:
-                    off_globe.append(position)
         self._cells = {cell: tuple(found) for cell, found in cells.items()}
-        # For widening: a point past a pole (no stop is: the build refuses
-        # one) is clamped into an edge row, but its distance is not that
-        # row's, so widening yields it at once and leaves it out of the rows.
-        self._off_globe = tuple(off_globe)
-        excluded = frozenset(off_globe)
         by_row: defaultdict[int, list[tuple[int, tuple[int, ...]]]] = defaultdict(list)
         for (row, column), found in sorted(self._cells.items()):
-            kept = tuple(p for p in found if p not in excluded) if excluded else found
-            if kept:
-                by_row[row].append((column, kept))
+            by_row[row].append((column, found))
         # Each occupied row's columns, ascending, and their points: a run of
         # columns is two bisections away, however many cells it spans.
         self._rows = {
@@ -111,12 +106,12 @@ class PointGrid:
         is nothing to scan. None (scan every point) when the zone holds a
         pole (its box spans every longitude), its radius is infinite, or it
         covers more cells than hold a point -- reading every point is then
-        no slower. The centre's longitude is brought exactly into
-        [-180, 180] first, as each point's is (see
-        :func:`_wrapped_longitude`): far past 180 a float can't resolve the
-        box's metre of padding, and the box would shrink to the centre's
-        column. The padded box encloses the circle by a metre or more; it
-        is still widened by a cell on each side, so the rounding of the
+        no slower. The centre is read at its place first, as each point is
+        (see :func:`_place`): far past 180 a float can't resolve the box's
+        metre of padding, and the box would shrink to the centre's column;
+        past a pole, its place is over it. The padded box encloses the
+        circle by a metre or more; it is still widened by a cell on each
+        side, so the rounding of the
         division that turns a longitude or latitude into its cell never
         decides, at a cell's edge, whether a point is a candidate --
         however small the padding is against that edge.
@@ -126,14 +121,14 @@ class PointGrid:
         padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         if not math.isfinite(padded_m):
             return None
-        longitude = _wrapped_longitude(zone.longitude)
-        dlon_deg = _longitude_half_width(zone.latitude, padded_m)
+        latitude, longitude = _place(zone.latitude, zone.longitude)
+        dlon_deg = _longitude_half_width(latitude, padded_m)
         if dlon_deg is None:
             return None
         dlat_deg = padded_m / _M_PER_DEG_LAT
         rows = range(
-            _grid_row(zone.latitude - dlat_deg) - 1,
-            _grid_row(zone.latitude + dlat_deg) + 2,
+            _grid_row(latitude - dlat_deg) - 1,
+            _grid_row(latitude + dlat_deg) + 2,
         )
         first = math.floor((longitude - dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
         last = math.floor((longitude + dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
@@ -160,8 +155,9 @@ class PointGrid:
         :func:`great_circle_m` measures it: so a caller holding enough
         points nearer than the bound may stop. The last batch's bound is
         ``math.inf``, once every point has been yielded. A point with a
-        non-finite coordinate is never yielded (it has no distance); one
-        past a pole is in the first batch, as its cell is not its place.
+        non-finite coordinate is never yielded (it has no distance); any
+        other is in the cell of its place (see :func:`_place`), and so
+        yielded by the distance great_circle_m gives it.
 
         The batches grow outward over the cells: rows ``2**k`` cells either
         side of the centre's, and the columns covering a circle of that
@@ -205,7 +201,7 @@ class PointGrid:
     ) -> Iterator[tuple[list[int], float]]:
         """:meth:`widening` for a valid centre, its longitude in range."""
         centre_row, centre_column = _grid_row(latitude), _grid_column(longitude)
-        batch = list(self._off_globe)
+        batch: list[int] = []
         # The visited rectangle: rows south..north (none yet), and columns
         # ``half`` either side of the centre's (-1: none; None: every one).
         visited_south, visited_north = centre_row + 1, centre_row
@@ -446,17 +442,40 @@ def _axis_sign(vertex: _Vertex, axis: int) -> int:
     return _sign(vertex.offsets()[axis])
 
 
-def _touches_origin(a: _Vertex, b: _Vertex) -> bool:
-    """Return whether the segment ab passes through the origin, exactly."""
-    return (
-        all(
-            min(_axis_sign(a, axis), _axis_sign(b, axis))
-            <= 0
-            <= max(_axis_sign(a, axis), _axis_sign(b, axis))
-            for axis in (0, 1)
-        )
-        and _cross_sign(a, b) == 0
+def _reaches(
+    a: _Vertex, b: _Vertex, scales: tuple[float, float], radius: float
+) -> bool:
+    """Return whether the segment ab comes within ``radius`` of the origin.
+
+    In the exact plane (each vertex's exact offsets times the plane's
+    scales, see :class:`_Vertex`), so a circle centred on an edge, however
+    small, reaches it, and one a rounding error off it does not. From the
+    floats when their distance is further from the radius than everything
+    it can be off by: the vertices' own errors (the distance moves no more
+    than its ends do) and :func:`_segment_distance`'s rounding, a few ulps
+    of the vertices' magnitudes. Else from the exact offsets, in rationals.
+    """
+    distance = _segment_distance(a[:2], b[:2])
+    bound = (
+        a.ex
+        + a.ey
+        + b.ex
+        + b.ey
+        + 16 * _UNIT * (abs(a.x) + abs(a.y) + abs(b.x) + abs(b.y))
     )
+    if abs(distance - radius) > 2 * bound and bound > _TINY:
+        return distance <= radius
+    sx, sy = Fraction(scales[0]), Fraction(scales[1])
+    (ax, ay), (bx, by) = a.offsets(), b.offsets()
+    ax, ay, bx, by = ax * sx, ay * sy, bx * sx, by * sy
+    dx, dy = bx - ax, by - ay
+    reach = Fraction(radius) ** 2
+    if ax * dx + ay * dy >= 0:  # the foot is at a or before it (or no length)
+        return ax * ax + ay * ay <= reach
+    if bx * dx + by * dy <= 0:  # at b or past it
+        return bx * bx + by * by <= reach
+    cross = ax * dy - ay * dx
+    return cross * cross <= reach * (dx * dx + dy * dy)
 
 
 def _encloses_origin(ring: Sequence[_Vertex]) -> bool:
@@ -484,7 +503,9 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     longitude that times the cosine of the centre's latitude). They overlap
     when the centre lies inside the polygon (inside its exterior and no
     hole) or any of its edges, holes' included, comes within the radius --
-    so a boundary touching the circle counts. The scaling is exact at the
+    so a boundary touching the circle counts, decided exactly where
+    rounding could (a circle centred on an edge reaches it at any radius).
+    The scaling is exact at the
     centre and drifts with distance from it: well under 1% within a few
     kilometres outside polar latitudes.
 
@@ -497,9 +518,10 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
 
     Meant for circles of up to a few hundred kilometres that do not reach a
     pole; beyond that the plane bends too far from the sphere. (Unlike
-    :func:`in_circle`, which measures on the sphere at any radius.) A centre
-    far past 180 is its meridian: wrapped exactly first (see
-    :func:`_wrapped_longitude`). A zone whose values describe no circle (a
+    :func:`in_circle`, which measures on the sphere at any radius.) The
+    centre is read at its place first, as :func:`in_circle` reads it (see
+    :func:`_place`): far past 180, its meridian, wrapped exactly; past a
+    pole, the point over it. A zone whose values describe no circle (a
     centre that isn't finite, a radius NaN or negative) overlaps nothing,
     as it holds no point (see :func:`in_circle`).
     """
@@ -508,12 +530,12 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     radius = zone.radius_m
     # Far past 180, the shift and the plane's differences would round away
     # the meridian the centre names.
-    centre = _wrapped_longitude(zone.longitude)
+    centre_lat, centre = _place(zone.latitude, zone.longitude)
     dlat = radius * _BBOX_SAFETY / _M_PER_DEG_LAT
     latitudes = [lat for lat, _lon in polygon.exterior]
-    if max(latitudes) < zone.latitude - dlat or min(latitudes) > zone.latitude + dlat:
+    if max(latitudes) < centre_lat - dlat or min(latitudes) > centre_lat + dlat:
         return False  # wholly north or south of the circle
-    scale = _M_PER_DEG_LAT * math.cos(math.radians(zone.latitude))
+    scale = _M_PER_DEG_LAT * math.cos(math.radians(centre_lat))
     longitudes = [lon for _lat, lon in polygon.exterior]
     # Anchored on the zone's middle longitude, not any one vertex: within
     # half a turn wide, every other copy then lies a quarter turn or more
@@ -528,23 +550,21 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
             return [
                 _Vertex(
                     (lon + shift - centre) * scale,
-                    (lat - zone.latitude) * _M_PER_DEG_LAT,
+                    (lat - centre_lat) * _M_PER_DEG_LAT,
                     4 * _UNIT * (abs(lon) * scale + east),
-                    4 * _UNIT * (abs(lat) + abs(zone.latitude)) * _M_PER_DEG_LAT,
-                    (lon, shift, centre, lat, zone.latitude),
+                    4 * _UNIT * (abs(lat) + abs(centre_lat)) * _M_PER_DEG_LAT,
+                    (lon, shift, centre, lat, centre_lat),
                 )
                 for lat, lon in ring
             ]
 
         rings = [plane(polygon.exterior), *(plane(hole) for hole in polygon.holes)]
-        # At radius zero, touching is exact: a distance rounded to 0.0 is no
-        # touch, nor one rounded off it a miss.
-        reaches = (
-            _touches_origin
-            if radius == 0
-            else lambda a, b: _segment_distance(a[:2], b[:2]) <= radius
-        )
-        if any(reaches(a, b) for ring in rings for a, b in _edges(ring)):
+        # Exact near the boundary, at any radius: a distance rounded below
+        # the radius is no reach, nor one rounded above it a miss.
+        scales = (scale, _M_PER_DEG_LAT)
+        if any(
+            _reaches(a, b, scales, radius) for ring in rings for a, b in _edges(ring)
+        ):
             return True
         return _encloses_origin(rings[0]) and not any(
             _encloses_origin(hole) for hole in rings[1:]
@@ -1099,23 +1119,48 @@ def _box(ring: Sequence[_IntPoint]) -> tuple[int, int, int, int]:
 def _holes_overlap(holes: list[list[_IntPoint]]) -> bool:
     """Return whether any two holes overlap (rings meeting only at vertices).
 
-    Swept by box: only holes whose boxes overlap are compared, each way --
-    if no arc of either lies inside the other, their interiors are apart.
+    Two such holes overlap exactly when a point of one, on an arc between
+    vertices it shares with another hole, lies inside the other: each arc
+    lies wholly on one side of every other ring (see :func:`_arc_points`;
+    split at every vertex shared with any hole, each arc is within one
+    split at the vertices shared with any one). Only holes whose boxes
+    overlap are paired, by a sweep; each pair hands each hole the other's
+    points inside its box (a bisection by x), and each hole then places
+    all the points it was handed in one pass over its edges
+    (:func:`_positions`). So a hole is read once, not once per hole near
+    it: many small holes in a detailed hole's box cost its edges once.
     """
     boxes = [_box(hole) for hole in holes]
-    corners = [set(hole) for hole in holes]
+    rings_at: defaultdict[_IntPoint, int] = defaultdict(int)
+    for hole in holes:
+        for point in set(hole):
+            rings_at[point] += 1
+    shared = {point for point, count in rings_at.items() if count > 1}
+    points = [sorted(_arc_points(hole, shared)) for hole in holes]
+    xs = [[point[0] for point in found] for found in points]
+    handed: defaultdict[int, list[_IntPoint]] = defaultdict(list)
+
+    def hand(source: int, target: int) -> None:
+        """Hand ``target`` the points of ``source`` inside its box."""
+        x0, y0, x1, y1 = boxes[target]
+        low = bisect.bisect_left(xs[source], x0)
+        high = bisect.bisect_right(xs[source], x1)
+        handed[target].extend(
+            point for point in points[source][low:high] if y0 <= point[1] <= y1
+        )
+
     active: list[int] = []
     for h in sorted(range(len(holes)), key=lambda k: boxes[k][0]):
         active = [g for g in active if boxes[g][2] >= boxes[h][0]]
         for g in active:
             if boxes[g][3] < boxes[h][1] or boxes[h][3] < boxes[g][1]:
                 continue
-            for inner, outer in ((h, g), (g, h)):
-                shared = corners[inner] & corners[outer]
-                if 1 in _positions(_arc_points(holes[inner], shared), holes[outer]):
-                    return True
+            hand(h, g)
+            hand(g, h)
         active.append(h)
-    return False
+    return any(
+        1 in _positions(found, holes[target]) for target, found in handed.items()
+    )
 
 
 def _interior_disconnected(rings: list[list[_IntPoint]]) -> bool:
