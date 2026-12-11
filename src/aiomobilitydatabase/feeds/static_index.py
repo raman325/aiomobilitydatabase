@@ -23,6 +23,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import IntEnum
@@ -1325,7 +1326,81 @@ class _FrequencyRow(NamedTuple):
         return first if first < self.end else None
 
 
-class _Repetitions(NamedTuple):
+class _RowIndex:
+    """A trip's frequencies.txt rows, indexed by the spans they cover.
+
+    Each question finds the rows it needs by bisection and a tree of the
+    latest end among rows sorted by start, never by reading every row: its
+    work grows with the rows whose spans reach the instant or range asked
+    about (one, when the rows overlap nowhere, as GTFS asks), plus their
+    log.
+    """
+
+    def __init__(self, rows: Sequence[_FrequencyRow]) -> None:
+        self._rows = rows
+        self._by_start = sorted(range(len(rows)), key=lambda n: rows[n].start)
+        self._starts = [rows[n].start for n in self._by_start]
+        size = 1
+        while size < len(rows):
+            size *= 2
+        self._size = size
+        # A max tree over the rows by start: node k holds the latest end
+        # of its leaves, so a walk skips every subtree ending too soon.
+        self._tree = [-1] * (2 * size)
+        for leaf, n in enumerate(self._by_start):
+            self._tree[size + leaf] = rows[n].end
+        for node in range(size - 1, 0, -1):
+            self._tree[node] = max(self._tree[2 * node], self._tree[2 * node + 1])
+        # Each row's last start, by end: the latest start of the rows over
+        # by an instant is a prefix's maximum.
+        lasts = sorted(
+            (row.end, last) for row in rows if (last := row.latest_by(None)) is not None
+        )
+        self._ends = [end for end, _ in lasts]
+        self._last_by_end = list(itertools.accumulate((last for _, last in lasts), max))
+
+    def reaching(self, lo: int, hi: int | None) -> list[int]:
+        """Return the rows whose span reaches ``[lo, hi]``, in file order.
+
+        Those starting at or before ``hi`` (None: any) and ending after
+        ``lo``.
+        """
+        count = (
+            len(self._starts) if hi is None else bisect.bisect_right(self._starts, hi)
+        )
+        found: list[int] = []
+        stack = [(1, 0, self._size)]
+        while stack:
+            node, first, past = stack.pop()
+            if first >= count or self._tree[node] <= lo:
+                continue
+            if node >= self._size:
+                found.append(self._by_start[node - self._size])
+                continue
+            middle = (first + past) // 2
+            stack.append((2 * node, first, middle))
+            stack.append((2 * node + 1, middle, past))
+        found.sort()
+        return found
+
+    def first_after(self, secs: int) -> int | None:
+        """Return the least row start after ``secs``."""
+        at = bisect.bisect_right(self._starts, secs)
+        return self._starts[at] if at < len(self._starts) else None
+
+    def last_over_by(self, secs: int | None) -> int | None:
+        """Return the latest last start of rows ending by ``secs``.
+
+        The rows ending at or before ``secs``; None: every row.
+        """
+        count = (
+            len(self._ends) if secs is None else bisect.bisect_right(self._ends, secs)
+        )
+        return self._last_by_end[count - 1] if count else None
+
+
+@dataclass(frozen=True)
+class _Repetitions:
     """A frequency trip: its calls repeat at each start its rows hold.
 
     The rows' starts together, in ascending order, a start two rows share
@@ -1333,53 +1408,72 @@ class _Repetitions(NamedTuple):
     headway are the repetition's. ``anchor`` is the template time a start
     stands for: each repetition is the template's calls moved by ``start
     - anchor``. Nothing is ever listed whole unless asked for: each
-    question is arithmetic on the rows, or a walk over the starts in the
-    range asked about.
+    question is arithmetic on the rows reaching it (see :class:`_RowIndex`),
+    or a walk over the starts in the range asked about.
     """
 
     trip_id: str
     anchor: int
     rows: tuple[_FrequencyRow, ...]
+    _index: _RowIndex = dataclass_field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_index", _RowIndex(self.rows))
 
     def row_of(self, secs: int) -> _FrequencyRow | None:
         """Return the row making the repetition at ``secs``; None if none."""
-        return next((row for row in self.rows if row.holds(secs)), None)
+        return next(
+            (
+                row
+                for n in self._index.reaching(secs, secs)
+                if (row := self.rows[n]).holds(secs)
+            ),
+            None,
+        )
 
     def starts(
         self, lo: int | None = None, hi: int | None = None
     ) -> list[tuple[int, _FrequencyRow]]:
-        """Return each start in ``[lo, hi]`` (None: unbounded) with its row."""
-        found: list[tuple[int, _FrequencyRow]] = []
-        for n, row in enumerate(self.rows):
+        """Return each start in ``[lo, hi]`` (None: unbounded) with its row.
+
+        Only the rows reaching the range are read, in file order, so a
+        start made by an earlier row is already taken when a later one
+        makes it again.
+        """
+        found: dict[int, _FrequencyRow] = {}
+        for n in self._index.reaching(-1 if lo is None else lo, hi):
+            row = self.rows[n]
             first = row.start if lo is None else row.earliest_from(lo)
             last = row.latest_by(hi)
             if first is None or last is None:
                 continue
-            found.extend(
-                (secs, row)
-                for secs in range(first, last + 1, row.headway)
-                if not any(earlier.holds(secs) for earlier in self.rows[:n])
-            )
-        found.sort(key=lambda start: start[0])
-        return found
+            for secs in range(first, last + 1, row.headway):
+                found.setdefault(secs, row)
+        return sorted(found.items(), key=lambda start: start[0])
 
     def latest_by(self, secs: int | None) -> int | None:
         """Return the last start at or before ``secs`` (None: the last)."""
-        return max(
-            (last for row in self.rows if (last := row.latest_by(secs)) is not None),
-            default=None,
-        )
+        over = self._index.last_over_by(secs)
+        if secs is None:
+            return over
+        lasts = [
+            last
+            for n in self._index.reaching(secs, secs)
+            if (last := self.rows[n].latest_by(secs)) is not None
+        ]
+        if over is not None:
+            lasts.append(over)
+        return max(lasts, default=None)
 
     def earliest_from(self, secs: int) -> int | None:
         """Return the first start at or after ``secs``."""
-        return min(
-            (
-                first
-                for row in self.rows
-                if (first := row.earliest_from(secs)) is not None
-            ),
-            default=None,
-        )
+        running = [
+            first
+            for n in self._index.reaching(secs, secs)
+            if (first := self.rows[n].earliest_from(secs)) is not None
+        ]
+        later = self._index.first_after(secs)
+        return min([*running, later] if later is not None else running, default=None)
 
 
 # The most digits a stored start can have: SQLite's largest integer has 19.

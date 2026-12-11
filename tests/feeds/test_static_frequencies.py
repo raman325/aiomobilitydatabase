@@ -1,16 +1,24 @@
 """Tests for frequencies.txt materialization in the static index."""
 
 import io
+import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
-from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.static_index import (
+    StaticIndex,
+    _FrequencyRow,
+    _Repetitions,
+)
 
 from tests.feeds.fixtures import build_frequencies_gtfs_zip_bytes
+from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
 
 DATASET = "mdb-100-202607310000"
 TZ = "America/Los_Angeles"
@@ -230,3 +238,61 @@ def test_frequency_template_without_anchor_raises(tmp_path: Path) -> None:
     zip_path.write_bytes(buf.getvalue())
     with pytest.raises(FeedParseError, match="anchor"):
         StaticIndex.build(zip_path, ":memory:", DATASET, "UTC")
+
+
+_ROW = st.tuples(
+    st.integers(0, 60), st.integers(1, 60), st.integers(1, 15), st.sampled_from([0, 1])
+).map(lambda cells: _FrequencyRow(cells[0], cells[0] + cells[1], cells[2], cells[3]))
+_SECS = st.integers(-5, 130)
+
+
+@given(
+    st.lists(_ROW, max_size=8),
+    st.none() | _SECS,
+    st.none() | _SECS,
+    _SECS,
+)
+def test_repetitions_answer_as_their_rows_read_one_by_one(
+    rows: list[_FrequencyRow], lo: int | None, hi: int | None, secs: int
+) -> None:
+    """Rows overlapping or not, every question answers what reading each
+    row in file order answers: the first listed row holding a start makes
+    it."""
+    repetitions = _Repetitions("T", 0, tuple(rows))
+
+    def maker(start: int) -> _FrequencyRow | None:
+        return next((row for row in rows if row.holds(start)), None)
+
+    every = [start for start in range(130) if maker(start) is not None]
+    assert repetitions.starts(lo, hi) == [
+        (start, maker(start))
+        for start in every
+        if (lo is None or start >= lo) and (hi is None or start <= hi)
+    ]
+    assert repetitions.row_of(secs) == maker(secs)
+    assert repetitions.latest_by(secs) == max(
+        (start for start in every if start <= secs), default=None
+    )
+    assert repetitions.latest_by(None) == max(every, default=None)
+    assert repetitions.earliest_from(secs) == min(
+        (start for start in every if start >= secs), default=None
+    )
+
+
+def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:
+    """16,000 rows of one repetition each: three days of departures read each
+    row reaching the window once, never each row against every other."""
+
+    def clock(secs: int) -> str:
+        return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+
+    rows = "".join(f"T,{clock(n * 15)},{clock(n * 15 + 1)},60\n" for n in range(16_000))
+    feed = _feed(frequencies="trip_id,start_time,end_time,headway_secs\n" + rows)
+    index = _build(tmp_path, feed)
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    started = time.perf_counter()
+    departures = index.upcoming_departures(["S0"], None, now, timedelta(hours=72), 1)
+    elapsed = time.perf_counter() - started
+    index.close()
+    assert [departure.departure for departure in departures] == [now]
+    assert elapsed < 5
