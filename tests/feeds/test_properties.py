@@ -972,6 +972,7 @@ class _StubEndpoint:
     def __init__(self, name: str | None, url: str | None) -> None:
         self.name = name
         self.url = url
+        self.language: str | None = None
 
 
 class _StubVersion:
@@ -1079,8 +1080,9 @@ def test_create_picks_the_same_version_whatever_the_catalog_order(
 def test_station_merge_invariants(
     info_ids: list[str], status_ids: list[str], data: st.DataObject
 ) -> None:
-    """Merged stations: ids come only from information; never raises; every
-    shared id carries EXACTLY the drawn status-row values -- including the
+    """Merged stations: ids come only from information (a blank one is no
+    id); never raises; every shared id carries EXACTLY the drawn status-row
+    values -- including the
     2.x ``num_bikes_available`` vs 3.x ``num_vehicles_available`` fallback
     (a present-but-null num_bikes_available key must NOT fall through).
     """
@@ -1129,10 +1131,12 @@ def test_station_merge_invariants(
         }
     )
     stations = asyncio.run(handle.get_stations())
-    assert {s.id for s in stations} == {str(sid) for sid in info_ids}
+    # A blank id (whitespace only) is no id: its row is skipped.
+    usable_ids = [sid for sid in info_ids if sid.strip()]
+    assert {s.id for s in stations} == set(usable_ids)
     by_id = {s.id: s for s in stations}
-    for sid in info_ids:
-        station = by_id[str(sid)]
+    for sid in usable_ids:
+        station = by_id[sid]
         if sid in expected_status:
             expected_bikes, expected_renting = expected_status[sid]
             assert station.bikes_available == expected_bikes
@@ -4019,7 +4023,10 @@ def test_gbfs_stations_zone_filter_and_merge_law(data: st.DataObject) -> None:
             _zone_row("station_id"), max_size=6, unique_by=lambda row: row["station_id"]
         )
     )
-    station_ids = [str(row["station_id"]) for row in info_rows]
+    # A blank id (whitespace only, "\x85" included) is no id: skipped.
+    station_ids = [
+        str(row["station_id"]) for row in info_rows if str(row["station_id"]).strip()
+    ]
     covered = data.draw(
         st.lists(st.booleans(), min_size=len(station_ids), max_size=len(station_ids))
     )

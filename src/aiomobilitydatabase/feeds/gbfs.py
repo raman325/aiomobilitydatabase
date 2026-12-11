@@ -18,6 +18,7 @@ from ._frozen import FrozenDict
 from ._language import is_preferred_language
 from ._numbers import ascii_number
 from ._redirects import basic_credentials, same_origin
+from ._text import plain_text
 from ._urls import _require_http_url  # deliberate friend access: shared guard
 from ._vocab import vocab_or_none
 from .exceptions import (
@@ -120,8 +121,9 @@ def _record_id(value: Any) -> str | None:
     ``str(value)`` would synthesize the literal id ``"None"`` for an
     id-less record — and those synthetic ids COLLIDE across records,
     corrupting any consumer that keys on them (an entity registry, say).
-    A blank id collides identically, so it is None too. Same motivation
-    as :func:`_localized`: never surface a stringified None. GBFS ids are
+    A blank id (empty or whitespace only) collides identically, so it is
+    None too (:func:`~._text.plain_text`). Same motivation as
+    :func:`_localized`: never surface a stringified None. GBFS ids are
     strings; a number is read as one -- JSON has one number type, so
     ``7.0`` is the id ``"7"``, as ``7`` is -- but a boolean, object, array
     or non-finite number (``NaN`` would make every such id ``"nan"``) is
@@ -139,7 +141,7 @@ def _record_id(value: Any) -> str | None:
             value = int(value)
     if isinstance(value, bool) or not isinstance(value, str | int | float):
         return None
-    return str(value) or None
+    return plain_text(str(value))
 
 
 def _localized(value: Any) -> str | None:
@@ -311,19 +313,20 @@ def _languages(data: Mapping[str, Any]) -> list[str]:
     """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string)."""
     raw = data.get("languages")
     if isinstance(raw, list):
-        return [item for item in raw if isinstance(item, str) and item]
-    single = data.get("language")
-    return [single] if isinstance(single, str) and single else []
+        return [item for item in raw if _plain_text(item)]
+    single = _plain_text(data.get("language"))
+    return [single] if single else []
 
 
 def _plain_text(value: Any) -> str | None:
     """Return a verbatim string cell; blank or non-string degrades to None.
 
     Blank is empty or whitespace only: a name, address or URL of nothing
-    but spaces is no text (as a blank GTFS stop name is no name). Text
-    with content is kept as the feed gives it, spacing included.
+    but spaces is no text (as a blank GTFS stop name is no name; the one
+    rule for every feed, :func:`~._text.plain_text`). Text with content
+    is kept as the feed gives it, spacing included.
     """
-    return value if isinstance(value, str) and value.strip() else None
+    return plain_text(value)
 
 
 def _count(value: Any) -> int | None:
@@ -489,10 +492,8 @@ def _endpoints_from_discovery(document: Any) -> dict[str, str]:
     """Resolve the name->url endpoint table from a GBFS discovery document.
 
     GBFS 3.x publishes ``data.feeds`` directly; 2.x nests the feed list
-    under language codes (``data.en.feeds``) — prefer the library's
-    language preference and otherwise take the first language block whose
-    feeds yield a usable name/url pair, mirroring the fallback order of
-    :func:`_localized`.
+    under language codes (``data.en.feeds``), of which one language's
+    feeds are read (:func:`_one_language`, as for a catalog record).
     The result feeds the same endpoint table the catalog path builds from
     version metadata, so every handle method works identically after this.
 
@@ -502,32 +503,49 @@ def _endpoints_from_discovery(document: Any) -> dict[str, str]:
     surface as a KeyError/TypeError to a caller.
     """
     data = document.get("data") if isinstance(document, Mapping) else None
-    lists: list[list[Any]] = []
+    blocks: list[tuple[object, list[Any]]] = []
     if isinstance(data, Mapping):
         feeds = data.get("feeds")
         if isinstance(feeds, list):
-            lists = [feeds]
-        else:  # 2.x language-keyed layout: preferred languages first
+            blocks = [(None, feeds)]
+        else:  # 2.x language-keyed layout
             blocks = [
-                (is_preferred_language(tag), block["feeds"])
+                (tag, block["feeds"])
                 for tag, block in data.items()
                 if isinstance(block, Mapping) and isinstance(block.get("feeds"), list)
             ]
-            lists = [feeds for preferred, feeds in blocks if preferred]
-            lists += [feeds for preferred, feeds in blocks if not preferred]
-    # The first block that yields a usable pair: one listing nothing usable
-    # (an empty "en" beside a full "fr") names no endpoints to prefer.
-    for feeds in lists:
-        endpoints = {
-            feed["name"]: feed["url"]
-            for feed in feeds
-            if isinstance(feed, Mapping)
-            and _plain_text(feed.get("name"))
-            and _plain_text(feed.get("url"))
-        }
-        if endpoints:
-            return endpoints
+    tables: dict[object, dict[str, str]] = {}
+    for tag, feeds in blocks:
+        table = tables.setdefault(tag, {})
+        for feed in feeds:
+            if isinstance(feed, Mapping):
+                _add_endpoint(table, feed.get("name"), feed.get("url"))
+    if endpoints := _one_language(tables):
+        return endpoints
     raise FeedParseError("GBFS discovery document lists no usable feeds")
+
+
+def _add_endpoint(table: dict[str, str], name: object, url: object) -> None:
+    """Add one listed endpoint to ``table``, if its name and url are text."""
+    if (name := _plain_text(name)) is not None and (url := _plain_text(url)):
+        table[name] = url
+
+
+def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
+    """Return one language's endpoint table, from one per language listed.
+
+    GBFS 2.x lists every feed once per language the system publishes: the
+    library's preferred language is read if it lists a usable endpoint,
+    else the first language listed that does -- as :func:`_localized`
+    picks text -- and never a mix of two. One listing nothing usable (an
+    empty "en" beside a full "fr") names no endpoints to prefer. ``{}``
+    when no language lists any.
+    """
+    usable = [(tag, table) for tag, table in tables.items() if table]
+    for tag, table in usable:
+        if is_preferred_language(tag):
+            return table
+    return usable[0][1] if usable else {}
 
 
 class GbfsFeedHandle:
@@ -573,12 +591,12 @@ class GbfsFeedHandle:
         # endpoints, so the catalog's listing order never picks the winner.
         ranked: list[tuple[tuple[Any, ...], dict[str, str]]] = []
         for version in feed.versions or []:
-            endpoints = {
-                endpoint.name: endpoint.url
-                for endpoint in (version.endpoints or [])
-                if endpoint.name and endpoint.url
-            }
-            if endpoints:
+            # A 2.x version lists each endpoint once per language.
+            tables: dict[object, dict[str, str]] = {}
+            for endpoint in version.endpoints or []:
+                table = tables.setdefault(endpoint.language, {})
+                _add_endpoint(table, endpoint.name, endpoint.url)
+            if endpoints := _one_language(tables):
                 text = version.version if isinstance(version.version, str) else ""
                 rank = (_version_key(version.version), text, sorted(endpoints.items()))
                 ranked.append((rank, endpoints))

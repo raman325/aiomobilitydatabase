@@ -551,7 +551,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
   it, but blank text (empty or whitespace only) is `None`, as a blank
   GTFS stop name is no name; a blank localized entry gives way to the
-  next usable one.
+  next usable one. A blank id is no id, as an empty one is: a station
+  or vehicle row with one is skipped, and a `system_information` with
+  one raises `FeedParseError`. An endpoint with a blank name or URL is
+  not listed, and a catalog version listing no other has no endpoints.
+  A GBFS 2.x system publishing several languages lists every file once
+  per language: the handle reads English's (`en-US` counts), else the
+  first language listed, whether from the catalog record or from the
+  system's own `gbfs.json`, never a mix of two.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is
