@@ -781,10 +781,38 @@ class _TrimmedCells:
         return self._line_num()
 
 
+class _DuplicatedColumnsRow(dict[str, str]):
+    """A row of a file whose header names some columns more than once.
+
+    Which cell is such a column's? csv keeps the last; MobilityData's
+    validator calls the header an error (duplicated_column). Reading one
+    of them -- any column the library reads -- is refused, naming it; the
+    duplicates of a column the library never reads are never noticed.
+    """
+
+    def __init__(self, row: dict[str, str], duplicated: frozenset[str]) -> None:
+        super().__init__(row)
+        self._duplicated = duplicated
+
+    def _refuse(self, column: str) -> None:
+        if column in self._duplicated:
+            raise _RefusedError(f"the header names {column!r} more than once")
+
+    def __getitem__(self, column: str) -> str:
+        self._refuse(column)
+        return super().__getitem__(column)
+
+    def get(self, column: str, default: Any = None) -> Any:
+        self._refuse(column)
+        return super().get(column, default)
+
+
 class _FullRowReader(csv.DictReader[str]):
     """A DictReader that refuses a row whose cells don't fit the header.
 
-    Its cells and field names are read trimmed (see :class:`_TrimmedCells`).
+    Its cells and field names are read trimmed (see :class:`_TrimmedCells`);
+    a column the header names more than once can't be read (see
+    :class:`_DuplicatedColumnsRow`).
     RFC 4180 has each record carry the header's field count (maintainer's
     choices, in every file):
 
@@ -801,6 +829,7 @@ class _FullRowReader(csv.DictReader[str]):
         super().__init__(f)
         raw = self.reader
         self.reader = _TrimmedCells(raw, lambda: raw.line_num)  # type: ignore[assignment]
+        self._duplicated: frozenset[str] | None = None
 
     def __next__(self) -> dict[str, str]:
         row = super().__next__()
@@ -812,7 +841,12 @@ class _FullRowReader(csv.DictReader[str]):
         extras: list[str] = row.pop(self.restkey, [])  # type: ignore[assignment]
         if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
-        return row
+        if self._duplicated is None:
+            names = self.fieldnames or ()
+            self._duplicated = frozenset(
+                name for name in names if names.count(name) > 1
+            )
+        return _DuplicatedColumnsRow(row, self._duplicated) if self._duplicated else row
 
 
 def _reason(err: BaseException) -> str:

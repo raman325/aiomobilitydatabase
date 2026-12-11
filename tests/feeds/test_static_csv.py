@@ -119,6 +119,38 @@ def test_a_coordinate_beside_other_whitespace_is_no_number(
         _build(tmp_path, {**_FILES, "stops.txt": stops}).close()
 
 
+def _with_column(content: str, name: str, value: str) -> str:
+    """``content`` with one more column, ``name``, of ``value`` in every row."""
+    header, *rows = content.splitlines()
+    return "".join(
+        f"{line},{cell}\n"
+        for line, cell in [(header, name)] + [(row, value) for row in rows]
+    )
+
+
+@pytest.mark.parametrize("name", ["stop_name", " stop_name"])
+def test_a_read_column_named_twice_fails_the_build(tmp_path: Path, name: str) -> None:
+    """Which cell is the stop's name? Neither: a header naming a column the
+    library reads more than once -- once trimmed -- is refused, naming the
+    file and the column (MobilityData: duplicated_column)."""
+    stops = _with_column(_FILES["stops.txt"], name, "Other")
+    with pytest.raises(FeedParseError) as caught:
+        _build(tmp_path, {**_FILES, "stops.txt": stops}).close()
+    assert str(caught.value) == (
+        "Malformed stops.txt: the header names 'stop_name' more than once"
+    )
+
+
+def test_an_unread_column_named_twice_changes_nothing(tmp_path: Path) -> None:
+    """tts_stop_name, which the library never reads, named twice: the
+    dataset builds as it does without it."""
+    plain = _dump(_build(tmp_path, _FILES))
+    stops = _with_column(
+        _with_column(_FILES["stops.txt"], "tts_stop_name", "a"), "tts_stop_name", "b"
+    )
+    assert _dump(_build(tmp_path, {**_FILES, "stops.txt": stops})) == plain
+
+
 def test_a_whitespace_only_weekday_is_an_empty_one(tmp_path: Path) -> None:
     """calendar.txt: a weekday cell holding only spaces builds exactly as
     an empty one does, never fails the build where the empty one doesn't."""

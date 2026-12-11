@@ -343,12 +343,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fails a build. Consumers decide what to keep.
 - **Every dataset file is read as RFC 4180 CSV, one rule for all**: a
   quoted field keeps the line breaks it holds, CR and CRLF included, as
-  written. Whitespace around a field name or value is not part of it (GTFS:
+  written. Spaces around a field name or value are not part of it (GTFS:
   extra spaces "should be removed. Many parsers consider the spaces to be
   part of the value, which may cause errors"), so ` stop_id ` names the
   `stop_id` column, a padded value is read without its padding, and a cell
-  of whitespace alone is an empty one wherever it appears. Field names are
-  otherwise case-sensitive: a `stop_times.txt` with no `stop_id`,
+  of spaces alone is an empty one wherever it appears. Spaces are every
+  character at or below U+0020, control characters included, as
+  MobilityData's validator trims; other Unicode whitespace (U+00A0,
+  U+3000, ...) is the value's own, so a name of U+3000 alone is that name
+  and U+00A0 before a coordinate is no number. A header naming a column
+  the library reads more than once, once trimmed (`stop_name` and
+  ` stop_name`), fails the build naming the file and column: neither cell
+  is the column's; a column the library never reads may repeat. Field
+  names are otherwise case-sensitive: a `stop_times.txt` with no `stop_id`,
   `location_id` or `location_group_id` column names no call's place and
   fails the build. The feed's zone is the first valid `agency_timezone` in
   `agency.txt`, whichever row states it.
