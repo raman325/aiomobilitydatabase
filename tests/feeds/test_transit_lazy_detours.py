@@ -786,23 +786,26 @@ def _forever(frequencies: str) -> dict[str, str]:
 
 
 @pytest.mark.parametrize(
-    ("frequencies", "delay", "travel"),
+    ("frequencies", "delay", "travel", "shown"),
     [
         # Runs of the last day whose calls, or whose detour, pass year 10000.
-        ("F,20:00:00,30:00:00,1200,1\n", 3 * 3600, 600),
-        ("F,20:00:00,30:00:00,1200,1\n", -3 * 3600, -1800),
+        ("F,20:00:00,30:00:00,1200,1\n", 3 * 3600, 600, False),
+        ("F,20:00:00,30:00:00,1200,1\n", -3 * 3600, -1800, False),
         # A detour moving times by more than a day, across the end of datetime.
-        ("F,00:00:00,30:00:00,3600,0\n", 30 * 3600, 0),
-        ("F,22:00:00,23:50:00,300,1\n", 0, 3600),
+        ("F,00:00:00,30:00:00,3600,0\n", 30 * 3600, 0, False),
+        ("F,22:00:00,23:50:00,300,1\n", 0, 3600, False),
+        # ... or back from year 10000 to before 9999-12-01, onto the boards.
+        ("F,20:00:00,30:00:00,1200,1\n", -30 * 86_400, 0, True),
     ],
 )
 def test_a_lazy_detour_at_the_end_of_datetime_answers_as_one_built_up_front(
-    frequencies: str, delay: int, travel: int
+    frequencies: str, delay: int, travel: int, shown: bool
 ) -> None:
     """Near 9999-12-31 a run's times, moved by the detour, may have no
     instant: runs differ by which, each group of them found from one run
     rebuilt, and boards, journeys and scopes still read as if every run
-    were built up front.
+    were built up front. No row falls after 9999-12-01, so a board shows
+    only a detour moving times back before it.
     """
     index = _build_index_from_files(_forever(frequencies))
     message = _endless_detour()
@@ -840,7 +843,8 @@ def test_a_lazy_detour_at_the_end_of_datetime_answers_as_one_built_up_front(
 
     async def body(handle: TransitFeedHandle) -> None:
         lazy = await answers(handle)
-        assert any(lazy[0])  # non-vacuous
+        assert any(lazy[0]) == shown
+        assert any(lazy[2])  # non-vacuous
         _up_front(handle)
         assert await answers(handle) == lazy
 
@@ -1008,5 +1012,56 @@ def test_a_detour_is_rebuilt_on_each_day_it_names(repeating: bool) -> None:
         ]
         _up_front(handle)
         assert await board(handle) == rows
+
+    _run(index, body, message)
+
+
+def test_every_row_ends_where_the_schedule_can_be_read() -> None:
+    """P runs daily to 9999-12-31, but no scan reads past 9999-12-01: an
+    ``end`` after that reads to it, as an open-ended query does, and so do
+    a detoured run and a realtime-only trip there -- one end for every row,
+    bounded or not.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "P,00:00:00,00:00:00,S0,1\nP,00:10:00,00:10:00,S1,2\n"
+        + "P,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991125,99991231\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.extend(["99991128", "99991205"])
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.propagated_modification_delay = 60
+    added = message.entity.add(id="new").trip_update
+    added.trip.trip_id = "N"
+    added.trip.route_id = "R"
+    added.trip.start_date = "99991205"
+    added.trip.schedule_relationship = gtfs_realtime_pb2.TripDescriptor.NEW
+    call = added.stop_time_update.add(stop_id="S2")
+    call.departure.time = int(datetime(9999, 12, 5, 1, tzinfo=UTC).timestamp())
+    start = datetime(9999, 11, 27, 23, tzinfo=UTC)
+
+    async def board(
+        handle: TransitFeedHandle, end: datetime | None
+    ) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=_NEVER_FILLS)], start=start, end=end
+        )
+        return [_arrival(row) for row in rows]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        bounded = await board(handle, datetime(9999, 12, 31, 23, tzinfo=UTC))
+        assert bounded == await board(handle, None)
+        assert {row[2] for row in bounded} == {
+            date(9999, 11, day) for day in range(28, 31)
+        }
 
     _run(index, body, message)

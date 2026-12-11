@@ -1223,24 +1223,27 @@ def _forever_feed() -> bytes:
 
 
 def test_a_delay_past_the_end_of_datetime_is_no_prediction() -> None:
-    """A two-day delay on the 9999-12-31 run lands in year 10000: that end
-    has no predicted instant, and the rest of the board is untouched.
+    """A 33-day delay on the 9999-11-30 run lands in year 10000: that end
+    has no predicted instant, and the rest of the board is untouched. (The
+    last row any board shows is at 9999-12-01 00:00.)
     """
     message = gtfs_realtime_pb2.FeedMessage()
     message.header.gtfs_realtime_version = "2.0"
     update = message.entity.add()
     update.id = "tu"
     update.trip_update.trip.trip_id = "T"
-    update.trip_update.trip.start_date = "99991231"
-    update.trip_update.delay = 2 * 86_400
-    start = datetime(9999, 11, 30, tzinfo=UTC)
-    last = datetime(9999, 12, 31, 1, tzinfo=UTC)
+    update.trip_update.trip.start_date = "99991130"
+    update.trip_update.delay = 33 * 86_400
+    start = datetime(9999, 11, 29, tzinfo=UTC)
+    last = datetime(9999, 11, 30, 1, tzinfo=UTC)
 
     async def body(handle: TransitFeedHandle) -> None:
         [board] = await handle.get_arrivals(
-            [ArrivalsQuery(["B"], limit=None)], start=start, end=last
+            [ArrivalsQuery(["B"], limit=None)],
+            start=start,
+            end=datetime(9999, 12, 31, 1, tzinfo=UTC),
         )
-        assert _times(board)[0] == datetime(9999, 11, 30, 1, tzinfo=UTC)
+        assert _times(board) == [datetime(9999, 11, 29, 1, tzinfo=UTC), last]
         [row] = [row for row in board if row.scheduled_departure == last]
         assert row.predicted_departure is None
 

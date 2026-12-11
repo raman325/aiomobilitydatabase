@@ -1641,7 +1641,7 @@ def _run_reaches(
     if not times:
         return False
     earliest, latest = window
-    return min(times) <= (latest or _LATEST_INSTANT) and max(times) >= earliest
+    return _by_end(min(times), latest) and max(times) >= earliest
 
 
 def _replacing(
@@ -2446,7 +2446,7 @@ def _in_window(call: RealtimeCall, end: datetime | None) -> bool:
     schedule) its predicted time, at or before ``end``.
     """
     when = call.scheduled_departure or call.departure or call.arrival
-    return end is None or when is None or when <= end
+    return when is None or _by_end(when, end)
 
 
 def _realtime_rows(
@@ -2787,8 +2787,10 @@ def _utc_window(
     it never does. A naive datetime names no instant at all. ``grace``
     must not be negative, and the window must open where service days can
     be dated: ``start - grace`` no earlier than 0001-01-03 00:00 UTC, and
-    ``start`` itself before 9999-12-01 00:00 UTC (that instant excluded);
-    a later ``end`` reads to its end.
+    ``start`` itself before 9999-12-01 00:00 UTC (that instant excluded).
+    No row of any kind -- scheduled, detoured or realtime-only -- falls
+    after that instant (see ``_by_end``): an ``end`` past it reads to it,
+    as an open-ended query does.
     """
     if grace < timedelta(0):
         raise ValueError(f"grace must not be negative, got {grace!r}")
@@ -2815,7 +2817,17 @@ def _utc_window(
             f"start - grace must be at or after {_EARLIEST_INSTANT}, and start "
             f"before {_LATEST_INSTANT}; got start={start!r}, grace={grace!r}"
         )
-    return utc_start, utc_end
+    return utc_start, None if utc_end is None else min(utc_end, _LATEST_INSTANT)
+
+
+def _by_end(when: datetime, end: datetime | None) -> bool:
+    """Whether a row at ``when`` falls by a query's ``end``.
+
+    The one end every row keeps, scheduled, detoured or realtime-only:
+    ``end`` when given (``_utc_window`` caps it), else 9999-12-01 00:00
+    UTC, past which no scan of the schedule reads.
+    """
+    return when <= (end or _LATEST_INSTANT)
 
 
 def _require_flags(**flags: object) -> None:
@@ -5375,8 +5387,7 @@ class TransitFeedHandle:
                     batch_routes,
                     batch_headsigns,
                 )
-                if dep.departure >= start - grace
-                and (end is None or dep.departure <= end)
+                if dep.departure >= start - grace and _by_end(dep.departure, end)
             ]
             # Per query, the last instant a matching departure can occur
             # (None: never) bounds how far the scan reads: a scheduled one,
@@ -5855,8 +5866,7 @@ class TransitFeedHandle:
                 origin_stop_id,
                 destination_stop_id,
             )
-            if trip.departure >= start - grace
-            and (end is None or trip.departure <= end)
+            if trip.departure >= start - grace and _by_end(trip.departure, end)
         }
         read_from = start - grace
         for horizon, final in _horizons(start, end, ceiling):
