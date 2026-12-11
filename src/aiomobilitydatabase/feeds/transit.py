@@ -3614,6 +3614,11 @@ class TransitFeedHandle:
         # its next checkpoint, its transfer's waiting read aborted -- and its
         # result is never published.
         self._closing = _Closing()
+        # close() marks the handle closed and reads the index it releases,
+        # and a refresh checks that mark and publishes its index, each as
+        # one step under this lock -- close() may run on any thread -- so a
+        # refresh publishes only on a handle close() has not yet read.
+        self._publish_lock = threading.Lock()
         self._refresh_lock = asyncio.Lock()
         # Per-url parsed messages, reused only as the producer allows: within
         # its declared freshness (RFC 9111), after a 304, or -- opted into
@@ -6965,55 +6970,43 @@ class TransitFeedHandle:
         Returns False, closing the new index, when the handle was closed
         before the publish, and True once it is published, a close landing
         later included (that close releases the new index); a cancel while
-        waiting for the swap closes it too.
+        waiting for the swap closes it too. The check and the publish are
+        one step against close()'s, from whatever thread it runs (see
+        ``_publish_lock``): a close either comes first and is seen, or
+        reads -- and releases -- the index published.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
         published = False
         try:
             async with self._guard.writer():
-                if self._closed:
-                    # Closed on the loop: a fresh connection no query has
-                    # used closes at once.
-                    new_index.close()
-                    return False
-                old_index = self._index
-                if static_feed is not None:
-                    self._static_feed = static_feed
-                (
-                    self._index,
-                    self._snapshot,
-                    self._stops,
-                    self._routes,
-                    self._agencies,
-                    self._feed_info,
-                    self._flex,
-                ) = (
-                    new_index,
-                    snapshot,
-                    snapshot.stops,
-                    snapshot.routes,
-                    snapshot.agencies,
-                    snapshot.feed_info,
-                    snapshot.flex,
-                )
-                published = True
-                # The refresh's result is fixed here, at the publish: a
-                # close before it published nothing (False), one after it
-                # leaves the new index standing (True), released by the
-                # close as any served index is.
-                closed_first = self._closing.is_set()
-                if closed_first:
-                    # An off-loop close() (which sets this before reading
-                    # the index) read the old index between the check
-                    # above and the publish, and closed that one: the new
-                    # one is closed as close() would, before any await, so
-                    # a cancel at the await below can't leak it (closing an
-                    # index twice is harmless). A close() setting this from
-                    # here on reads, and closes, the new index itself.
-                    self._close_on_read_lock(new_index)
+                with self._publish_lock:
+                    if self._closed:
+                        # A fresh connection no query has used closes at
+                        # once.
+                        new_index.close()
+                        return False
+                    old_index = self._index
+                    if static_feed is not None:
+                        self._static_feed = static_feed
+                    (
+                        self._index,
+                        self._snapshot,
+                        self._stops,
+                        self._routes,
+                        self._agencies,
+                        self._feed_info,
+                        self._flex,
+                    ) = (
+                        new_index,
+                        snapshot,
+                        snapshot.stops,
+                        snapshot.routes,
+                        snapshot.agencies,
+                        snapshot.feed_info,
+                        snapshot.flex,
+                    )
+                    published = True
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
-                if closed_first:
-                    return False
         except asyncio.CancelledError:
             if not published:
                 # Closed on the loop, as a cancel can't await: a fresh
@@ -7494,8 +7487,12 @@ class TransitFeedHandle:
         aborted.
         """
         self._closing.set()
-        self._closed = True
-        self._close_on_read_lock(self._index)
+        # One step against a refresh's publish (see _publish_lock): the
+        # index read here is the last one the handle serves.
+        with self._publish_lock:
+            self._closed = True
+            index = self._index
+        self._close_on_read_lock(index)
 
     def _close_on_read_lock(self, index: StaticIndex) -> asyncio.Future[object] | None:
         """Close ``index`` in its turn on the read lock, without waiting.
