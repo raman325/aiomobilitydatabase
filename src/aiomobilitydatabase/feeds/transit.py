@@ -1343,19 +1343,20 @@ def _selector_index(
     carries both they must agree -- a selector naming stop_sequence 5 and
     stop_id "X" where call 5 is stop "Y" describes no call of this trip,
     and guessing which half the producer meant would silently detour the
-    wrong span.
+    wrong span. A bare ``stop_id`` names its call only on a trip visiting
+    that stop once: "stop_sequence is required for trips that visit the
+    same stop_id more than once (e.g., a loop) to disambiguate", and a
+    selector without it is not guessed onto a visit -- the rule a
+    StopTimeUpdate is placed by, for the start and the end alike.
     """
-    if stop_sequence is None and stop_id is None:
+    own = [(index, call) for index, call in enumerate(calls) if not call.replacement]
+    if stop_sequence is not None:
+        for index, call in own:
+            if call.stop_sequence == stop_sequence:
+                return index if stop_id in (None, call.stop_id) else None
         return None
-    for index, call in enumerate(calls):
-        if call.replacement:
-            continue
-        if stop_sequence is not None and call.stop_sequence != stop_sequence:
-            continue
-        if stop_id is not None and call.stop_id != stop_id:
-            continue
-        return index
-    return None
+    visits = [index for index, call in own if call.stop_id == stop_id]
+    return visits[0] if stop_id is not None and len(visits) == 1 else None
 
 
 def _apply_modification(
@@ -1459,19 +1460,53 @@ def _modified_calls(
 ) -> list[TripCall]:
     """Apply every modification of one entity to one trip instance.
 
-    Applied latest-span-first so an earlier modification's indices are not
-    invalidated by a later one rewriting the tail -- and so its propagated
-    delay moves the later one's calls too: "If multiple modifications
-    apply to the same trip, the delays accumulate as the trip advances".
+    Every selector is resolved against the trip's own calls -- "the static
+    GTFS before any TripModifications applied" -- to the stop_sequence of
+    the call it names (see :func:`_selector_index`), so whether a selector
+    names a call never depends on what another modification removed. A
+    modification whose span names no call, or ends before it starts, is
+    dropped. The rest are applied latest-span-first so an earlier
+    modification's indices are not invalidated by a later one rewriting
+    the tail -- and so its propagated delay moves the later one's calls
+    too: "If multiple modifications apply to the same trip, the delays
+    accumulate as the trip advances".
     """
     calls = list(instance.calls)
-    ordered = sorted(
-        modifications,
-        key=lambda m: (
-            _selector_index(calls, m.start_stop_sequence, m.start_stop_id) or 0
-        ),
-        reverse=True,
-    )
+    resolved: list[tuple[int, Modification]] = []
+    for modification in modifications:
+        start = _selector_index(
+            calls, modification.start_stop_sequence, modification.start_stop_id
+        )
+        if start is None:
+            continue
+        end: int | None = None
+        if (
+            modification.end_stop_sequence is not None
+            or modification.end_stop_id is not None
+        ):
+            end = _selector_index(
+                calls, modification.end_stop_sequence, modification.end_stop_id
+            )
+            if end is None or end < start:
+                continue
+        resolved.append(
+            (
+                start,
+                replace(
+                    modification,
+                    start_stop_sequence=calls[start].stop_sequence,
+                    start_stop_id=None,
+                    end_stop_sequence=None if end is None else calls[end].stop_sequence,
+                    end_stop_id=None,
+                ),
+            )
+        )
+    ordered = [
+        modification
+        for _start, modification in sorted(
+            resolved, key=lambda item: item[0], reverse=True
+        )
+    ]
     for modification in ordered:
         if (
             applied := _apply_modification(calls, modification, rt_stops, static_stops)
@@ -1634,9 +1669,13 @@ def _run_calls(
     available to the common stops"), and its delay where the detour left
     its times alone (elsewhere the delay is against a schedule no longer
     shown); a replacement stop takes none ("no ETA would be available at
-    the replacement stops"). A skipped call, one with no time at all, and
-    a GTFS-Flex call (it marks its place for the updates, but is no timed
-    stop to show) are left out.
+    the replacement stops"). A skipped call, a GTFS-Flex call (it marks
+    its place for the updates, but is no timed stop to show), and a call
+    with no scheduled time are left out -- the last even where an update
+    gives it a time: the run is shown as its schedule would be, and the
+    schedule's own board never shows an untimed call, so neither a detour
+    nor a run's realtime rebuild can add a row the same board without it
+    lacks.
     """
     resolved = resolve_trip_predictions(entry, calls)
     own = {call.stop_sequence: call for call in calls}
@@ -1652,9 +1691,7 @@ def _run_calls(
         )
         arrival = predicted.arrival if predicted else None
         departure = predicted.departure if predicted else None
-        if all(
-            when is None for when in (call.arrival, call.departure, arrival, departure)
-        ):
+        if call.arrival is None and call.departure is None:
             continue
         unmoved = kept is not None and (kept.arrival, kept.departure) == (
             call.arrival,
@@ -5343,9 +5380,11 @@ class TransitFeedHandle:
         replaces is not rebuilt: it does not operate as scheduled, and its
         removal or replacement stands. A detour can route a trip through a
         stop it never served, so with ``wanted_stops`` the trips rebuilt are
-        those calling at one or naming one as a replacement stop, and with
-        ``window`` only the runs with a scheduled time in it
-        (:func:`_run_reaches`). Each trip is rebuilt once per set of
+        those calling at one or naming one as a replacement stop. With
+        ``window``, a rebuilt run with no scheduled time in it
+        (:func:`_run_reaches`) shows no call -- but it still stands in
+        place of its schedule, so a call the detour removed never shows
+        either, wherever the window ends. Each trip is rebuilt once per set of
         modifications and moved to every day it runs (GTFS times are
         offsets from the day's start, and a detour only adds offsets).
         Caller holds the reader guard.
@@ -5427,7 +5466,9 @@ class TransitFeedHandle:
             shift = day_start - template.day_start_utc
             today = _shifted_calls(detoured, shift)
             if not _run_reaches(today, window):
-                continue
+                # Outside the window: none of its calls show, but the
+                # detour still replaces its schedule (see above).
+                today = []
             run = replace(
                 template,
                 service_date=service_date,
