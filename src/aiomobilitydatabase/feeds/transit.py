@@ -2501,6 +2501,50 @@ def _select_arrivals(
     return selected[: query.limit]
 
 
+def _cycle_reads(
+    rt_stops: Mapping[str, Stop],
+) -> tuple[dict[str, WheelchairAccess | None], dict[str, str | None]]:
+    """Return what each realtime stop on a ``parent_station`` cycle reads.
+
+    For :func:`_inherited_rt_stops`: per cycle stop, the first boarding
+    other than UNKNOWN from it round the cycle (UNKNOWN for none), and the
+    timezone of its cycle predecessor, where its chain ends -- the same a
+    chain entering the cycle there reads. Each stop has at most one
+    realtime parent, so every walk ends at a stop seen before, or off the
+    realtime stops; linear in the stops, cycles of any length included.
+    """
+    unknown = WheelchairAccess.UNKNOWN
+    first: dict[str, WheelchairAccess | None] = {}
+    end_zone: dict[str, str | None] = {}
+    state: dict[str, bool] = {}  # False: on the walk under way; True: done
+    for root in rt_stops:
+        walk: list[str] = []
+        node = root
+        while node in rt_stops and node not in state:
+            state[node] = False
+            walk.append(node)
+            node = rt_stops[node].parent_station or ""
+        if node in rt_stops and state[node] is False:
+            cycle = walk[walk.index(node) :]
+            size = len(cycle)
+            boards = [
+                rt_stops[cycle[i % size]].wheelchair_boarding for i in range(2 * size)
+            ]
+            # next_known[i]: the first position from i on whose boarding
+            # isn't UNKNOWN, over the cycle laid out twice.
+            next_known = [2 * size] * (2 * size + 1)
+            for i in range(2 * size - 1, -1, -1):
+                next_known[i] = i if boards[i] is not unknown else next_known[i + 1]
+            for i, stop_id in enumerate(cycle):
+                # Its chain: cycle[i], ..., cycle[i - 1], which has no parent.
+                found = next_known[i]
+                first[stop_id] = boards[found] if found < i + size else unknown
+                end_zone[stop_id] = rt_stops[cycle[i - 1]].timezone
+        for stop_id in walk:
+            state[stop_id] = True
+    return first, end_zone
+
+
 def _inherited_rt_stops(
     rt_stops: Mapping[str, Stop], static_stops: Mapping[str, Stop], agency_zone: str
 ) -> dict[str, Stop]:
@@ -2512,31 +2556,52 @@ def _inherited_rt_stops(
     stop_timezone, or the agency's. The parent is whichever stop the board
     would show under that id -- a realtime one first, resolved the same
     way, else the static one (already resolved). A ``parent_station`` cycle
-    among realtime stops ends the chain, as it does for static stops.
+    among realtime stops ends the chain, as it does for static stops: each
+    stop's chain stops before it would revisit one of its stops.
+
+    So a stop reads, up its chain, the first wheelchair_boarding that isn't
+    UNKNOWN (only POSSIBLE or NOT_POSSIBLE is inherited) and the timezone
+    the chain ends with. Each is worked out once per stop, without
+    recursion, so the time is linear in the stops however long a chain or
+    a cycle is: a stop on no cycle shares its answer with the stops below
+    it; a stop on a cycle ends its own chain at its cycle predecessor.
     """
-
-    def resolve(stop_id: str, seen: frozenset[str]) -> Stop:
-        stop = rt_stops[stop_id]
-        parent_id = stop.parent_station or ""
-        parent: Stop | None
-        if parent_id in rt_stops and parent_id not in seen:
-            parent = resolve(parent_id, seen | {parent_id})
-        elif parent_id in rt_stops:
-            parent = None  # a cycle: no parent to inherit from
+    unknown = WheelchairAccess.UNKNOWN
+    inherited = (WheelchairAccess.POSSIBLE, WheelchairAccess.NOT_POSSIBLE)
+    # Per stop: the first boarding other than UNKNOWN on its chain, it
+    # included (UNKNOWN for none) -- the one it inherits when its own is
+    # UNKNOWN -- and the timezone its chain ends with.
+    first, end_zone = _cycle_reads(rt_stops)
+    # Every stop on no cycle, from the top of its chain down.
+    for root in rt_stops:
+        chain: list[str] = []
+        node = root
+        while node in rt_stops and node not in first:
+            chain.append(node)
+            node = rt_stops[node].parent_station or ""
+        if node in rt_stops:
+            above, zone = first[node], end_zone[node]
+        elif (parent := static_stops.get(node)) is not None:
+            above, zone = parent.wheelchair_boarding, parent.timezone
         else:
-            parent = static_stops.get(parent_id)
-        boarding = stop.wheelchair_boarding
-        if (
-            parent is not None
-            and boarding is WheelchairAccess.UNKNOWN
-            and parent.wheelchair_boarding
-            in (WheelchairAccess.POSSIBLE, WheelchairAccess.NOT_POSSIBLE)
-        ):
-            boarding = parent.wheelchair_boarding
-        zone = parent.timezone if parent is not None else stop.timezone
-        return replace(stop, wheelchair_boarding=boarding, timezone=zone or agency_zone)
+            # No known parent: the top uses its own timezone.
+            above, zone = unknown, rt_stops[chain[-1]].timezone if chain else None
+        for stop_id in reversed(chain):
+            own = rt_stops[stop_id].wheelchair_boarding
+            first[stop_id] = above = own if own is not unknown else above
+            end_zone[stop_id] = zone
 
-    return {stop_id: resolve(stop_id, frozenset({stop_id})) for stop_id in rt_stops}
+    resolved: dict[str, Stop] = {}
+    for stop_id, stop in rt_stops.items():
+        boarding = stop.wheelchair_boarding
+        if boarding is unknown and first[stop_id] in inherited:
+            boarding = first[stop_id]
+        resolved[stop_id] = replace(
+            stop,
+            wheelchair_boarding=boarding,
+            timezone=end_zone[stop_id] or agency_zone,
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
