@@ -973,20 +973,16 @@ def test_a_bundle_validates_in_linear_memory() -> None:
     assert peak < 8_000_000
 
 
-def _position_by_brute_force(p: tuple[int, int], ring: list[tuple[int, int]]) -> int:
+def _inside_by_brute_force(p: tuple[int, int], ring: list[tuple[int, int]]) -> bool:
+    """Whether a point off the ring is inside it: a ray to +x crosses it an
+    odd number of times (an edge counted from its lower end up)."""
     inside = False
     for a, b in itertools.pairwise(ring):
-        if (
-            _orientation(a, b, p) == 0
-            and min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
-            and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
-        ):
-            return 0
         if (a[1] > p[1]) != (b[1] > p[1]) and (_orientation(a, b, p) > 0) == (
             b[1] > a[1]
         ):
             inside = not inside
-    return 1 if inside else -1
+    return inside
 
 
 def _valid_by_brute_force(rings: list[list[tuple[int, int]]]) -> bool:
@@ -1012,13 +1008,15 @@ def _valid_by_brute_force(rings: list[list[tuple[int, int]]]) -> bool:
                         {a, b} & {c, d} and _orientation_differs(a, b, c, d)
                     ):
                         return False
+    # No ring touches another's edge between its ends: every middle is off
+    # every other ring.
     for h, hole in enumerate(doubled[1:], start=1):
         for a, b in itertools.pairwise(hole):
             middle = ((a[0] + b[0]) // 2, (a[1] + b[1]) // 2)
-            if _position_by_brute_force(middle, doubled[0]) != 1:
+            if not _inside_by_brute_force(middle, doubled[0]):
                 return False
             if any(
-                _position_by_brute_force(middle, other) != -1
+                _inside_by_brute_force(middle, other)
                 for o, other in enumerate(doubled[1:], start=1)
                 if o != h
             ):
@@ -1076,6 +1074,18 @@ _HOLES = st.one_of(
     reverse=st.booleans(),
     holes=st.lists(_HOLES, min_size=1, max_size=4),
     flips=st.lists(st.booleans(), min_size=4, max_size=4),
+)
+@example(  # a hole inside another, both inside the exterior
+    exterior=_EXTERIORS[0],
+    reverse=False,
+    holes=[_box_hole(1, 1, 3, 3, 4), _box_hole(2, 2, 1, 1, 4)],
+    flips=[False, True, False, False],
+)
+@example(  # holes meeting at a vertex, one also at the exterior's corner
+    exterior=_EXTERIORS[0],
+    reverse=True,
+    holes=[_box_hole(0, 0, 2, 2, 0), _box_hole(2, 2, 2, 2, 4)],
+    flips=[False, False, False, False],
 )
 @settings(max_examples=3000)
 def test_holes_are_placed_as_point_by_point_casts_place_them(
