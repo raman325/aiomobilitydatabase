@@ -340,7 +340,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fails the build, because a wrong departure time or a wrong call order is
   worse than no feed at all. So does a trip repeating a `stop_sequence`
   (fixed or GTFS-Flex calls alike), which GTFS requires to increase along
-  the trip, a trip id the feed uses (in `trips.txt`, or on calls in
+  the trip, and a trip id the feed uses (in `trips.txt`, or on calls in
   `stop_times.txt` alone) named like one of a frequency trip's
   `{trip_id}#{start_secs}` repetitions. A malformed **descriptive** cell
   still degrades to `None`.
