@@ -2,8 +2,8 @@
 
 A TripModifications entity naming a frequency trip without start_times
 selects every repetition on its days -- however many there are. Only the
-runs a query can see are rebuilt: those with a call in a slice of its
-window, and those whose scheduled rows it read (which the detour hides).
+runs a query can see are rebuilt: those with a call it shows in a slice of
+its window; the schedule of the runs the detour hides is not read at all.
 No answer may depend on that. Generated feeds check it against a reference
 that rebuilds every selected run up front, and a trip repeating ten
 billion times checks that no query pays for every repetition.
@@ -48,6 +48,18 @@ _CALENDAR = (
     "start_date,end_date\nS,1,1,1,1,1,1,1,20260728,20260801\n"
 )
 _BOARDS = [["S0"], ["S1"], ["S2"], ["S3"], ["POPUP"], ["S1", "POPUP"]]
+# Boards filtered by route or headsign, in the same batch as the rest:
+# (stops, route_ids, headsigns).
+_FILTERED: list[tuple[list[str], list[str] | None, list[str] | None]] = [
+    (["S0", "S2"], None, ["Loop"]),
+    (["S2"], None, ["Plain"]),
+    (["POPUP", "S3"], None, ["Nowhere"]),
+    (["S1", "POPUP"], ["X"], None),
+    (["POPUP"], ["R"], ["Loop"]),
+]
+# More rows than any generated feed holds: a board never fills, and an
+# open-ended one reads to its ceiling.
+_NEVER_FILLS = 10_000
 _PAIRS = [("S0", "S3"), ("S0", "POPUP"), ("POPUP", "S3"), ("S1", "S2")]
 
 
@@ -285,7 +297,14 @@ async def _answers(
     limit: int | None,
 ) -> tuple[object, ...]:
     boards = await handle.get_arrivals(
-        [ArrivalsQuery(stops, limit=limit) for stops in _BOARDS], **window
+        [
+            *(ArrivalsQuery(stops, limit=limit) for stops in _BOARDS),
+            *(
+                ArrivalsQuery(stops, routes, headsigns, limit=limit)
+                for stops, routes, headsigns in _FILTERED
+            ),
+        ],
+        **window,
     )
     journeys = await handle.get_upcoming_trips(
         [TripQuery(origin, destination, limit=limit) for origin, destination in _PAIRS],
@@ -318,7 +337,7 @@ async def _answers(
     updates=st.lists(_UPDATE, max_size=2),
     start_minutes=st.integers(-24 * 60, 3 * 24 * 60),
     span=st.one_of(st.none(), st.sampled_from([30, 180, 24 * 60, 3 * 24 * 60])),
-    limit=st.sampled_from([1, 3, 8]),
+    limit=st.sampled_from([1, 3, 8, _NEVER_FILLS]),
     grace=st.sampled_from([0, 60]),
 )
 def test_a_lazy_detour_answers_as_one_built_up_front(
@@ -331,9 +350,10 @@ def test_a_lazy_detour_answers_as_one_built_up_front(
     limit: int,
     grace: int,
 ) -> None:
-    """Boards, journeys and alert scopes, bounded and open-ended, read the
-    same whether a repeating trip's detoured runs are rebuilt as each
-    slice reaches them or all up front.
+    """Boards, journeys and alert scopes, bounded and open-ended, filled
+    or never filling, filtered or not, read the same whether a repeating
+    trip's detoured runs are rebuilt as each slice reaches them -- their
+    schedule never read -- or all built up front.
     """
     index = _build_index_from_files(files)
     starts = [
@@ -358,6 +378,60 @@ def test_a_lazy_detour_answers_as_one_built_up_front(
         if span is not None:
             assert await _answers(handle, message, window, None) == unlimited
         return limited, unlimited
+
+    _run(index, body, message)
+
+
+def test_a_run_another_detour_undoes_keeps_its_schedule() -> None:
+    """One entity delays every repetition a minute from S1 on; another,
+    naming the 08:30 run by start, takes the minute back. That run is not
+    detoured -- its schedule stands, read as ever -- though every run
+    around it is, and their schedule is left unread.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,09:00:00,600,1\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for entity_id, delay, start_time in (("every", 60, None), ("one", -60, "08:30:00")):
+        entity = message.entity.add()
+        entity.id = entity_id
+        selection = entity.trip_modifications
+        selection.selected_trips.add().trip_ids.append("F")
+        selection.service_dates.append("20260730")
+        if start_time is not None:
+            selection.start_times.append(start_time)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 1
+        modification.propagated_modification_delay = delay
+    window = {
+        "start": _MIDNIGHT + timedelta(hours=8),
+        "end": _MIDNIGHT + timedelta(hours=10),
+    }
+
+    async def board(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)], **window
+        )
+        return [_arrival(row) for row in rows]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await board(handle)
+        undone = [row for row in lazy if row[0] == "F#30600"]
+        assert [(row[4], row[6]) for row in undone] == [
+            (_MIDNIGHT + timedelta(hours=8, minutes=50), False)
+        ]
+        assert sum(row[6] for row in lazy) == 5  # the rest, a minute late
+        _up_front(handle)
+        assert await board(handle) == lazy
 
     _run(index, body, message)
 
@@ -504,6 +578,84 @@ def test_a_detour_of_ten_billion_repetitions_costs_only_what_is_read() -> None:
     assert max(timings.values()) < 5, timings
 
 
+def test_a_stop_a_detour_hides_on_every_repetition_ends_its_scans_at_once(
+    monkeypatch: Any,
+) -> None:
+    """S1 is served by F alone, and the detour takes it out of every run on
+    every day: an open-ended board there never fills, nor does a journey
+    to it, and both read on to their ceilings -- past year 9999. Each
+    slice reads nothing of F's ten billion hidden runs (their schedule is
+    left out by range) and rebuilds none, so every answer comes back at
+    once, empty; boards filtered to nothing the detour shows end as fast.
+    """
+    index = _build_index_from_files(_ENDLESS)
+    message = _endless_detour()
+    dates = message.entity[1].trip_modifications.service_dates
+    dates.extend(["20260729", "20260731"])
+    noon = datetime(2026, 7, 30, 12, tzinfo=UTC)
+    timings: dict[str, float] = {}
+    rebuilds: list[str] = []
+    original = transit_module._modified_calls
+
+    def counting(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        rebuilds.append(instance.trip_id)
+        return original(instance, *args, **kwargs)
+
+    async def timed(name: str, call: Any) -> Any:
+        began = time.perf_counter()
+        result = await call
+        timings[name] = time.perf_counter() - began
+        return result
+
+    async def body(handle: TransitFeedHandle) -> None:
+        monkeypatch.setattr(transit_module, "_modified_calls", counting)
+        boards = await timed(
+            "boards",
+            handle.get_arrivals(
+                [
+                    ArrivalsQuery(["S1"], limit=2),
+                    ArrivalsQuery(["S0"], headsigns=["Nowhere"], limit=2),
+                    ArrivalsQuery(["POPUP"], route_ids=["X"], limit=2),
+                ],
+                start=noon,
+            ),
+        )
+        assert boards == [[], [], []]
+        journeys = await timed(
+            "journeys",
+            handle.get_upcoming_trips(
+                [TripQuery("S0", "S1", limit=2), TripQuery("S1", "S2", limit=2)],
+                start=noon,
+            ),
+        )
+        assert journeys == [[], []]
+        # One run per piece of each day, read to find the pieces: none per
+        # slice, none per hidden run.
+        assert len(rebuilds) < 20, rebuilds
+        # Filled at once beside a board that never fills.
+        [removed, popup] = await timed(
+            "mixed boards",
+            handle.get_arrivals(
+                [ArrivalsQuery(["S1"], limit=2), ArrivalsQuery(["POPUP"], limit=2)],
+                start=noon,
+            ),
+        )
+        assert removed == []
+        # Every day's runs reach noon on the 30th.
+        assert [r.scheduled_departure for r in popup] == [noon, noon]
+        # The schedule alone still runs F through S1.
+        [scheduled] = await timed(
+            "departures",
+            handle.get_scheduled_departures(
+                [ArrivalsQuery(["S1"], limit=2)], start=noon
+            ),
+        )
+        assert len(scheduled) == 2
+
+    _run(index, body, message)
+    assert max(timings.values()) < 5, timings
+
+
 def test_a_board_three_thousand_years_on_reads_only_the_days_the_feed_runs(
     monkeypatch: Any,
 ) -> None:
@@ -533,12 +685,63 @@ def test_a_board_three_thousand_years_on_reads_only_the_days_the_feed_runs(
     _run(index, body)
 
 
+# G repeats every minute at S0 for ten billion starts; H runs once a day,
+# 114 years on, through S0 under another headsign and then S3.
+_APART = _feed(
+    stops=_STOPS,
+    trips="route_id,service_id,trip_id,trip_headsign\nR,S,G,Loop\nR,S,H,Far\n",
+    stop_times=_HEADER
+    + "G,00:00:00,00:00:00,S0,1\nG,00:10:00,00:10:00,S1,2\n"
+    + "H,1000000:00:00,1000000:00:00,S0,1\nH,1000000:10:00,1000000:10:00,S3,2\n",
+    calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+    "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260729,20260731\n",
+    frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+    "G,00:00:00,166666666:40:00,60,1\n",
+)
+
+
+def test_boards_filtered_apart_read_only_their_own_rows() -> None:
+    """Two boards that fill only 114 years on, in one batch: S0 for H's
+    headsign, and S3. Read together, with S0's headsign filter dropped for
+    S3's sake, they would read every one of G's runs through S0 in those
+    years; each read only its own rows, so both come back at once -- with
+    realtime and without.
+    """
+    index = _build_index_from_files(_APART)
+    noon = datetime(2026, 7, 30, 12, tzinfo=UTC)
+    queries = [
+        ArrivalsQuery(["S0"], headsigns=["Far"], limit=5),
+        ArrivalsQuery(["S3"], limit=5),
+    ]
+    timings: dict[str, float] = {}
+
+    async def timed(name: str, call: Any) -> Any:
+        began = time.perf_counter()
+        result = await call
+        timings[name] = time.perf_counter() - began
+        return result
+
+    async def body(handle: TransitFeedHandle) -> None:
+        for name, read in (
+            ("arrivals", handle.get_arrivals),
+            ("departures", handle.get_scheduled_departures),
+        ):
+            far, s3 = await timed(name, read(queries, start=noon))
+            assert [(r.trip_id, r.service_date) for r in far] == [
+                ("H", date(2026, 7, day)) for day in (29, 30, 31)
+            ]
+            assert [r.stop_id for r in s3] == ["S3"] * 3
+
+    _run(index, body, _endless_detour())
+    assert max(timings.values()) < 5, timings
+
+
 def test_a_lazy_detour_rebuilds_only_the_runs_a_query_reaches(
     monkeypatch: Any,
 ) -> None:
     """Cost, not just correctness: a two-minute board at POPUP rebuilds the
-    runs calling there in those minutes (and the representative of their
-    stretch), not one per repetition of the day.
+    runs calling there in those minutes (and one run per piece of the
+    day, to find the pieces), not one per repetition of the day.
     """
     index = _build_index_from_files(_ENDLESS)
     message = _endless_detour()
@@ -588,7 +791,7 @@ def _forever(frequencies: str) -> dict[str, str]:
         # Runs of the last day whose calls, or whose detour, pass year 10000.
         ("F,20:00:00,30:00:00,1200,1\n", 3 * 3600, 600),
         ("F,20:00:00,30:00:00,1200,1\n", -3 * 3600, -1800),
-        # A detour moving times by more than a day: no start is safe.
+        # A detour moving times by more than a day, across the end of datetime.
         ("F,00:00:00,30:00:00,3600,0\n", 30 * 3600, 0),
         ("F,22:00:00,23:50:00,300,1\n", 0, 3600),
     ],
@@ -597,8 +800,9 @@ def test_a_lazy_detour_at_the_end_of_datetime_answers_as_one_built_up_front(
     frequencies: str, delay: int, travel: int
 ) -> None:
     """Near 9999-12-31 a run's times, moved by the detour, may have no
-    instant: there each run is rebuilt on its own, and boards, journeys
-    and scopes still read as if every run were built up front.
+    instant: runs differ by which, each group of them found from one run
+    rebuilt, and boards, journeys and scopes still read as if every run
+    were built up front.
     """
     index = _build_index_from_files(_forever(frequencies))
     message = _endless_detour()
@@ -639,5 +843,112 @@ def test_a_lazy_detour_at_the_end_of_datetime_answers_as_one_built_up_front(
         assert any(lazy[0])  # non-vacuous
         _up_front(handle)
         assert await answers(handle) == lazy
+
+    _run(index, body, message)
+
+
+def test_a_lazy_detour_at_the_start_of_datetime_answers_as_one_built_up_front() -> None:
+    """A detour taking two days off the runs of 0001-01-01 and 01-02 moves
+    the early ones' times before the first instant there is: those calls
+    have none, the later runs' keep theirs, and boards and journeys from
+    the first instant a query may start read as if every run were built up
+    front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010102\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,120:00:00,1800,1\n",
+    )
+    index = _build_index_from_files(files)
+    message = _endless_detour()
+    entity = message.entity[1].trip_modifications
+    del entity.service_dates[:]
+    entity.service_dates.extend(["00010101", "00010102"])
+    entity.modifications[0].propagated_modification_delay = -2 * 86_400
+    start = datetime(1, 1, 3, 1, tzinfo=UTC)  # its grace back to 01-03 00:00
+
+    async def answers(handle: TransitFeedHandle) -> tuple[object, ...]:
+        boards = await handle.get_arrivals(
+            [ArrivalsQuery(stops, limit=None) for stops in (["S2"], ["POPUP"])],
+            start=start,
+            end=start + timedelta(days=3),
+        )
+        open_ended = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=500), ArrivalsQuery(["POPUP"], limit=500)],
+            start=start,
+        )
+        journeys = await handle.get_upcoming_trips(
+            [TripQuery("S0", "S2", limit=500), TripQuery("POPUP", "S2", limit=500)],
+            start=start,
+        )
+        return (
+            [[_arrival(row) for row in board] for board in (*boards, *open_ended)],
+            [[_journey(row) for row in rows] for rows in journeys],
+        )
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await answers(handle)
+        # Detoured S2 calls of 01-01, two days early, and of 01-02.
+        assert any(row[6] for row in lazy[0][0])
+        _up_front(handle)
+        assert await answers(handle) == lazy
+
+    _run(index, body, message)
+
+
+def test_a_time_moved_before_datetime_and_back_stays_lost_to_the_second() -> None:
+    """Two detours of 0001-01-01: one moves S2 on two days earlier, the
+    other, applied after it, three days later. A run starting before
+    47:40:00 has its S2 moved before the first instant there is, so it has
+    none, and the later move gives none back; from 47:40:00 on S2 is a day
+    late, a row in the window. F repeats every second across that start:
+    the lazy runs change exactly there, as runs built up front do.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010101\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,47:39:50,47:40:10,1,1\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "mod"
+    selection = entity.trip_modifications
+    selection.selected_trips.add().trip_ids.append("F")
+    selection.service_dates.append("00010101")
+    for sequence, delay in ((1, 3 * 86_400), (2, -2 * 86_400)):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = sequence
+        modification.propagated_modification_delay = delay
+    start = datetime(1, 1, 3, 1, tzinfo=UTC)
+
+    async def board(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=start,
+            end=start + timedelta(days=2),
+        )
+        return [_arrival(row) for row in rows]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await board(handle)
+        assert [row[0] for row in lazy] == [
+            f"F#{secs}" for secs in range(171600, 171610)
+        ]
+        _up_front(handle)
+        assert await board(handle) == lazy
 
     _run(index, body, message)

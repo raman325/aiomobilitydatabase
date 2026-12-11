@@ -1432,12 +1432,16 @@ def _starts_landing(
     lo: float | None = None,
     hi: float | None = None,
     floor: int | None = None,
+    *,
+    skip: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, _FrequencyRow]]:
     """Return the starts whose repetition puts a time in ``[lo, hi]``.
 
     ``pieces`` place the time (see :func:`_time_pieces`); ``floor`` is a
-    least start. Each piece's range of starts is solved for, so the walk
-    covers only the starts whose time lands in the window.
+    least start; ``skip`` are ranges of starts (inclusive) left out. Each
+    piece's range of starts is solved for, less the skipped ranges, so the
+    walk covers only the starts whose time lands in the window and that
+    are not skipped -- however many the skipped ranges hold.
     """
     found: list[tuple[int, _FrequencyRow]] = []
     for least, most, offset in pieces:
@@ -1449,9 +1453,47 @@ def _starts_landing(
         if hi is not None:
             top = math.floor(hi) - offset
             last = top if last is None else min(last, top)
-        if last is None or first <= last:
-            found.extend(repetitions.starts(first, last))
+        for part_first, part_last in _less(first, last, skip):
+            found.extend(repetitions.starts(part_first, part_last))
     return found
+
+
+def _less(
+    first: int, last: int | None, skip: Sequence[tuple[int, int]]
+) -> list[tuple[int, int | None]]:
+    """Return ``[first, last]`` (``last`` None: unbounded) less ``skip``.
+
+    The parts left, ascending; ``skip`` holds inclusive ranges, in any
+    order, overlapping or not.
+    """
+    parts: list[tuple[int, int | None]] = []
+    for skip_lo, skip_hi in sorted(skip):
+        if last is not None and first > last:
+            break
+        if skip_hi < first:
+            continue
+        if last is not None and skip_lo > last:
+            break
+        if skip_lo > first:
+            parts.append((first, skip_lo - 1))
+        first = max(first, skip_hi + 1)
+    if last is None or first <= last:
+        parts.append((first, last))
+    return parts
+
+
+def _skipped_on(
+    skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+    service_date: date,
+) -> dict[str, Sequence[tuple[int, int]]]:
+    """Return the skipped start ranges of one service day, by trip."""
+    if not skip:
+        return {}
+    return {
+        trip_id: ranges
+        for (trip_id, day), ranges in skip.items()
+        if day == service_date
+    }
 
 
 def _landing_extremes(
@@ -5040,6 +5082,7 @@ class StaticIndex:
         *,
         grace: timedelta = timedelta(0),
         headsigns: list[str] | None = None,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledDeparture]:
         """Scheduled departures at the given stops within the query window.
 
@@ -5059,7 +5102,10 @@ class StaticIndex:
         (see ``_load_frequencies``), made for the window alone; the bare
         template trip id never appears. ``route_ids``/``headsigns`` (the
         headsign at the stop) narrow the rows; None means no narrowing, an empty list
-        matches nothing.
+        matches nothing. ``skip`` leaves out, per (frequency trip, service
+        day), the repetitions starting in its ranges (seconds after the
+        day's start, inclusive) -- solved around, not read and dropped, so
+        a skipped range costs nothing however many repetitions it holds.
         """
         results: list[ScheduledDeparture] = []
         for (
@@ -5078,6 +5124,7 @@ class StaticIndex:
                     route_ids=route_ids,
                     headsigns=headsigns,
                     window=(window_lo, window_hi),
+                    skip=_skipped_on(skip, service_date),
                 )
             )
         # Total sort key: departure alone ties frequently (same-minute
@@ -5110,11 +5157,13 @@ class StaticIndex:
         headsigns: Sequence[str] | None,
         window: tuple[float, float] | None = None,
         trip_ids: Sequence[str] | None = None,
+        skip: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledDeparture]:
         """One service day's timed departures at ``stop_ids`` (see callers).
 
         Those departing within ``window`` (seconds from the day's start,
-        both ends inclusive), or else those of ``trip_ids``.
+        both ends inclusive), or else those of ``trip_ids``; never a
+        repetition ``skip`` leaves out (see :meth:`upcoming_departures`).
         """
         rows: list[ScheduledDeparture] = []
         sql = (
@@ -5170,7 +5219,11 @@ class StaticIndex:
         ) in itertools.chain(
             stored,
             self._repeated_departures(
-                sql.format(calls="template_stop_times"), params, window, trip_ids
+                sql.format(calls="template_stop_times"),
+                params,
+                window,
+                trip_ids,
+                skip or {},
             ),
         ):
             try:
@@ -5214,13 +5267,14 @@ class StaticIndex:
         params: Sequence[object],
         window: tuple[float, float] | None,
         trip_ids: Sequence[str] | None,
+        skip: Mapping[str, Sequence[tuple[int, int]]],
     ) -> list[tuple[Any, ...]]:
         """Return the repetitions' departures, rows as _departures_on reads them.
 
         ``sql`` reads the template calls passing the board's filters. Each
         call is placed on the repetitions whose departure there falls in
-        ``window`` (solved for, not searched), or on the repetitions among
-        ``trip_ids``.
+        ``window`` (solved for, not searched) and that ``skip`` leaves in,
+        or on the repetitions among ``trip_ids``.
         """
         named = {} if trip_ids is None else self._named_repetitions(trip_ids)
         if window is None:
@@ -5242,6 +5296,7 @@ class StaticIndex:
                     repetitions,
                     _time_pieces(row[7], row[6], repetitions.anchor),
                     *window,
+                    skip=skip.get(row[0], ()),
                 )
             )
             for secs, frequency in starts:
@@ -5447,12 +5502,14 @@ class StaticIndex:
         destination_stop_id: str,
         window: tuple[float, float] | None = None,
         trip_ids: Sequence[str] | None = None,
+        skip: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledTrip]:
         """One service day's origin->destination journeys (see callers).
 
         Those whose origin departure falls within ``window`` (seconds from
         the day's start, both ends inclusive), or else those of
-        ``trip_ids``.
+        ``trip_ids``; never a repetition ``skip`` leaves out (see
+        :meth:`upcoming_departures`).
         """
         found: list[ScheduledTrip] = []
         # The IS NOT NULL clauses (in the shared candidate predicate)
@@ -5499,7 +5556,11 @@ class StaticIndex:
         ):
             starts = (
                 _starts_landing(
-                    journey.repetitions, journey.departures, *window, journey.floor
+                    journey.repetitions,
+                    journey.departures,
+                    *window,
+                    journey.floor,
+                    skip=(skip or {}).get(journey.repetitions.trip_id, ()),
                 )
                 if window is not None
                 else [
@@ -5631,6 +5692,7 @@ class StaticIndex:
         limit: int | None = None,
         *,
         grace: timedelta = timedelta(0),
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledTrip]:
         """Scheduled trips departing the origin that later serve the destination.
 
@@ -5653,7 +5715,9 @@ class StaticIndex:
         predicate as the rows themselves. Each scanned day costs at most
         two extra LIMIT-1 index lookups, and only when it produced rows.
         A >24:00:00 departure carries its own service day's flags, and
-        frequency repetitions count as ordinary trips.
+        frequency repetitions count as ordinary trips -- those ``skip``
+        leaves out too (see :meth:`upcoming_departures`): they are left
+        out of the rows, not of the day.
         """
         results: list[ScheduledTrip] = []
         for (
@@ -5671,6 +5735,7 @@ class StaticIndex:
                     origin_stop_id=origin_stop_id,
                     destination_stop_id=destination_stop_id,
                     window=(window_lo, window_hi),
+                    skip=_skipped_on(skip, service_date),
                 )
             )
         # Total sort key, matching upcoming_departures's rationale: arrival
