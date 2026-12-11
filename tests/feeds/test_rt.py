@@ -249,8 +249,8 @@ def _extensions() -> dict[str, Any]:
 
     As a module like an agency's realtime extensions would: a string, a
     repeated string, a bytes field, and a message holding a string, a
-    string map and bytes of its own (9000-9999 is GTFS-RT's range for
-    experiments).
+    string map, a string-keyed map of messages holding a string, and
+    bytes of its own (9000-9999 is GTFS-RT's range for experiments).
     """
     pool = descriptor_pool.Default()
     name = "aiomobilitydatabase_test_extensions.proto"
@@ -285,6 +285,25 @@ def _extensions() -> dict[str, Any]:
             type=message,
             label=repeated,
             type_name=".aiomobilitydatabase_test.Extra.TagsEntry",
+        )
+        inner = file.message_type.add(name="Inner")
+        inner.field.add(name="note", number=1, type=string, label=optional)
+        notes = extra.nested_type.add(name="NotesEntry")
+        notes.options.map_entry = True
+        notes.field.add(name="key", number=1, type=string, label=optional)
+        notes.field.add(
+            name="value",
+            number=2,
+            type=message,
+            label=optional,
+            type_name=".aiomobilitydatabase_test.Inner",
+        )
+        extra.field.add(
+            name="notes",
+            number=4,
+            type=message,
+            label=repeated,
+            type_name=".aiomobilitydatabase_test.Extra.NotesEntry",
         )
         for field_name, number, field_type, label, type_name in (
             ("ext_note", 9990, string, optional, None),
@@ -330,6 +349,8 @@ def _with_extension_bytes(field: str, payload: bytes) -> bytes:
             extra.blob = placeholder.encode()
         elif field == "ext_extra.tags.key":
             extra.tags[placeholder] = "v"
+        elif field == "ext_extra.notes.value.note":
+            extra.notes["k"].note = placeholder
         else:
             extra.tags["k"] = placeholder
     raw = message.SerializeToString()
@@ -345,6 +366,7 @@ def _with_extension_bytes(field: str, payload: bytes) -> bytes:
         ("ext_extra.note", True),
         ("ext_extra.tags.key", True),
         ("ext_extra.tags.value", True),
+        ("ext_extra.notes.value.note", True),
         ("ext_blob", False),  # bytes are bytes by definition
         ("ext_extra.blob", False),
     ],
@@ -354,7 +376,8 @@ def test_strings_in_registered_extensions_are_checked_and_bytes_are_not(
 ) -> None:
     """A registered extension's strings are the feed's strings: one that
     isn't UTF-8 refuses the message, however deep (a message extension, a
-    map's keys and values). A bytes field may hold any bytes."""
+    map's keys and values, a string inside a map's message values). A
+    bytes field may hold any bytes."""
     invalid = _with_extension_bytes(field, b"\xff\xfe\xfd")
     message = gtfs_realtime_pb2.FeedMessage()
     try:
@@ -394,6 +417,7 @@ cases += [
         ("ext_extra.note", True),
         ("ext_extra.tags.key", True),
         ("ext_extra.tags.value", True),
+        ("ext_extra.notes.value.note", True),
         ("ext_blob", False),
         ("ext_extra.blob", False),
     )
@@ -1869,10 +1893,13 @@ def _message_with_text(raw: bytes) -> gtfs_realtime_pb2.FeedMessage:
 @given(raw=st.binary(min_size=1, max_size=8))
 def test_translated_text_is_the_text_its_octets_spell_or_none(raw: bytes) -> None:
     """A translation whose octets aren't UTF-8 is no text: the bytes' repr
-    ("b'\\x80'") was returned as a stop's name and an alert's header."""
+    ("b'\\x80'") was returned as a stop's name and an alert's header.
+    Blank text (whitespace only) is no text either."""
     try:
         expected: str | None = raw.decode("utf-8")
     except UnicodeDecodeError:
+        expected = None
+    if expected is not None and not expected.strip():
         expected = None
     message = _message_with_text(raw)
     assert stops_from_message(message)["S1"].name == expected

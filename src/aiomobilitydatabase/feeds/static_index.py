@@ -2069,7 +2069,7 @@ class StaticIndex:
                     row.get("stop_name") or None,
                     _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE),
                     _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE),
-                    row.get("parent_station") or None,
+                    _cell(row, "parent_station"),  # blank is none
                     _defaulted_int(row.get("location_type"), 0),
                     row.get("stop_code") or None,
                     row.get("platform_code") or None,

@@ -208,7 +208,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
-  alone: two stops that only share a name stay apart. A station is named
+  alone: two stops that only share a name stay apart. A blank
+  `parent_station` (whitespace only) is an empty one: `Stop.parent_station`
+  is None and the stop is a station of its own. A station is named
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
   so its name doesn't change as the zone moves; a `parent_station` naming
@@ -508,6 +510,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fields pick English (`en-US` counts), else a translation without a
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
+- **A blank realtime field is an absent one**: as in `stops.txt` and
+  GBFS, a GTFS-RT string of nothing but whitespace reads as empty
+  wherever it is read (alerts, vehicles, TripUpdates, trip
+  modifications, realtime stops). A blank id names nothing (a blank
+  `route_id` gives way to the trip's route, a blank `stop_id` in a
+  selector leaves the selector the rest of its fields), a blank
+  `start_time` or `start_date` is none rather than malformed (an alert
+  selector naming a trip with one names its every run, as without one),
+  and a blank translation gives way to the next usable one. A
+  `start_time` hour past what a `timedelta` holds (about 24 billion) is
+  unusable, read as one that doesn't parse.
 - **Boards and journeys can carry their alerts**: `with_alerts=True` on
   `get_arrivals()` and `get_upcoming_trips()` (shaped like `with_vehicles`)
   fills each row's `alerts` with the alerts that apply to it. The library
@@ -574,7 +587,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
   it, but blank text (empty or whitespace only) is `None`, as a blank
   GTFS stop name is no name; a blank localized entry gives way to the
-  next usable one.
+  next usable one. A blank id is no id, as an empty one is: a station
+  or vehicle row with one is skipped, and a `system_information` with
+  one raises `FeedParseError`. An endpoint with a blank name or URL is
+  not listed, and a catalog version listing no other has no endpoints.
+  A GBFS 2.x system publishing several languages lists every file once
+  per language: the handle reads English's (`en-US` counts), else the
+  first language listed, whether from the catalog record or from the
+  system's own `gbfs.json`, never a mix of two.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is

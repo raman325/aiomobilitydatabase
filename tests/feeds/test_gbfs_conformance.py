@@ -15,6 +15,7 @@ from aiomobilitydatabase.feeds.gbfs import (
     _iso_date,
     _localized,
     _plain_text,
+    _record_id,
     _rental_uris,
     _reported_at,
     _ttl_seconds,
@@ -497,7 +498,7 @@ async def test_create_resolves_a_pre_release_newer_than_its_predecessors() -> No
 
     class _Endpoint:
         def __init__(self, url: str) -> None:
-            self.name, self.url = "system_information", url
+            self.name, self.url, self.language = "system_information", url, None
 
     class _Version:
         def __init__(self, version: str, url: str) -> None:
@@ -707,3 +708,168 @@ async def test_blank_station_text_reads_as_none(
     assert read.address is None
     assert read.cross_street is None
     assert read.post_code is None
+
+
+# -- Blank ids and endpoint URLs are none ---------------------------------------
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t", "\u00a0"])
+def test_a_blank_id_is_no_id(blank: str) -> None:
+    """A blank id collides across records as an empty one does: neither
+    is an id."""
+    assert _record_id(blank) is None
+    assert _record_id(f" {blank}s1") == f" {blank}s1"  # content keeps its spacing
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+async def test_a_blank_system_id_is_a_parse_error(
+    mock_api: MockApi, direct_client: MobilityFeedsClient, blank: str
+) -> None:
+    """system_id is REQUIRED: a blank one is as missing as an empty one."""
+    feeds = [{"name": "system_information", "url": mock_api.url("/gbfs/si.json")}]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"feeds": feeds}))
+    mock_api.get("/gbfs/si.json", payload=_doc({"system_id": blank, "name": "S"}))
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    with pytest.raises(FeedParseError, match="no system_id"):
+        await handle.get_system_info()
+
+
+async def test_a_station_with_a_blank_id_is_skipped(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """A station row whose station_id is blank is skipped like one without."""
+    feeds = [
+        {"name": "station_information", "url": mock_api.url("/gbfs/si.json")},
+        {"name": "station_status", "url": mock_api.url("/gbfs/ss.json")},
+    ]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"en": {"feeds": feeds}}))
+    rows = [
+        {"station_id": "  ", "name": "Blank", "lat": 38.9, "lon": -77.0},
+        {"station_id": "", "name": "Empty", "lat": 38.9, "lon": -77.0},
+        {"station_id": "s1", "name": "Kept", "lat": 38.9, "lon": -77.0},
+    ]
+    mock_api.get("/gbfs/si.json", payload=_doc({"stations": rows}))
+    mock_api.get("/gbfs/ss.json", payload=_doc({"stations": []}))
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert [station.id for station in await handle.get_stations()] == ["s1"]
+
+
+class _Endpoint:
+    def __init__(self, name: str, url: str, language: str | None = None) -> None:
+        self.name, self.url, self.language = name, url, language
+
+
+class _Version:
+    def __init__(self, version: str, endpoints: list[_Endpoint]) -> None:
+        self.version, self.endpoints = version, endpoints
+
+
+async def _created(*versions: _Version) -> GbfsFeedHandle:
+    """GbfsFeedHandle.create over a catalog record listing ``versions``."""
+
+    class _Feed:
+        def __init__(self) -> None:
+            self.versions = list(versions)
+
+    class _Catalog:
+        async def get_gbfs_feed(self, feed_id: str) -> object:
+            return _Feed()
+
+    class _Client:
+        catalog = _Catalog()
+
+    return await GbfsFeedHandle.create(_Client(), "f")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("blank", ["", "  ", "\t"])
+async def test_a_version_whose_endpoint_urls_are_blank_is_not_picked(
+    blank: str,
+) -> None:
+    """A blank endpoint URL locates nothing, as an empty one doesn't: a
+    newer version listing only blank URLs has no endpoints, and the older
+    usable one is read instead of failing on the blank."""
+    handle = await _created(
+        _Version("3.0", [_Endpoint("system_information", blank)]),
+        _Version("2.3", [_Endpoint("system_information", "https://e.com/23")]),
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/23"}
+
+
+async def test_a_blank_endpoint_name_is_no_endpoint() -> None:
+    handle = await _created(
+        _Version("3.0", [_Endpoint(" ", "https://e.com/30")]),
+        _Version("2.3", [_Endpoint("system_information", "https://e.com/23")]),
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/23"}
+
+
+# -- A bilingual 2.x catalog record reads one language ---------------------------
+
+
+@pytest.mark.parametrize("english_first", [True, False])
+async def test_a_bilingual_catalog_record_reads_the_preferred_language(
+    english_first: bool,
+) -> None:
+    """A 2.x system publishing two languages lists each endpoint once per
+    language. The preferred language's set is read whatever the listing
+    order, as from the system's own gbfs.json -- not whichever language
+    happened to be listed last."""
+    english = [
+        _Endpoint("system_information", "https://e.com/en/si", "en"),
+        _Endpoint("station_information", "https://e.com/en/st", "en"),
+    ]
+    french = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+    ]
+    listed = english + french if english_first else french + english
+    handle = await _created(_Version("2.3", listed))
+    assert handle._endpoints == {
+        "system_information": "https://e.com/en/si",
+        "station_information": "https://e.com/en/st",
+    }
+
+
+async def test_without_the_preferred_language_the_first_listed_is_read() -> None:
+    """Neither language preferred: the first listed language's whole set,
+    never a mix of the two."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+                _Endpoint("system_information", "https://e.com/de/si", "de"),
+                _Endpoint("station_information", "https://e.com/de/st", "de"),
+            ],
+        )
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
+
+
+async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
+    """An English block listing only blank URLs names no endpoints to
+    prefer: the next language with usable ones is read."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", " ", "en"),
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
+
+
+async def test_a_bilingual_discovery_document_reads_the_preferred_language(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """The discovery path picks the same way (French listed first)."""
+    french = [{"name": "system_information", "url": mock_api.url("/fr/si.json")}]
+    english = [{"name": "system_information", "url": mock_api.url("/en/si.json")}]
+    mock_api.get(
+        "/gbfs/gbfs.json",
+        payload=_doc({"fr": {"feeds": french}, "en": {"feeds": english}}),
+    )
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert handle._endpoints == {"system_information": mock_api.url("/en/si.json")}

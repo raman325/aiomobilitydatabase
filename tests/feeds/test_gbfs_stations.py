@@ -1141,6 +1141,50 @@ def test_a_count_id_or_flag_is_read_from_the_number_as_written(literal: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("literal", "whole"),
+    [
+        ("0e99999999999999999999", True),
+        ("-0.0e99999999999999999999", True),
+        ("0.000e-99999999999999999999", True),
+        ("1e-99999999999999999999", False),
+        ("-25e-99999999999999999999", False),
+    ],
+)
+def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
+    literal: str, whole: bool
+) -> None:
+    """An exponent past what Decimal holds raised InvalidOperation out of
+    the JSON reader. Zero digits are 0 at any exponent, a count and an id;
+    other digits that far below zero are a fraction too small for any
+    double: its 0.0 is no count."""
+    value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
+    assert value == 0
+    assert _count(value) == (0 if whole else None)
+    assert _record_id(value) == ("0" if whole else None)
+
+
+async def test_a_huge_exponent_reads_through_the_handle(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    _mock_catalog(mock_api)
+    mock_api.get("/gbfs/station_information.json", payload=STATION_INFO_23)
+    status = copy.deepcopy(STATION_STATUS_23)
+    first = status["data"]["stations"][0]
+    body = json.dumps(status).replace(
+        f'"num_bikes_available": {first["num_bikes_available"]}',
+        '"num_bikes_available": 0e99999999999999999999',
+        1,
+    )
+    assert "0e99999999999999999999" in body
+    mock_api.get(
+        "/gbfs/station_status.json", body=body.encode(), content_type="application/json"
+    )
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    stations = await handle.get_stations()
+    assert stations[0].bikes_available == 0
+
+
+@pytest.mark.parametrize(
     ("literal", "count"),
     [
         ("1.0000000000000001", None),

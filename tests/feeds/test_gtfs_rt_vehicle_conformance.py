@@ -511,3 +511,70 @@ def test_a_detoured_run_shows_the_accessibility_its_update_states() -> None:
     assert _run_feeds(files, replacement_stop, [update]) == {
         ("T", WheelchairAccess.NOT_POSSIBLE)
     }
+
+
+# --- Blank is absent; a start past what a time holds is unusable ---------------
+
+
+def test_blank_vehicle_ids_are_absent() -> None:
+    """A blank trip, route, stop or vehicle id names none, as an empty one:
+    a blank route_id gives way to the trip's route, as an empty one does."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.route_id = "  "
+    vehicle.stop_id = "\t"
+    vehicle.vehicle.id = " "
+    vehicle.vehicle.label = " "
+    vehicle.vehicle.license_plate = " "
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={"T": "R"}
+    )
+    assert (read.trip_id, read.route_id, read.stop_id) == ("T", "R", None)
+    assert (read.vehicle_id, read.label, read.license_plate) == (None, None, None)
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "  "
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={"  ": "R"}
+    )
+    assert (read.trip_id, read.route_id) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("start_time", "expected"),
+    [
+        ("  ", None),
+        ("23999999999:59:59", timedelta(seconds=86_399_999_999_999)),
+        ("24000000000:00:00", None),
+        ("99999999999999:00:00", None),
+    ],
+)
+def test_a_vehicle_start_time_a_time_cannot_hold_is_none(
+    start_time: str, expected: timedelta | None
+) -> None:
+    """An hour past what a timedelta holds raised OverflowError out of the
+    whole message; it is unusable, as any start_time that doesn't parse."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_time = start_time
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.trip_start_time == expected
+
+
+def test_a_blank_rt_stop_id_or_parent_station_is_none() -> None:
+    """A realtime Stop with a blank stop_id is no stop; a blank
+    parent_station, zone_id or stop_timezone is none, as in stops.txt."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    blank = message.entity.add(id="b")
+    blank.stop.stop_id = "  "
+    kept = message.entity.add(id="k")
+    kept.stop.stop_id = "N1"
+    kept.stop.parent_station = "  "
+    kept.stop.zone_id = " "
+    kept.stop.stop_timezone = "\t"
+    stops = stops_from_message(message)
+    assert list(stops) == ["N1"]
+    assert stops["N1"].parent_station is None
+    assert (stops["N1"].zone_id, stops["N1"].timezone) == (None, None)

@@ -972,6 +972,7 @@ class _StubEndpoint:
     def __init__(self, name: str | None, url: str | None) -> None:
         self.name = name
         self.url = url
+        self.language: str | None = None
 
 
 class _StubVersion:
@@ -1079,8 +1080,9 @@ def test_create_picks_the_same_version_whatever_the_catalog_order(
 def test_station_merge_invariants(
     info_ids: list[str], status_ids: list[str], data: st.DataObject
 ) -> None:
-    """Merged stations: ids come only from information; never raises; every
-    shared id carries EXACTLY the drawn status-row values -- including the
+    """Merged stations: ids come only from information (a blank one is no
+    id); never raises; every shared id carries EXACTLY the drawn status-row
+    values -- including the
     2.x ``num_bikes_available`` vs 3.x ``num_vehicles_available`` fallback
     (a present-but-null num_bikes_available key must NOT fall through).
     """
@@ -1129,10 +1131,12 @@ def test_station_merge_invariants(
         }
     )
     stations = asyncio.run(handle.get_stations())
-    assert {s.id for s in stations} == {str(sid) for sid in info_ids}
+    # A blank id (whitespace only) is no id: its row is skipped.
+    usable_ids = [sid for sid in info_ids if sid.strip()]
+    assert {s.id for s in stations} == set(usable_ids)
     by_id = {s.id: s for s in stations}
-    for sid in info_ids:
-        station = by_id[str(sid)]
+    for sid in usable_ids:
+        station = by_id[sid]
         if sid in expected_status:
             expected_bikes, expected_renting = expected_status[sid]
             assert station.bikes_available == expected_bikes
@@ -1211,9 +1215,12 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        "stop_id": stop_id,
+        # A blank id or plate (whitespace only) is none.
+        "stop_id": stop_id if stop_id and stop_id.strip() else None,
         "current_stop_sequence": stop_sequence,
-        "license_plate": license_plate,
+        "license_plate": (
+            license_plate if license_plate and license_plate.strip() else None
+        ),
     }
 
 
@@ -1283,6 +1290,8 @@ def _maybe_fill_trip_update_entity(
             stu.arrival.time = data.draw(st.integers(0, 2_000_000_000))
         if data.draw(st.booleans()):
             stu.departure.delay = data.draw(st.integers(-3600, 3600))
+    # A blank trip_id (whitespace only) is the absent one, "".
+    trip_id = trip_id if trip_id.strip() else ""
     key = (trip_id, start_date, start_secs)
     descriptor = gtfs_realtime_pb2.TripDescriptor
     by_relationship = {
@@ -1308,7 +1317,7 @@ def _maybe_fill_alert_entity(
     entity: gtfs_realtime_pb2.FeedEntity, data: st.DataObject
 ) -> list[str]:
     """Fill an alert entity; return the EXACT trip_ids the parsed alert
-    must carry (sorted, deduplicated, empty trip ids excluded)."""
+    must carry (sorted, deduplicated, blank trip ids excluded)."""
     # Force the alert submessage to exist even when every draw below
     # declines, so the entity ALWAYS surfaces and the expected list zips
     # 1:1 with the parsed alerts.
@@ -1324,7 +1333,7 @@ def _maybe_fill_alert_entity(
         informed_trip = entity.alert.informed_entity.add()
         trip_id = data.draw(st.text(max_size=6))
         informed_trip.trip.trip_id = trip_id
-        if trip_id:
+        if trip_id.strip():  # a blank one is none: the selector names no run
             trip_ids.add(trip_id)
     if data.draw(st.booleans()):
         entity.alert.cause = data.draw(
@@ -4021,7 +4030,10 @@ def test_gbfs_stations_zone_filter_and_merge_law(data: st.DataObject) -> None:
             _zone_row("station_id"), max_size=6, unique_by=lambda row: row["station_id"]
         )
     )
-    station_ids = [str(row["station_id"]) for row in info_rows]
+    # A blank id (whitespace only, "\x85" included) is no id: skipped.
+    station_ids = [
+        str(row["station_id"]) for row in info_rows if str(row["station_id"]).strip()
+    ]
     covered = data.draw(
         st.lists(st.booleans(), min_size=len(station_ids), max_size=len(station_ids))
     )
