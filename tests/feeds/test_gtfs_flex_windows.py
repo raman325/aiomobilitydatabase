@@ -8,6 +8,7 @@ with its booking rules placed on it.
 from __future__ import annotations
 
 import json
+import time as time_module
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
@@ -20,11 +21,12 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.geo import Circle
-from aiomobilitydatabase.feeds.models import BookingType, OnDemandWindow
+from aiomobilitydatabase.feeds.models import BookingType, Frequency, OnDemandWindow
 from aiomobilitydatabase.feeds.static_index import StaticIndex
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
+from tests.feeds.on_demand import expanded
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
 from tests.feeds.test_time_window_properties import _run
 
@@ -665,6 +667,46 @@ def test_windows_are_exactly_the_brute_force_ones(
     assert all(window.service in services for window in windows)
 
 
+_REPEATED_ZONE_CALL = (
+    "trip_id,arrival_time,departure_time,stop_id,location_id,"
+    "start_pickup_drop_off_window,end_pickup_drop_off_window,stop_sequence,"
+    "pickup_type,drop_off_type\n"
+    "T,08:00:00,08:00:00,S0,,,,0,,\n"
+    "T,,,,Z,08:05:00,09:00:00,1,2,2\n"
+)
+
+
+def test_a_repetitions_window_is_its_call_moved_to_its_start(tmp_path: Path) -> None:
+    """Rows sharing starts make each once, the first row's: each dated
+    window's service is that repetition of the one listed call, exactly as
+    the call expanded back by hand."""
+    feed = _feed(
+        stop_times=_REPEATED_ZONE_CALL,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "T,10:00:00,11:00:00,1800,0\nT,10:30:00,12:00:00,1800,1\n",
+    )
+    feed["locations.geojson"] = _ZONE
+    index = partial(_build, tmp_path, feed)
+
+    async def body(handle: TransitFeedHandle) -> list[object]:
+        return list(await handle.get_on_demand_services(_AT_Z))
+
+    services = _run(index(), body)
+    assert [(s.trip_id, len(s.frequencies), s.exact_times) for s in services] == [
+        ("T", 2, None)
+    ]
+    windows = _windows(index, _AT_Z, start=_JULY_30, end=_JULY_30 + timedelta(days=1))
+    assert [
+        (w.service.trip_id, w.service.exact_times, w.window_start.hour) for w in windows
+    ] == [
+        ("T#36000", False, 10),
+        ("T#37800", False, 10),
+        ("T#39600", True, 11),
+        ("T#41400", True, 11),
+    ]
+    assert [w.service for w in windows] == expanded(services)  # type: ignore[arg-type]
+
+
 @given(case=_flex_feeds(), days=st.integers(0, 3), more=st.integers(1, 3))
 @settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_booking_is_placed_on_each_window(
@@ -737,3 +779,141 @@ def test_booking_is_placed_on_each_window(
             day_start(first) + timedelta(hours=8),
             day_start(last) + timedelta(hours=17),
         )
+
+
+def test_a_call_repeating_billions_of_times_answers_at_once(tmp_path: Path) -> None:
+    """A row of ten billion repetitions (a 1 s headway over centuries) is
+    listed as the one call it is, and dated by the windows asked for: the
+    work follows the answer, never the repetitions.
+
+    Every day the service has run by July 30 has a run whose window ends
+    exactly at midnight, opening at 23:05 the day before: the first windows
+    are those, ordered by their runs' ids.
+    """
+    feed = _feed(
+        stop_times=_REPEATED_ZONE_CALL,
+        frequencies="trip_id,start_time,end_time,headway_secs\n"
+        "T,08:00:00,2777785:00:00,1\n",
+    )
+    feed["locations.geojson"] = _ZONE
+    index = partial(_build, tmp_path, feed)
+    started = time_module.perf_counter()
+
+    async def body(handle: TransitFeedHandle) -> list[object]:
+        return list(await handle.get_on_demand_services(_AT_Z, pickup=True))
+
+    [service] = _run(index(), body)
+    windows = _windows(index, _AT_Z, start=_JULY_30, limit=5)
+    assert time_module.perf_counter() - started < 10
+    assert (service.trip_id, service.route_id) == ("T", "R")
+    assert service.frequencies == (
+        Frequency(timedelta(hours=8), timedelta(hours=2_777_785), 1, False),
+    )
+    departures = (
+        _JULY_30 - timedelta(hours=1) - datetime.combine(day, time(), UTC)
+        for day in (date(2026, 1, 1) + timedelta(days=n) for n in range(210))
+    )
+    runs = sorted(f"T#{secs // timedelta(seconds=1)}" for secs in departures)
+    assert [(w.service.trip_id, w.window_start, w.window_end) for w in windows] == [
+        (run, _JULY_30 - timedelta(minutes=55), _JULY_30) for run in runs[:5]
+    ]
+
+
+def _repeated_and_plain(
+    timezone: str, calendar: str, window: str = "08:05:00,09:00:00", **files: str
+) -> dict[str, str]:
+    """Trip T repeated once a day at 08:00 and plain trip U, each calling at
+    zone Z over ``window``."""
+    feed = _feed(
+        agency="agency_id,agency_name,agency_url,agency_timezone\n"
+        f"A,T,https://e.com,{timezone}\n",
+        trips="route_id,service_id,trip_id\nR,S,T\nR,S,U\n",
+        stop_times=_REPEATED_ZONE_CALL.replace("08:05:00,09:00:00", window)
+        + f"U,,,,Z,{window},1,2,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\n"
+        "T,08:00:00,08:30:00,3600\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        f"sunday,start_date,end_date\n{calendar}\n",
+        **files,
+    )
+    feed["locations.geojson"] = _ZONE
+    return feed
+
+
+def test_year_one_days_starting_before_datetime_are_passed_over(
+    tmp_path: Path,
+) -> None:
+    """East of UTC, 0001-01-01 starts before the first datetime: both a
+    plain and a repeated call walk on to the days that can be placed."""
+    feed = _repeated_and_plain("Etc/GMT-14", "S,1,1,1,1,1,1,1,00010101,00010110")
+    start = datetime(1, 1, 3, tzinfo=UTC)
+    windows = _windows(_build(tmp_path, feed), _AT_Z, start=start, limit=4)
+    assert [(w.service.trip_id, w.service_date) for w in windows] == [
+        ("T#28800", date(1, 1, 4)),
+        ("U", date(1, 1, 4)),
+        ("T#28800", date(1, 1, 5)),
+        ("U", date(1, 1, 5)),
+    ]
+
+
+def test_a_day_starting_past_datetime_ends_the_walk(tmp_path: Path) -> None:
+    """West of UTC, 9999-12-31 starts past the last datetime: the walk of a
+    plain and a repeated call ends at the days before it."""
+    feed = _repeated_and_plain(
+        "Etc/GMT+12",
+        "S,1,1,1,1,1,1,1,20260101,20260102",
+        calendar_dates="service_id,date,exception_type\nS,99991231,1\n",
+    )
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    windows = _windows(_build(tmp_path, feed), _AT_Z, start=start, limit=10)
+    assert [(w.service.trip_id, w.service_date) for w in windows] == [
+        ("T#28800", date(2026, 1, 1)),
+        ("U", date(2026, 1, 1)),
+        ("T#28800", date(2026, 1, 2)),
+        ("U", date(2026, 1, 2)),
+    ]
+
+
+def test_a_window_ending_past_year_9999_is_listed_never_dated(
+    tmp_path: Path,
+) -> None:
+    """A window end of 99,999,999 hours (garbage) can't be placed on any
+    date, repeated or not: both calls are listed, neither is dated."""
+    feed = _repeated_and_plain(
+        "UTC", "S,1,1,1,1,1,1,1,20260101,20271231", window="08:05:00,99999999:00:00"
+    )
+    index = partial(_build, tmp_path, feed)
+
+    async def body(handle: TransitFeedHandle) -> list[object]:
+        return list(await handle.get_on_demand_services(_AT_Z))
+
+    services = _run(index(), body)
+    assert [service.trip_id for service in services] == ["T", "U"]
+    assert _windows(index, _AT_Z, start=_JULY_30, limit=5) == []
+
+
+def test_a_call_repeated_only_before_its_day_starts_is_never_dated(
+    tmp_path: Path,
+) -> None:
+    """Every repetition's window, moved to its start, opens before its
+    service day does (unknown, as in the file written out): the call is
+    listed and has no dated window."""
+    feed = _feed(
+        stop_times=_REPEATED_ZONE_CALL.replace(
+            "08:05:00,09:00:00", "01:00:00,02:00:00"
+        ),
+        frequencies="trip_id,start_time,end_time,headway_secs\n"
+        "T,00:00:00,06:00:00,3600\n",
+    )
+    feed["locations.geojson"] = _ZONE
+    index = partial(_build, tmp_path, feed)
+
+    async def body(handle: TransitFeedHandle) -> list[object]:
+        return list(await handle.get_on_demand_services(_AT_Z))
+
+    services = _run(index(), body)
+    assert [service.trip_id for service in services] == ["T"]
+    repetitions = expanded(services)
+    assert len(repetitions) == 6
+    assert all(r.start_pickup_drop_off_window is None for r in repetitions)
+    assert _windows(index, _AT_Z, start=_JULY_30, limit=5) == []

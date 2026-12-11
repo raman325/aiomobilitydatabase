@@ -1619,6 +1619,10 @@ class OnDemandRow(NamedTuple):
     drop_off_booking_rule_id: str | None
     wheelchair_accessible: WheelchairAccess | None
     exact_times: bool | None
+    # A frequency trip's call: its rows, and the template time a start
+    # stands for (see _Repetitions); the windows are the template's.
+    frequencies: tuple[_FrequencyRow, ...] = ()
+    template_departure_secs: int | None = None
 
 
 class _ServicePattern(NamedTuple):
@@ -1630,17 +1634,39 @@ class _ServicePattern(NamedTuple):
 
 
 class DatableCall(NamedTuple):
-    """One on-demand call to date: its service, window and booking rules."""
+    """One on-demand call to date: its service, window and booking rules.
 
+    ``trip_id`` and ``stop_sequence`` order windows starting together. A
+    frequency trip's call carries its rows and ``template_departure_secs``
+    (see :class:`OnDemandRow`): its windows are the template's, dated on
+    each repetition.
+    """
+
+    trip_id: str
+    stop_sequence: int
     service_id: str
     start_window_secs: int
     end_window_secs: int
     pickup_booking_rule: BookingRule | None
     drop_off_booking_rule: BookingRule | None
+    # Each frequencies.txt row's (start, end, headway), in file order.
+    frequencies: tuple[tuple[int, int, int], ...] = ()
+    template_departure_secs: int | None = None
+
+
+# A window queued by on_demand_windows: (window_start, trip id,
+# stop_sequence, call, service day, window_end, repetition start or None,
+# chained). A repetition's entry is ``chained`` when it is its day's first
+# and the next day waits on it.
+type _DatingEntry = tuple[datetime, str, int, int, date, datetime, int | None, bool]
 
 
 class DatedCall(NamedTuple):
-    """One call's window on one service date (see on_demand_windows)."""
+    """One call's window on one service date (see on_demand_windows).
+
+    ``start_secs`` is the repetition's start on a frequency trip's call,
+    else None.
+    """
 
     call: int
     service_date: date
@@ -1648,6 +1674,7 @@ class DatedCall(NamedTuple):
     window_end: datetime
     pickup_booking: BookingWindow | None
     drop_off_booking: BookingWindow | None
+    start_secs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3805,10 +3832,12 @@ class StaticIndex:
         A zone by ``location_id``, a stop group by ``location_group_id``, a
         stop's window by ``stop_id``; each row once, even one naming two of
         them (which the spec forbids, and the row keeps as stated). A
-        frequency trip's calls serve once per repetition, each window moved
-        with its run (one moved before its day starts is unknown).
+        frequency trip's call is one row too, its windows the template's,
+        carrying the trip's frequencies.txt rows and the template time a
+        start stands for: the rows read are the feed's, never one per
+        repetition.
         """
-        found: dict[tuple[str, int, int | None], OnDemandRow] = {}
+        found: dict[tuple[str, int], OnDemandRow] = {}
         sql = (
             "SELECT f.rowid, f.trip_id, t.route_id, t.service_id, "
             "t.headsign, f.stop_headsign, f.stop_sequence, "
@@ -3833,9 +3862,7 @@ class StaticIndex:
                 # run's.
                 if exact_times is None:
                     row[6:8] = None, None
-                found["flex_stop_times", rowid, None] = self._on_demand_row(
-                    row, exact_times
-                )
+                found["flex_stop_times", rowid] = self._on_demand_row(row, exact_times)
             templates = self._select(
                 sql.format(calls="template_flex_stop_times", column=column),
                 [_ids(ids)],
@@ -3843,20 +3870,14 @@ class StaticIndex:
             trips = self._frequency_trips_of(row[1] for row in templates)
             for rowid, trip_id, *row, _exact_times in templates:
                 repetitions = trips[trip_id]
-                for secs, frequency in repetitions.starts():
-                    shift = secs - repetitions.anchor
-                    found["template_flex_stop_times", rowid, secs] = (
-                        self._on_demand_row(
-                            [
-                                repetition_trip_id(trip_id, secs),
-                                *row[:5],
-                                _shifted(row[5], shift),
-                                _shifted(row[6], shift),
-                                *row[7:],
-                            ],
-                            frequency.exact_times,
-                        )
-                    )
+                exact = {row.exact_times for row in repetitions.rows}
+                found["template_flex_stop_times", rowid] = self._on_demand_row(
+                    [trip_id, *row],
+                    exact.pop() if len(exact) == 1 else None,
+                )._replace(
+                    frequencies=repetitions.rows,
+                    template_departure_secs=repetitions.anchor,
+                )
         return list(found.values())
 
     @staticmethod
@@ -3914,106 +3935,23 @@ class StaticIndex:
         hours). It is kept when the call's service runs on D and the window
         overlaps ``[start, end]``, both ends inclusive (``end`` None: no
         upper bound) -- the same bounds a departure board keeps. Returned in
-        ``(window_start, call index)`` order, cut to ``limit``.
+        ``(window_start, trip id, stop_sequence)`` order, cut to ``limit``.
+
+        A frequency trip's call is dated on each repetition (see
+        :class:`_Repetitions`): its windows move with the repetition's
+        start, and one moved before its day starts is never dated.
 
         Each call walks its days forward, from the first whose window can
         reach ``start`` to the last its service can run, and the walks are
         merged by window start, so an open-ended query stops at its
-        ``limit``-th window. Each kept window carries its booking rules
-        placed on it (see :func:`._booking.booking_window`). A window
-        whose start or end lies beyond ``datetime`` (garbage times) is
-        never dated.
+        ``limit``-th window (see :class:`_OnDemandDating`). Each kept window
+        carries its booking rules placed on it (see
+        :func:`._booking.booking_window`). A window whose start or end lies
+        beyond ``datetime`` (garbage times) is never dated.
         """
         if limit == 0:
             return []
-        first_dates = self._service_first_dates()
-        last_dates = self._service_last_dates()
-        # Only the days some call's service can run on are read, and of
-        # each only the services this query asks about: the calls' own and
-        # the ones their booking rules count days on.
-        wanted = {call.service_id for call in calls} | {
-            rule.prior_notice_service_id
-            for call in calls
-            for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
-            if rule is not None and rule.prior_notice_service_id is not None
-        }
-        active: dict[date, set[str]] = {}
-        self._load_patterns(call.service_id for call in calls)
-
-        def runs(service_id: str, day: date) -> bool:
-            if day not in active:
-                active[day] = self.active_service_ids(day) & wanted
-            return service_id in active[day]
-
-        heap: list[tuple[datetime, int, date, datetime]] = []
-
-        def push(index: int, day: date) -> None:
-            """Queue the call's window on ``day``, or the next datable day.
-
-            Nothing is queued once the window starts after ``end``.
-            """
-            call = calls[index]
-            last = last_dates[call.service_id]
-            candidate = self._next_service_day(call.service_id, day)
-            while candidate is not None and candidate <= last:
-                try:
-                    day_start = self._service_day_start(candidate)
-                    window_start = day_start + timedelta(seconds=call.start_window_secs)
-                    window_end = day_start + timedelta(seconds=call.end_window_secs)
-                except OverflowError:
-                    if candidate.year == 1:
-                        # A year-1 day east of UTC starts before datetime
-                        # does; a later one may not.
-                        candidate = self._next_service_day(
-                            call.service_id, candidate + timedelta(days=1)
-                        )
-                        continue
-                    return  # past the end of datetime: nothing later dates
-                if window_end < start:
-                    # Before start: only near the dated range's start, where
-                    # _first_day_reaching can't place the first reaching day.
-                    candidate = self._next_service_day(
-                        call.service_id, candidate + timedelta(days=1)
-                    )
-                    continue
-                # Like every scan here, never past _LATEST_INSTANT.
-                if window_start <= min(end or _LATEST_INSTANT, _LATEST_INSTANT):
-                    heapq.heappush(heap, (window_start, index, candidate, window_end))
-                return
-
-        for index, call in enumerate(calls):
-            first = first_dates.get(call.service_id)
-            if first is None or call.service_id not in last_dates:
-                continue  # its service never runs
-            reaching = self._first_day_reaching(start, call.end_window_secs)
-            push(index, first if reaching is None else max(first, reaching))
-
-        dated: list[DatedCall] = []
-        while heap:
-            window_start, index, day, window_end = heapq.heappop(heap)
-            call = calls[index]
-            if runs(call.service_id, day):
-                pickup, drop_off = (
-                    None
-                    if rule is None
-                    else booking_window(
-                        rule,
-                        day,
-                        window_start,
-                        window_end,
-                        day_start=self._service_day_start,
-                        runs=runs,
-                    )
-                    for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
-                )
-                dated.append(
-                    DatedCall(index, day, window_start, window_end, pickup, drop_off)
-                )
-                if limit is not None and len(dated) >= limit:
-                    break
-            if day < date.max:
-                push(index, day + timedelta(days=1))
-        return dated
+        return _OnDemandDating(self, calls, start, end).dated(limit)
 
     def _load_patterns(self, service_ids: Iterable[str]) -> None:
         """Read the calendar of each service not read yet (see _patterns).
@@ -5721,3 +5659,268 @@ class StaticIndex:
     def close(self) -> None:
         """Close the underlying connection."""
         self._conn.close()
+
+
+class _OnDemandDating:
+    """One :meth:`StaticIndex.on_demand_windows` read: walks merged by window.
+
+    A queue holds each call's next window. A plain call's next is its
+    window on the next day its service can run; a frequency trip's call
+    walks each day's repetitions from the first whose window reaches
+    ``start``. The days whose repetitions reach back to ``start`` are
+    opened together; every later day's first window comes after the day
+    before it's (the same first repetition, a day later), so it is queued
+    only once that one is dated. The work grows with the windows dated
+    and the days reaching ``start``, never with how many repetitions a
+    day holds.
+    """
+
+    def __init__(
+        self,
+        index: StaticIndex,
+        calls: Sequence[DatableCall],
+        start: datetime,
+        end: datetime | None,
+    ) -> None:
+        self._index = index
+        self._calls = calls
+        self._start = start
+        # Like every scan here, never past _LATEST_INSTANT.
+        self._upper = min(end or _LATEST_INSTANT, _LATEST_INSTANT)
+        self._first_dates = index._service_first_dates()
+        self._last_dates = index._service_last_dates()
+        # Only the days some call's service can run on are read, and of
+        # each only the services this query asks about: the calls' own and
+        # the ones their booking rules count days on.
+        self._wanted = {call.service_id for call in calls} | {
+            rule.prior_notice_service_id
+            for call in calls
+            for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
+            if rule is not None and rule.prior_notice_service_id is not None
+        }
+        self._active: dict[date, set[str]] = {}
+        index._load_patterns(call.service_id for call in calls)
+        self._heap: list[_DatingEntry] = []
+        self._repetitions = {
+            n: _Repetitions(
+                call.trip_id,
+                call.template_departure_secs,
+                tuple(
+                    _FrequencyRow(row_start, row_end, headway, None)
+                    for row_start, row_end, headway in call.frequencies
+                ),
+            )
+            for n, call in enumerate(calls)
+            if call.frequencies and call.template_departure_secs is not None
+        }
+
+    def runs(self, service_id: str, day: date) -> bool:
+        """Whether the service runs on ``day``."""
+        if day not in self._active:
+            self._active[day] = self._index.active_service_ids(day) & self._wanted
+        return service_id in self._active[day]
+
+    def dated(self, limit: int | None) -> list[DatedCall]:
+        """Return the windows in order, cut to ``limit``."""
+        index = self._index
+        self._begin()
+        dated: list[DatedCall] = []
+        while self._heap:
+            window_start, _, _, n, day, window_end, secs, chained = heapq.heappop(
+                self._heap
+            )
+            call = self._calls[n]
+            if self.runs(call.service_id, day):
+                pickup, drop_off = (
+                    None
+                    if rule is None
+                    else booking_window(
+                        rule,
+                        day,
+                        window_start,
+                        window_end,
+                        day_start=index._service_day_start,
+                        runs=self.runs,
+                    )
+                    for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
+                )
+                dated.append(
+                    DatedCall(n, day, window_start, window_end, pickup, drop_off, secs)
+                )
+                if limit is not None and len(dated) >= limit:
+                    break
+            self._advance(n, day, secs, chained)
+        return dated
+
+    def _begin(self) -> None:
+        """Queue each call's first window reaching ``start``."""
+        index = self._index
+        for n, call in enumerate(self._calls):
+            first = self._first_dates.get(call.service_id)
+            if first is None or call.service_id not in self._last_dates:
+                continue  # its service never runs
+            rows = self._repetitions.get(n)
+            if rows is None:
+                reach = call.end_window_secs
+            else:
+                last_start = rows.latest_by(None)
+                assert last_start is not None  # a stored row holds a start
+                reach = call.end_window_secs - rows.anchor + last_start
+            reaching = index._first_day_reaching(self._start, reach)
+            day = first if reaching is None else max(first, reaching)
+            if rows is None:
+                self._push(n, day)
+            else:
+                self._open(n, day)
+
+    def _advance(self, n: int, day: date, secs: int | None, chained: bool) -> None:
+        """Queue what follows the window just dated (see the class)."""
+        if secs is None:
+            if day < date.max:
+                self._push(n, day + timedelta(days=1))
+            return
+        later = self._repetitions[n].earliest_from(secs + 1)
+        if later is not None:
+            self._queue(n, day, self._index._service_day_start(day), later, False)
+        if chained and day < date.max:
+            self._chain(n, day + timedelta(days=1))
+
+    def _push(self, n: int, day: date) -> None:
+        """Queue a plain call's window on ``day``, or the next datable day.
+
+        Nothing is queued once the window starts after ``end``.
+        """
+        index = self._index
+        call = self._calls[n]
+        last = self._last_dates[call.service_id]
+        candidate = index._next_service_day(call.service_id, day)
+        while candidate is not None and candidate <= last:
+            try:
+                day_start = index._service_day_start(candidate)
+                window_start = day_start + timedelta(seconds=call.start_window_secs)
+                window_end = day_start + timedelta(seconds=call.end_window_secs)
+            except OverflowError:
+                if candidate.year == 1:
+                    # A year-1 day east of UTC starts before datetime does;
+                    # a later one may not.
+                    candidate = index._next_service_day(
+                        call.service_id, candidate + timedelta(days=1)
+                    )
+                    continue
+                return  # past the end of datetime: nothing later dates
+            if window_end < self._start:
+                # Before start: only near the dated range's start, where
+                # _first_day_reaching can't place the first reaching day.
+                candidate = index._next_service_day(
+                    call.service_id, candidate + timedelta(days=1)
+                )
+                continue
+            if window_start <= self._upper:
+                heapq.heappush(
+                    self._heap,
+                    (
+                        window_start,
+                        call.trip_id,
+                        call.stop_sequence,
+                        n,
+                        candidate,
+                        window_end,
+                        None,
+                        False,
+                    ),
+                )
+            return
+
+    def _day_from(self, service_id: str, day: date) -> tuple[date, datetime] | None:
+        """Return the first datable day on or after ``day``, and its start.
+
+        None when none is left to date.
+        """
+        index = self._index
+        last = self._last_dates[service_id]
+        candidate = index._next_service_day(service_id, day)
+        while candidate is not None and candidate <= last:
+            try:
+                return candidate, index._service_day_start(candidate)
+            except OverflowError:
+                if candidate.year != 1:
+                    return None  # past the end of datetime: nothing later dates
+                # A year-1 day east of UTC starts before datetime does; a
+                # later one may not.
+                candidate = index._next_service_day(
+                    service_id, candidate + timedelta(days=1)
+                )
+        return None
+
+    def _least_start(self, n: int) -> int | None:
+        """Return the first start whose window falls within its day."""
+        rows = self._repetitions[n]
+        return rows.earliest_from(rows.anchor - self._calls[n].start_window_secs)
+
+    def _queue(
+        self, n: int, day: date, day_start: datetime, secs: int, chained: bool
+    ) -> None:
+        """Queue a repetition's window, unless it starts after ``end``."""
+        call = self._calls[n]
+        shift = secs - self._repetitions[n].anchor
+        try:
+            window_start = day_start + timedelta(seconds=call.start_window_secs + shift)
+            window_end = day_start + timedelta(seconds=call.end_window_secs + shift)
+        except OverflowError:
+            return
+        if window_start <= self._upper:
+            heapq.heappush(
+                self._heap,
+                (
+                    window_start,
+                    repetition_trip_id(call.trip_id, secs),
+                    call.stop_sequence,
+                    n,
+                    day,
+                    window_end,
+                    secs,
+                    chained,
+                ),
+            )
+
+    def _chain(self, n: int, day: date) -> None:
+        """Queue the first window of the first day on or after ``day`` it runs.
+
+        Only for days whose every datable repetition ends at or after
+        ``start``: their first windows come in day order. The day is the
+        service's next running one (:meth:`_next_service_day` skips its
+        REMOVED dates); the pop checks it again, as it does every window.
+        """
+        first = self._least_start(n)
+        assert first is not None  # only a call that repeats is chained
+        found = self._day_from(self._calls[n].service_id, day)
+        if found is not None:
+            self._queue(n, *found, first, True)
+
+    def _open(self, n: int, day: date) -> None:
+        """Queue each day's first window reaching ``start``, from ``day``.
+
+        The first day whose first reaching repetition is its first datable
+        one starts the chain of every later day (see :meth:`_chain`).
+        """
+        call = self._calls[n]
+        rows = self._repetitions[n]
+        first = self._least_start(n)
+        if first is None:
+            return  # every window falls before its day starts
+        candidate: date | None = day
+        while candidate is not None and (
+            found := self._day_from(call.service_id, candidate)
+        ):
+            candidate, day_start = found
+            # The least start whose window ends at or after ``start``.
+            reach = -((day_start - self._start) // timedelta(seconds=1)) - (
+                call.end_window_secs - rows.anchor
+            )
+            if reach <= first:
+                self._chain(n, candidate)
+                return
+            secs = rows.earliest_from(reach)
+            if secs is not None and self.runs(call.service_id, candidate):
+                self._queue(n, candidate, day_start, secs, False)
+            candidate = candidate + timedelta(days=1) if candidate < date.max else None

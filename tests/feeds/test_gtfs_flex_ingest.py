@@ -35,6 +35,7 @@ from aiomobilitydatabase.feeds.static_index import StaticIndex, repetition_trip_
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _Loaded, _Snapshot
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
+from tests.feeds.on_demand import repeated_rows
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed, _zip
 from tests.feeds.test_time_window_properties import _run
 
@@ -998,7 +999,7 @@ def test_every_repetition_carries_the_templates_flex_calls_shifted(
         index = _build(Path(directory), files)
     stored = [
         (row.trip_id, row.stop_sequence, row.start_window_secs, row.end_window_secs)
-        for row in index.on_demand_rows(["Z"], [], [])
+        for row in repeated_rows(index.on_demand_rows(["Z"], [], []))
     ]
     assert sorted(stored, key=repr) == expected
     index.close()

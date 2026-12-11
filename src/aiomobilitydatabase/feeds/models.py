@@ -1313,6 +1313,25 @@ class BookingRule:
 
 
 @dataclass(frozen=True)
+class Frequency:
+    """One frequencies.txt row: when a frequency-based trip repeats.
+
+    Field names are the spec's. The trip repeats at ``start_time``, then
+    every ``headway_secs`` seconds, while before ``end_time`` (both GTFS
+    times: time since the start of the service day; None past what a
+    duration holds, garbage). ``exact_times`` is
+    True for 1 (a fixed schedule), False for 0 or empty (service that
+    "does not follow a fixed schedule"), and None where the cell is
+    unparseable.
+    """
+
+    start_time: timedelta | None
+    end_time: timedelta | None
+    headway_secs: int
+    exact_times: bool | None
+
+
+@dataclass(frozen=True)
 class OnDemandService:
     """One GTFS-Flex call: on-demand pickup or drop-off at a place, in a window.
 
@@ -1326,6 +1345,21 @@ class OnDemandService:
     service day starts, on a frequencies.txt trip with no timed call (see
     ``exact_times``), or past what a duration holds (garbage) -- unknown,
     never "no limit".
+
+    A frequency-based trip's call is one entry, however often the trip
+    repeats: ``trip_id`` is the trip's own, the windows are the ones the
+    feed states for it, ``frequencies`` are its frequencies.txt rows in file
+    order, and ``template_departure`` is the time its repetitions start from
+    -- the departure of its first timed call that is not a GTFS-Flex window
+    (None, like a window, past what a duration holds). The trip repeats at
+    each start a row makes (a start two rows make is made once, by the row
+    listed first), and its repetition starting at ``S`` is this call moved
+    by ``S - template_departure``: trip id ``{trip_id}#{S in seconds}``,
+    each window moved (None if that falls before the service day starts),
+    and ``exact_times`` that of the row making ``S``. A dated window of a
+    repetition (:class:`OnDemandWindow`) carries that repetition as its
+    ``service``. On every other call ``frequencies`` is empty and
+    ``template_departure`` None.
 
     ``pickup_type``/``drop_off_type`` say whether, and how, a rider may be
     picked up or dropped off there ("travel is possible from one stop or
@@ -1349,7 +1383,8 @@ class OnDemandService:
     exact_times is unparseable, and on a frequencies.txt trip with no timed
     call to repeat from (Flex calls alone, or windows around untimed stops:
     it is kept as one trip, and its windows are None, the template's being
-    no run's).
+    no run's). On a frequency-based trip's entry it is what every row's
+    ``exact_times`` is, where they agree, else None.
     """
 
     trip_id: str
@@ -1375,6 +1410,8 @@ class OnDemandService:
     drop_off_booking_rule: BookingRule | None
     wheelchair_accessible: WheelchairAccess | None
     exact_times: bool | None
+    frequencies: tuple[Frequency, ...] = ()
+    template_departure: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -1435,10 +1472,12 @@ class OnDemandWindow:
     ``start_pickup_drop_off_window``/``end_pickup_drop_off_window`` placed
     on the GTFS service date (UTC instants), approximate where
     ``service.exact_times`` is False and of unknown exactness where it is
-    None. ``pickup_booking``/``drop_off_booking`` place the call's booking
-    rules on this window (see :class:`BookingWindow`); None where the call
-    names no rule, names one the dataset lacks (``service`` keeps the id),
-    or names one whose window cannot be placed.
+    None. A frequency-based trip's window is one repetition's, and
+    ``service`` is that repetition (see :class:`OnDemandService`).
+    ``pickup_booking``/``drop_off_booking`` place the call's booking rules
+    on this window (see :class:`BookingWindow`); None where the call names
+    no rule, names one the dataset lacks (``service`` keeps the id), or
+    names one whose window cannot be placed.
     """
 
     service: OnDemandService

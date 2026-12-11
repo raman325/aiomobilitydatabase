@@ -29,6 +29,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.static_index import (
+    DatableCall,
     OnDemandRow,
     ScheduledDeparture,
     ScheduledTrip,
@@ -36,7 +37,10 @@ from aiomobilitydatabase.feeds.static_index import (
     StaticIndex,
     TripInstanceCalls,
     parse_gtfs_time,
+    repetition_trip_id,
 )
+
+from tests.feeds.on_demand import repeated_rows
 
 _BASE_DAY = date(2026, 3, 6)  # a Friday; New York springs forward on the 8th
 _DAYS = 6
@@ -504,7 +508,7 @@ def _check_runs(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
     assert lazy.plain_trip_starts(named) == stored.plain_trip_starts(plain)
 
 
-def _check_places(pair: _Pair) -> None:
+def _check_places(pair: _Pair, rnd: random.Random) -> None:
     lazy, stored = pair.lazy, pair.stored
     for stop_id in _STOPS:
         assert lazy.routes_serving(stop_id) == stored.routes_serving(stop_id)
@@ -533,9 +537,73 @@ def _check_places(pair: _Pair) -> None:
     def by_call(rows: Iterable[OnDemandRow]) -> list[OnDemandRow]:
         return sorted(rows, key=lambda row: (row.trip_id, row.stop_sequence))
 
-    assert by_call(lazy.on_demand_rows([], ["G1"], list(_STOPS))) == by_call(
+    calls = lazy.on_demand_rows([], ["G1"], list(_STOPS))
+    # One row per call the feed states, however often its trip repeats.
+    assert len(calls) <= sum(
+        1
+        for flex_table in ("flex_stop_times", "template_flex_stop_times")
+        for _ in lazy._conn.execute(f"SELECT 1 FROM {flex_table}")
+    )
+    assert by_call(repeated_rows(calls)) == by_call(
         pair.identity(stored.on_demand_rows([], ["G1"], list(_STOPS)))
     )
+    _check_on_demand_windows(pair, calls, rnd)
+
+
+def _datable(row: OnDemandRow) -> DatableCall | None:
+    """A call to date, as get_on_demand_windows picks them; None if not datable."""
+    start, end = row.start_window_secs, row.end_window_secs
+    if start is None or end is None or start > end:
+        return None
+    return DatableCall(
+        trip_id=row.trip_id,
+        stop_sequence=row.stop_sequence,
+        service_id=row.service_id,
+        start_window_secs=start,
+        end_window_secs=end,
+        pickup_booking_rule=None,
+        drop_off_booking_rule=None,
+        frequencies=tuple((f.start, f.end, f.headway) for f in row.frequencies),
+        template_departure_secs=row.template_departure_secs,
+    )
+
+
+def _dated(
+    index: StaticIndex,
+    rows: list[OnDemandRow],
+    start: datetime,
+    end: datetime | None,
+    limit: int | None,
+) -> list[tuple[datetime, str, int, date, datetime]]:
+    """Each dated window as (start, the run's trip id, stop_sequence, day, end)."""
+    calls = [call for row in rows if (call := _datable(row)) is not None]
+    return [
+        (
+            dated.window_start,
+            calls[dated.call].trip_id
+            if dated.start_secs is None
+            else repetition_trip_id(calls[dated.call].trip_id, dated.start_secs),
+            calls[dated.call].stop_sequence,
+            dated.service_date,
+            dated.window_end,
+        )
+        for dated in index.on_demand_windows(calls, start, end, limit)
+    ]
+
+
+def _check_on_demand_windows(
+    pair: _Pair, calls: list[OnDemandRow], rnd: random.Random
+) -> None:
+    """Dated windows: a repetition's are those of its trip written out."""
+    stored_calls = pair.stored.on_demand_rows([], ["G1"], list(_STOPS))
+    for _ in range(3):
+        # Half a second past one: a window ending in that second is gone.
+        start = _instant(rnd) + rnd.choice([timedelta(0), timedelta(seconds=0.5)])
+        end = rnd.choice([None, start + timedelta(hours=rnd.randint(0, 60))])
+        limit = rnd.choice([1, 3, 40]) if end is None else rnd.choice([None, 2])
+        assert _dated(pair.lazy, calls, start, end, limit) == _dated(
+            pair.stored, stored_calls, start, end, limit
+        )
 
 
 def _check_realtime(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
@@ -669,7 +737,7 @@ def test_queries_answer_as_stored_repetitions_do(seed: int) -> None:
     try:
         _check_windows(pair, rnd)
         _check_runs(pair, feed, rnd)
-        _check_places(pair)
+        _check_places(pair, rnd)
         _check_realtime(pair, feed, rnd)
     finally:
         pair.lazy.close()
@@ -805,6 +873,81 @@ def test_a_window_ending_between_seconds_keeps_whole_seconds(
         )
         trips = pair.lazy.upcoming_trips("S0", "S0", day + since, lookahead)
         assert trips == []
+    finally:
+        pair.lazy.close()
+        pair.stored.close()
+
+
+def _flex_call(sequence: int, opens: int, closes: int) -> _Call:
+    """A GTFS-Flex call at the stop group G1, open from ``opens`` to ``closes``."""
+    return _Call(
+        sequence,
+        "",
+        "G1",
+        "",
+        "",
+        _gtfs_time(opens),
+        _gtfs_time(closes),
+        "2",
+        "2",
+        "",
+        "",
+    )
+
+
+def test_windows_opening_together_are_ordered_by_their_run() -> None:
+    """Two repetitions' windows opening at once sort by the run's own id.
+
+    Repeating hourly for 26 hours, the trip's run starting at 24:00 one day
+    opens its window at the moment the next day's run starting at 00:00
+    does: ``F1#0`` comes before ``F1#86400``, as the two trips written out
+    would.
+    """
+    template = (
+        [_call(1, "S0", 0), _flex_call(2, 3600, 7200)],
+        [(0, 93_600, 3600, "1")],
+    )
+    pair, day = _given_pair(template)
+    try:
+        start = day + timedelta(days=1, minutes=30)
+        calls = pair.lazy.on_demand_rows([], ["G1"], [])
+        stored_calls = pair.stored.on_demand_rows([], ["G1"], [])
+        dated = _dated(pair.lazy, calls, start, start + timedelta(hours=1), None)
+        assert [
+            (run, service_date - _BASE_DAY) for _, run, _, service_date, _ in dated
+        ] == [
+            ("F1#82800", timedelta(0)),
+            ("F1#0", timedelta(days=1)),
+            ("F1#86400", timedelta(0)),
+        ]
+        assert dated == _dated(
+            pair.stored, stored_calls, start, start + timedelta(hours=1), None
+        )
+    finally:
+        pair.lazy.close()
+        pair.stored.close()
+
+
+@pytest.mark.parametrize(("past", "first"), [(0.0, "F1#0"), (0.5, "F1#3600")])
+def test_a_window_ending_a_moment_before_the_start_is_not_dated(
+    past: float, first: str
+) -> None:
+    """A window ending at 02:00:00 overlaps a read from 02:00:00, not 02:00:00.5.
+
+    The run starting at 00:00 is open 01:00-02:00; the one at 01:00,
+    02:00-03:00.
+    """
+    pair, day = _given_pair(
+        ([_call(1, "S0", 0), _flex_call(2, 3600, 7200)], [(0, 7200, 3600, "1")])
+    )
+    try:
+        start = day + timedelta(hours=2, seconds=past)
+        calls = pair.lazy.on_demand_rows([], ["G1"], [])
+        dated = _dated(pair.lazy, calls, start, None, 2)
+        _, run, _, service_date, _ = dated[0]
+        assert (run, service_date) == (first, _BASE_DAY)
+        stored_calls = pair.stored.on_demand_rows([], ["G1"], [])
+        assert dated == _dated(pair.stored, stored_calls, start, None, 2)
     finally:
         pair.lazy.close()
         pair.stored.close()
