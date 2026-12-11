@@ -6,7 +6,6 @@ import asyncio
 import copy
 import hashlib
 import heapq
-import math
 import shutil
 import sqlite3
 import tempfile
@@ -33,7 +32,6 @@ from typing import TYPE_CHECKING, Any
 
 from google.transit import gtfs_realtime_pb2
 
-from .._geo import _QUARTER_TURN_DEG
 from ..exceptions import MobilityDatabaseError
 from ..models import (
     DataType,
@@ -6512,23 +6510,14 @@ class TransitFeedHandle:
         throughout, so a refresh can't mix two datasets in one answer.
 
         A negative ``limit`` is a ``ValueError``; ``limit=0`` gives ``[]``.
-        A coordinate that isn't finite is no place, and nothing is near it:
-        ``[]``, as the circle about it holds no stop (see
-        :func:`~.geo.in_circle`). The longitude, however far past 180,
-        names its meridian exactly (see :func:`great_circle_m`).
-
-        A latitude past a pole is a ``ValueError``: the one input where the
-        answer departs from the whole-globe :meth:`stations_near`, which
-        measures from it as from its mirror point (latitude 100 as 80, on
-        the opposite meridian) -- no place a caller means, and not one the
-        grid can search from.
+        A point with no place -- a coordinate that isn't finite, a latitude
+        past a pole -- has nothing near it: ``[]``, as the circle about it
+        holds no stop (see :func:`~.geo.in_circle`). The longitude, however
+        far past 180, names its meridian exactly (see
+        :func:`great_circle_m`).
         """
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
-        if not (math.isfinite(latitude) and math.isfinite(longitude)):
-            return []
-        if abs(latitude) > _QUARTER_TURN_DEG:
-            raise ValueError(f"latitude must be within -90 to 90, got {latitude}")
         if limit == 0:
             return []
         snapshot = self._snapshot

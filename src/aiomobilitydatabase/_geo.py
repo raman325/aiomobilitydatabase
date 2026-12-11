@@ -55,14 +55,15 @@ class Circle:
         Padded as :func:`in_circle`'s prefilter, so every point the circle
         holds is in a box: one box, or two split at the antimeridian,
         longitudes within [-180, 180]; latitudes clamped to [-90, 90], and
-        every longitude once the circle holds a pole. The centre is read at
-        its place, as :func:`in_circle` reads it (see :func:`_place`): past
-        a pole, the point over it. A circle that holds no point has no box:
-        a centre that isn't finite, a radius that is no number or negative.
+        every longitude once the circle holds a pole. A circle that holds no
+        point has no box (:func:`_centre`): a centre that is no place
+        (a coordinate that isn't finite, a latitude past a pole), a radius
+        that is no number or negative.
         """
-        if _holds_nothing(self):
+        centre = _centre(self)
+        if centre is None:
             return []
-        latitude, longitude = _place(self.latitude, self.longitude)
+        latitude, longitude = centre
         padded_m = self.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         dlat_deg = padded_m / _M_PER_DEG_LAT
         south = max(-90.0, latitude - dlat_deg)
@@ -93,24 +94,23 @@ class Circle:
         return [box(west, east)]
 
 
-def _holds_nothing(zone: Circle) -> bool:
-    """Return whether a zone's values describe no circle, so it holds nothing.
+def _centre(zone: Circle) -> tuple[float, float] | None:
+    """Return a zone's centre at its place, or None when it holds nothing.
 
-    A centre with a coordinate that isn't finite is no place, and a radius
-    that is NaN or negative is no radius (an infinite one holds the whole
-    globe; -0.0 is zero). Such a zone holds no point and meets no box or
-    polygon, whatever they are: every zone test answers so from this one
-    rule, before any comparison or trigonometry -- :func:`in_circle`,
-    :meth:`Circle.bounding_boxes` (and so :func:`feeds_in`),
-    :func:`distance_to_box_m`, ``PointGrid.candidates`` and
-    ``polygon_overlaps_circle``. Any other centre is a place: past a pole,
-    or far past 180, it is read where it lands (see :func:`_place`).
+    A zone holds nothing when its values describe no circle: a centre that
+    is no place (:func:`_place`: a coordinate that isn't finite, a latitude
+    past a pole) is no centre, and a radius that is NaN or negative is no
+    radius (an infinite one holds the whole globe; -0.0 is zero). Such a
+    zone holds no point and meets no box or polygon, whatever they are:
+    every zone test answers so from this one rule, before any comparison
+    or trigonometry -- :func:`in_circle`, :meth:`Circle.bounding_boxes`
+    (and so :func:`feeds_in`), :func:`distance_to_box_m`,
+    ``PointGrid.candidates`` and ``polygon_overlaps_circle``. Otherwise
+    the centre is read at its place, as every distance reads it.
     """
-    return not (
-        math.isfinite(zone.latitude)
-        and math.isfinite(zone.longitude)
-        and zone.radius_m >= 0
-    )
+    if not zone.radius_m >= 0:
+        return None
+    return _place(zone.latitude, zone.longitude)
 
 
 def _wrapped_longitude(longitude: float) -> float:
@@ -135,34 +135,24 @@ def _wrapped_longitude(longitude: float) -> float:
     return wrapped
 
 
-def _place(latitude: float, longitude: float) -> tuple[float, float]:
-    """Return a finite point's place on the globe: latitude, longitude in range.
+def _place(latitude: float, longitude: float) -> tuple[float, float] | None:
+    """Return a point's place on the globe, or None for a point with none.
 
     Every zone test and distance reads a point through this, so all of
-    them agree on where it is. A latitude in [-90, 90] is kept as it is; one
-    past a pole, however far, is read along its meridian: over the pole
-    onto the opposite meridian (latitude 100 at longitude 10 is latitude 80
-    at -170), and round the globe again past 360. The latitude is folded
-    exactly (``math.fmod``, then a half or whole turn within a factor of two
-    of it); the opposite meridian is the nearest double to it. The
-    longitude is brought into range exactly (see :func:`_wrapped_longitude`).
-    A pole is one place at every longitude: the longitude is kept, and
-    :func:`great_circle_m` ignores it there.
+    them agree on which points have a place and where it is. A point has
+    none when a coordinate isn't finite or its latitude is past a pole
+    (outside [-90, 90], which WGS 84 and GTFS require): no place to measure
+    from or to hold. Otherwise its latitude is kept as it is, and its
+    longitude brought into range exactly (see :func:`_wrapped_longitude`):
+    far past 180 it names its meridian. A pole is one place at every
+    longitude: the longitude is kept, and :func:`great_circle_m` ignores it
+    there.
     """
-    if -_QUARTER_TURN_DEG <= latitude <= _QUARTER_TURN_DEG:
-        return latitude, _wrapped_longitude(longitude)
-    folded = math.fmod(latitude, _FULL_TURN_DEG)  # exact, within (-360, 360)
-    if folded > _HALF_TURN_DEG:
-        folded -= _FULL_TURN_DEG
-    elif folded < -_HALF_TURN_DEG:
-        folded += _FULL_TURN_DEG
-    wrapped = _wrapped_longitude(longitude)
-    if -_QUARTER_TURN_DEG <= folded <= _QUARTER_TURN_DEG:
-        return folded, wrapped
-    opposite = wrapped - _HALF_TURN_DEG if wrapped > 0 else wrapped + _HALF_TURN_DEG
-    if folded > 0:
-        return _HALF_TURN_DEG - folded, opposite
-    return -_HALF_TURN_DEG - folded, opposite
+    if not (
+        -_QUARTER_TURN_DEG <= latitude <= _QUARTER_TURN_DEG and math.isfinite(longitude)
+    ):
+        return None  # a NaN latitude fails the range test too
+    return latitude, _wrapped_longitude(longitude)
 
 
 def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -179,23 +169,16 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     Each point is read at its place (see :func:`_place`): a longitude past
     180, however far, is its meridian, wrapped exactly before the
     difference, which is read modulo 360 (180 and -180 are one meridian);
-    a latitude past a pole is the point over it, on the opposite meridian;
-    and at a pole the longitude is no difference. A coordinate that
-    isn't finite is no place, and has no distance: NaN, for a NaN as its
-    trigonometry gives, and for an infinite one too (whose sine would raise
-    instead).
+    and at a pole the longitude is no difference. A point with no place --
+    a coordinate that isn't finite, a latitude past a pole -- has no
+    distance: NaN.
     """
-    if not (
-        math.isfinite(lat1)
-        and math.isfinite(lon1)
-        and math.isfinite(lat2)
-        and math.isfinite(lon2)
-    ):
+    first, second = _place(lat1, lon1), _place(lat2, lon2)
+    if first is None or second is None:
         return math.nan
     # Each placed first, exactly: a longitude far past 180 is still its
     # meridian, which the difference of two such floats would round away.
-    lat1, lon1 = _place(lat1, lon1)
-    lat2, lon2 = _place(lat2, lon2)
+    (lat1, lon1), (lat2, lon2) = first, second
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     # At a pole every longitude is one place, so no difference: measured,
     # it would leave a rounding residue (cos of the pole's radians isn't 0).
@@ -237,24 +220,21 @@ def in_circle(zone: Circle, latitude: float, longitude: float) -> bool:
     zone near +180 and a point near -180 (or vice versa) as ~360 degrees
     apart, when the true angular separation may be a fraction of a degree.
 
-    A zone whose values describe no circle (:func:`_holds_nothing`: a centre
-    that isn't finite, a radius NaN or negative) holds no point, as it has
-    no box (:meth:`Circle.bounding_boxes`); nor is a point with a
-    coordinate that isn't finite in any zone, however large. Both are
+    A zone whose values describe no circle (:func:`_centre`: a centre
+    that is no place, a radius NaN or negative) holds no point, as it has
+    no box (:meth:`Circle.bounding_boxes`); nor is a point with no place --
+    a coordinate that isn't finite, a latitude past a pole -- in any zone,
+    however large (:func:`great_circle_m` gives it no distance). Both are
     decided before any comparison or trigonometry. The centre and the point
     are each read at their place (see :func:`_place`), as
     :func:`great_circle_m` reads them, before the prefilter compares them:
-    so a centre or a point past a pole, or far past 180, is held exactly
-    when its distance is within the radius.
+    so a centre or a point far past 180 is held exactly when its distance
+    is within the radius.
     """
-    if (
-        _holds_nothing(zone)
-        or not math.isfinite(latitude)
-        or not math.isfinite(longitude)
-    ):
+    centre, point = _centre(zone), _place(latitude, longitude)
+    if centre is None or point is None:
         return False
-    centre_lat, centre_lon = _place(zone.latitude, zone.longitude)
-    latitude, longitude = _place(latitude, longitude)
+    (centre_lat, centre_lon), (latitude, longitude) = centre, point
     padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
     dlat_deg = padded_m / _M_PER_DEG_LAT
     if latitude < centre_lat - dlat_deg or latitude > centre_lat + dlat_deg:
@@ -301,7 +281,11 @@ def _box_of(box: BoundingBox | None) -> _Box | None:
 
     None as well for a box with a bound missing or not finite, or a minimum
     above its maximum: the export's reader keeps no such box (see
-    ``feeds._catalog_csv``), so the API's is dropped alike.
+    ``feeds._catalog_csv``), so the API's is dropped alike. A latitude past
+    a pole is no place (see :func:`_place`): a box reaching past one is
+    read only as far as the pole, and a box wholly past one is none. (The
+    catalog's filter is asked about boxes within [-90, 90], so a box meets
+    one of them clamped or not.)
     """
     if box is None:
         return None
@@ -313,6 +297,9 @@ def _box_of(box: BoundingBox | None) -> _Box | None:
         return None
     if south > north or west > east:
         return None
+    south, north = max(south, -_QUARTER_TURN_DEG), min(north, _QUARTER_TURN_DEG)
+    if south > north:
+        return None  # wholly past a pole
     return _Box(south, north, west, east)
 
 
@@ -350,12 +337,10 @@ def _distance_m(latitude: float, longitude: float, box: _Box) -> float:
     A pole is on every meridian (measured from it, the trigonometry would
     leave a box reaching the pole a rounding residue away).
     Otherwise the nearest point is on a meridian side, the one nearer in
-    longitude by the same argument (both are measured). The point is read
-    at its place first (see :func:`_place`): a longitude far past 180 is
-    its meridian, wrapped exactly, and a latitude past a pole the point
-    over it.
+    longitude by the same argument (both are measured). The point is a
+    place (see :func:`_place`), its longitude in range; the box's latitudes
+    are within [-90, 90] (see :func:`_box_of`).
     """
-    latitude, longitude = _place(latitude, longitude)
     if (
         abs(latitude) == _QUARTER_TURN_DEG  # a pole: on every meridian
         or (longitude - box.west) % _FULL_TURN_DEG <= box.east - box.west
@@ -376,14 +361,15 @@ def distance_to_box_m(zone: Circle, box: BoundingBox | None) -> float | None:
 
     The great-circle distance (:func:`great_circle_m`) to the box's nearest
     point: 0 when the centre is inside it or on its edge. None for no box:
-    none at all, a bound missing or not finite, or a minimum above its
-    maximum; and None for a zone whose values describe no circle
-    (:func:`_holds_nothing`): no zone to measure from.
+    none at all, a bound missing or not finite, a minimum above its
+    maximum, or wholly past a pole (see :func:`_box_of`); and None for a
+    zone whose values describe no circle (:func:`_centre`): no zone
+    to measure from.
     """
-    found = _box_of(box)
-    if found is None or _holds_nothing(zone):
+    found, centre = _box_of(box), _centre(zone)
+    if found is None or centre is None:
         return None
-    return _distance_m(zone.latitude, zone.longitude, found)
+    return _distance_m(*centre, found)
 
 
 def _meet(a: _Box, b: _Box) -> bool:
@@ -428,13 +414,16 @@ def feeds_in[FeedT: _Boxed](zone: Circle, feeds: Iterable[FeedT]) -> list[FeedT]
     Ordered by that distance, then by id (code point order; a feed without
     one after those with one, in the order given).
     """
+    centre = _centre(zone)
+    if centre is None:
+        return []
     queried = [box for box in map(_box_of, zone.bounding_boxes()) if box is not None]
     found: list[tuple[float, FeedT]] = []
     for feed in feeds:
         box = _box_of(feed.bounding_box)
         if box is None or not any(_meet(box, query) for query in queried):
             continue
-        distance = _distance_m(zone.latitude, zone.longitude, box)
+        distance = _distance_m(*centre, box)
         if distance <= zone.radius_m:
             found.append((distance, feed))
     found.sort(key=lambda pair: (pair[0], pair[1].id is None, pair[1].id or ""))
