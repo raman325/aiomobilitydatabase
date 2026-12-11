@@ -200,6 +200,12 @@ def test_vehicle_and_station_construct() -> None:
         rental_uris={"web": "https://example.com/stations/st1"},
     )
     assert station.bikes_available == 5
+    assert station.unreadable_fields == ()
+    assert "unreadable_fields=('lat', 'lon')" in repr(
+        dataclasses.replace(
+            station, latitude=None, longitude=None, unreadable_fields=("lat", "lon")
+        )
+    )
     gbfs_vehicle = GbfsVehicle(
         id="b1",
         latitude=34.0,

@@ -153,17 +153,20 @@ def test_a_position_that_is_no_place_is_no_position() -> None:
         (1_785_500_000, 1_785_500_100, 1_785_500_000),
         (None, 1_785_500_100, 1_785_500_100),
         (None, None, None),
-        # 0 and an unrepresentable value say no time either.
+        # 0 is the field's unset value: no time either.
         (0, 1_785_500_100, 1_785_500_100),
-        (2**63, 1_785_500_100, 1_785_500_100),
+        # One no datetime holds is the vehicle's own, unreadable: never
+        # the message's time credited to the vehicle.
+        (2**63, 1_785_500_100, None),
+        (2**63, None, None),
     ],
 )
 def test_a_vehicle_without_a_timestamp_takes_the_messages(
     own: int | None, header: int | None, expected: int | None
 ) -> None:
     """``vehicle.timestamp``: "Otherwise, consumers must use the message
-    timestamp". One no datetime holds is stated but unreadable: named in
-    ``unreadable_fields``; 0 is the field's unset value, so not."""
+    timestamp". One no datetime holds is stated but unreadable: None, and
+    named in ``unreadable_fields``; 0 is the field's unset value, so not."""
     message, vehicle = _vehicle_message(header_timestamp=header)
     if own is not None:
         vehicle.timestamp = own
@@ -781,7 +784,7 @@ def test_unreadable_fields_follow_the_records_order() -> None:
         "position.odometer",
         "timestamp",
     )
-    assert read.timestamp == datetime.fromtimestamp(1_785_500_100, tz=UTC)
+    assert read.timestamp is None
 
 
 def test_a_vehicle_on_the_map_keeps_its_unreadable_fields() -> None:

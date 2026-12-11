@@ -717,8 +717,8 @@ def _vehicle_unreadable(vehicle: gtfs_realtime_pb2.VehiclePosition) -> tuple[str
     lists both coordinates: neither is shown. A bearing, speed or
     odometer that isn't finite lists itself; so does a start that can't
     be read (:func:`_unreadable_starts`), and a timestamp no datetime holds
-    (the message's stands in, as for one not sent). Unset, blank or 0 (a
-    timestamp's unset value) is absent, not listed.
+    (None: the message's stands in only for one not sent). Unset, blank or
+    0 (a timestamp's unset value) is absent, not listed.
     """
     position = vehicle.position
     no_place = vehicle.HasField("position") and (
@@ -818,7 +818,8 @@ def vehicles_from_message(
     """Extract vehicle positions, resolving route via trip when unset.
 
     A vehicle without a timestamp takes the message's: "consumers must use
-    the message timestamp".
+    the message timestamp". One whose own timestamp no datetime holds has
+    None, named in ``unreadable_fields``.
     """
     vehicles: list[VehiclePosition] = []
     sent = feed_timestamp(message)
@@ -897,8 +898,12 @@ def vehicles_from_message(
                 carriages=_carriages(vehicle),
                 wheelchair_accessible=_rt_wheelchair(vehicle.vehicle),
                 odometer=_measure(vehicle.position, "odometer"),
-                # Unset, 0 and unrepresentable all read as no timestamp.
-                timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
+                # Unset or 0 (its unset value): the message's stands in.
+                # One no datetime holds is the vehicle's own, unreadable:
+                # None, never the feed's time credited to the vehicle.
+                timestamp=(
+                    _epoch_to_utc(vehicle.timestamp) if vehicle.timestamp else sent
+                ),
                 current_status=current_status,
                 congestion_level=congestion,
                 stop_id=stop_id,
