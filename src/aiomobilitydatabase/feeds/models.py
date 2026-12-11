@@ -818,11 +818,11 @@ class VehiclePosition:
     ``latitude``/``longitude`` are None for a vehicle that reports no
     position -- it may say only which trip it runs and where along it, as
     a docked :class:`GbfsVehicle` may -- or one with a coordinate that
-    isn't finite, which is no place (both None, as GBFS drops such a
-    coordinate). A zone filter never includes a vehicle without a
-    position. ``bearing``, ``speed`` and ``odometer`` are each None when
-    unset or not finite, and kept otherwise, with a position or without:
-    the spec doesn't tie them to the fix.
+    isn't finite or a latitude past a pole, which is no place (both None,
+    as GBFS drops such a position). A zone filter never includes a
+    vehicle without a position. ``bearing``, ``speed`` and ``odometer``
+    are each None when unset or not finite, and kept otherwise, with a
+    position or without: the spec doesn't tie them to the fix.
 
     ``stop_id``/``current_stop_sequence`` identify the vehicle's current
     stop as the producer sent them (raw, unresolved). ``current_status``

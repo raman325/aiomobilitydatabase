@@ -18,6 +18,7 @@ from aiomobilitydatabase._geo import (
     _BBOX_SAFETY,
     _EARTH_RADIUS_M,
     _M_PER_DEG_LAT,
+    _place,
     _wrapped_longitude,
 )
 from aiomobilitydatabase.feeds import (
@@ -563,11 +564,8 @@ async def test_stations_nearest_arguments(handle: TransitFeedHandle) -> None:
         handle.stations_nearest(34.05, -118.25, limit=-1)
     with pytest.raises(ValueError, match="limit"):
         handle.stations_nearest(math.nan, 0.0, limit=-1)
-    for latitude in (90.000001, -91.0, 1e300):
-        with pytest.raises(ValueError, match="latitude"):
-            handle.stations_nearest(latitude, 0.0)
-        with pytest.raises(ValueError, match="latitude"):
-            handle.stations_nearest(latitude, 0.0, limit=0)
+    with pytest.raises(ValueError, match="limit"):
+        handle.stations_nearest(91.0, 0.0, limit=-1)
 
 
 @pytest.mark.parametrize(
@@ -579,13 +577,20 @@ async def test_stations_nearest_arguments(handle: TransitFeedHandle) -> None:
         (-math.inf, 0.0),
         (0.0, math.inf),
         (0.0, -math.inf),
+        (90.000001, 0.0),
+        (math.nextafter(90.0, 91.0), 0.0),
+        (-91.0, 0.0),
+        (1e300, 0.0),
+        (-1.7e308, 0.0),
     ],
 )
-async def test_a_centre_that_is_not_finite_is_near_no_station(
+async def test_a_centre_that_is_no_place_is_near_no_station(
     handle: TransitFeedHandle, latitude: float, longitude: float
 ) -> None:
-    """As a circle about it holds no stop, however large (in_circle)."""
+    """A coordinate that isn't finite, or a latitude past a pole, is no
+    place: as a circle about it holds no stop, however large (in_circle)."""
     assert handle.stations_nearest(latitude, longitude) == []
+    assert handle.stations_nearest(latitude, longitude, limit=0) == []
     assert handle.stations_nearest(latitude, longitude, limit=3) == []
     assert _whole_globe(handle, latitude, longitude, None) == []
 
@@ -764,17 +769,14 @@ def _batches(
 def _check_widening(
     points: list[tuple[float, float]], latitude: float, longitude: float
 ) -> None:
-    """Every point with a place is yielded once, each farther than every
-    bound before it (one past a pole too, by its place); the last bound
-    infinite."""
+    """Every point with a place is yielded once (none past a pole), each
+    farther than every bound before it; the last bound infinite."""
     batches = _batches(PointGrid(points), latitude, longitude)
     assert batches[-1][1] == math.inf
     assert all(bound < math.inf for _batch, bound in batches[:-1])
     flat = [position for batch, _bound in batches for position in batch]
     assert sorted(flat) == [
-        i
-        for i, (lat, lon) in enumerate(points)
-        if math.isfinite(lat) and math.isfinite(lon)
+        i for i, (lat, lon) in enumerate(points) if _place(lat, lon) is not None
     ]
     for step, (_batch, bound) in enumerate(batches):
         for later, _ in batches[step + 1 :]:
@@ -848,17 +850,14 @@ def test_widening_of_an_empty_grid_ends_at_once_or_soon() -> None:
 
 
 @pytest.mark.parametrize(
-    ("latitude", "longitude", "match"),
-    [
-        (math.nan, 0.0, "finite"),
-        (0.0, math.inf, "finite"),
-        (90.5, 0.0, "latitude"),
-        (-1e300, 0.0, "latitude"),
-    ],
+    ("latitude", "longitude"),
+    [(math.nan, 0.0), (0.0, math.inf), (90.5, 0.0), (-1e300, 0.0)],
 )
-def test_widening_needs_a_place(latitude: float, longitude: float, match: str) -> None:
-    with pytest.raises(ValueError, match=match):
-        PointGrid([(0.0, 0.0)]).widening(latitude, longitude)
+def test_widening_from_no_place_yields_nothing(
+    latitude: float, longitude: float
+) -> None:
+    """No point is near a centre that is no place, as for stations_nearest."""
+    assert list(PointGrid([(0.0, 0.0)]).widening(latitude, longitude)) == []
 
 
 def _foot(latitude: float, longitude: float, meridian: float) -> float:

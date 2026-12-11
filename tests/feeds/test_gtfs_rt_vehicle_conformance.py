@@ -88,10 +88,11 @@ def test_a_vehicle_without_a_position_is_kept_and_in_no_zone() -> None:
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
 
 
-def test_a_position_that_is_not_finite_is_no_position() -> None:
-    """A float field can carry NaN or infinity: a coordinate like that is
-    no place, so the vehicle has no position (as GBFS drops such a
-    coordinate) -- listed, in no zone, and no zone query raises. Its
+def test_a_position_that_is_no_place_is_no_position() -> None:
+    """A float field can carry NaN or infinity, and a latitude can be past
+    a pole: a coordinate like that is no place, so the vehicle has no
+    position (as GBFS drops such a coordinate) -- listed, in no zone, and
+    no zone query raises. Its
     bearing, speed and odometer are its own, kept; a reading like that is
     unknown alone."""
     message, vehicle = _vehicle_message()
@@ -101,7 +102,14 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
     vehicle.position.speed = math.inf
     vehicle.position.odometer = -math.inf
     for index, (latitude, longitude) in enumerate(
-        [(math.inf, 0.0), (0.0, -math.inf), (math.nan, 0.0), (0.0, math.nan)]
+        [
+            (math.inf, 0.0),
+            (0.0, -math.inf),
+            (math.nan, 0.0),
+            (0.0, math.nan),
+            (91.0, 0.0),
+            (-1e30, 0.0),
+        ]
     ):
         garbage = message.entity.add()
         garbage.id = f"g{index}"
@@ -116,7 +124,7 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
     )
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
     assert (placed.bearing, placed.speed, placed.odometer) == (None, None, None)
-    assert len(unplaced) == 4
+    assert len(unplaced) == 6
     for item in unplaced:
         assert (item.latitude, item.longitude) == (None, None)
         assert (item.bearing, item.speed, item.odometer) == (90.0, 5.0, 1234.5)
@@ -126,7 +134,7 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
         near = await handle.get_vehicles(Circle(0.0, 0.0, 1000.0))
         return len(everywhere), len(near)
 
-    assert _run_feeds(_feed(), body, [], [message]) == (5, 1)
+    assert _run_feeds(_feed(), body, [], [message]) == (7, 1)
 
 
 # --- D16: the message timestamp stands in ------------------------------------

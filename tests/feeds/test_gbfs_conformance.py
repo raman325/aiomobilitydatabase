@@ -1,6 +1,7 @@
 """GBFS conformance: the spec's MUST/SHOULD clauses the handle honours."""
 
 import json
+import math
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
@@ -227,6 +228,46 @@ async def test_a_docked_vehicle_without_coordinates_is_kept(
     zoned = await handle.get_vehicles(zone)
     assert sorted(v.id for v in zoned) == ["docked", "loose"]
     assert next(v for v in zoned if v.id == "docked").latitude is None  # as published
+
+
+async def test_a_latitude_past_a_pole_is_no_position(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """WGS 84 latitude is within [-90, 90]: a station or vehicle published
+    past a pole has no position. The station is listed with None
+    coordinates and is in no zone; a docked vehicle is placed at its
+    station; a free-floating one past a pole is invalid, as with no
+    coordinates at all."""
+    _mock_catalog(mock_api)
+    bikes = [
+        {"bike_id": "docked", "station_id": "here", "lat": 95.0, "lon": 0.0},
+        {"bike_id": "loose", "lat": 34.05, "lon": -118.25},
+        {"bike_id": "lost", "lat": -91.0, "lon": -118.25},
+    ]
+    stations = [
+        {"station_id": "here", "lat": 34.05, "lon": -118.25},
+        {"station_id": "north", "lat": 95.0, "lon": -118.25},
+        {"station_id": "south", "lat": "-1e300", "lon": -118.25},
+    ]
+    for _ in range(2):
+        mock_api.get("/gbfs/free_bike_status.json", payload=_doc({"bikes": bikes}))
+    for _ in range(2):
+        mock_api.get(
+            "/gbfs/station_information.json", payload=_doc({"stations": stations})
+        )
+    mock_api.get("/gbfs/station_status.json", payload=_doc({"stations": []}))
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    by_id = {v.id: v for v in await handle.get_vehicles()}
+    assert set(by_id) == {"docked", "loose"}
+    assert (by_id["docked"].latitude, by_id["docked"].longitude) == (None, None)
+    zone = Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
+    assert sorted(v.id for v in await handle.get_vehicles(zone)) == ["docked", "loose"]
+    stations_by_id = {s.id: s for s in await handle.get_stations()}
+    for station_id in ("north", "south"):
+        found = stations_by_id[station_id]
+        assert (found.latitude, found.longitude) == (None, None)
+    pole = Circle(latitude=90.0, longitude=0.0, radius_m=math.inf)
+    assert [s.id for s in await handle.get_stations(pole)] == ["here"]
 
 
 async def test_a_failed_discovery_re_read_keeps_the_last_table(

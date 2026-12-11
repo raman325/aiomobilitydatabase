@@ -848,22 +848,23 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   size: near its answer it measures the stops around the point, where a
   whole-globe `stations_near` measures every stop; far from every stop (or
   with `limit=None`) it reads them all. A negative `limit` is a
-  `ValueError`; `limit=0` gives `[]`, as does a coordinate that isn't
-  finite (see below). A latitude past a pole is a `ValueError`: the one
-  input where the answer departs from the whole-globe `stations_near`,
-  which measures from it as from its mirror point (latitude 100 as 80, on
-  the opposite meridian).
+  `ValueError`; `limit=0` gives `[]`, as does a point with no place (a
+  coordinate that isn't finite, a latitude past a pole; see below).
 - **Distances and zones**: `great_circle_m` and `in_circle` are exported
   for your own distances. One rule holds wherever the library tests a
-  zone: a `Circle` whose values describe no circle (a centre that isn't
-  finite, a radius that is NaN or negative) holds nothing -- no point
-  (`in_circle`), no stop (`stops_in`, `stations_in`, `stations_near`), no
-  GTFS-Flex zone or call (`locations_in`, `get_on_demand_services`,
-  `get_on_demand_windows`), no GBFS station or vehicle, and no box -- and
-  a point with a coordinate that isn't finite is in no zone, however
-  large; `great_circle_m` gives NaN for it. A GTFS-RT vehicle or GBFS
-  station or vehicle with such a coordinate has no position (both
-  coordinates `None`) but keeps its other readings: a GTFS-RT vehicle's
+  zone: a point with a coordinate that isn't finite, or a latitude past a
+  pole (outside [-90, 90], which WGS 84 and GTFS require), is no place. A
+  `Circle` whose values describe no circle (a centre that is no place, a
+  radius that is NaN or negative) holds nothing -- no point
+  (`in_circle`), no stop (`stops_in`, `stations_in`, `stations_near`,
+  `stations_nearest`), no GTFS-Flex zone or call (`locations_in`,
+  `get_on_demand_services`, `get_on_demand_windows`), no GBFS station or
+  vehicle, no feed and no box -- and a point that is no place is in no
+  zone, however large; `great_circle_m` gives NaN for it. A GTFS-RT
+  vehicle or GBFS station or vehicle with such coordinates has no
+  position (both coordinates `None`) but keeps its other readings (a GBFS
+  vehicle at a station is then placed at its station, as one without
+  coordinates is): a GTFS-RT vehicle's
   `bearing`, `speed` and `odometer` are each `None` only when unset or
   not finite themselves.
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
@@ -871,10 +872,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,
   however far, names the meridian it is equivalent to, exactly, wherever a
   zone or a point is measured: these, the stop grid, GTFS-Flex zones and
-  feeds' boxes. So does a latitude past a pole, however far, name the
-  point over it on the opposite meridian (latitude 100 at longitude 10 is
-  80 at -170), in all of them alike; and at a pole, the longitude makes no
-  difference to a distance. To find every feed whose box meets a zone, use
+  feeds' boxes. At a pole the longitude makes no difference to a
+  distance: a pole is one place at every longitude. A feed's box reaching
+  past a pole is read only as far as the pole, and one wholly past it is
+  no box. To find every feed whose box meets a zone, use
   `get_gtfs_feeds_in(zone)` or `get_gbfs_feeds_in(zone)` on the catalog
   client or the public catalog (see [Catalog client](catalog.md)): the API
   client's `get_gtfs_feeds_in` queries each box with `partially_enclosed`
