@@ -27,6 +27,7 @@ from ..models import (
     GtfsRtFeed,
     SearchFeedItemResult,
 )
+from ._text import plain_text
 from ._urls import _has_credentials, http_url_problem
 from .models import PublicGbfsFeed, PublicGtfsFeed, PublicGtfsRtFeed
 
@@ -80,19 +81,29 @@ RESERVED_HEADERS = frozenset(
 )
 
 
+def places_key(auth_type: int | None, api_key_name: str | None) -> bool:
+    """Whether a source with this auth names where an API key goes.
+
+    Its authentication type is a query parameter or a header, and its
+    ``api_key_parameter_name`` names one: a blank name names nothing, as
+    an absent one (:func:`~._text.plain_text`). The one rule
+    :func:`key_applies` and :func:`takes_api_key` both follow.
+    """
+    return (
+        auth_type in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
+        and plain_text(api_key_name) is not None
+    )
+
+
 def key_applies(
     auth_type: int | None, api_key_name: str | None, api_key: str | None
 ) -> bool:
     """Whether a request to a source with this auth carries ``api_key``.
 
-    The key goes out only when there is one, the source names where it
-    belongs, and its authentication type is a query parameter or a header.
+    The key goes out only when there is one and the source names where it
+    belongs (:func:`places_key`).
     """
-    return (
-        api_key is not None
-        and bool(api_key_name)
-        and auth_type in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
-    )
+    return api_key is not None and places_key(auth_type, api_key_name)
 
 
 def key_name_problem(auth_type: int | None, api_key_name: str) -> str | None:
@@ -184,7 +195,8 @@ def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
     True for a feed a handle fetches (live, with a ``producer_url`` and
     entity types) whose ``source_info`` places a key: authentication type
     1 (query parameter) or 2 (header) and an ``api_key_parameter_name`` a
-    key can go under (see :func:`key_name_problem`), to a ``producer_url``
+    key can go under -- not blank (see :func:`places_key`), nor one
+    :func:`key_name_problem` refuses -- to a ``producer_url``
     a request can be made to. A handle refuses any other request before it
     is sent -- a key under another name, a URL it can't fetch, a key in
     Authorization beside credentials in the URL -- so for such a feed this
@@ -201,8 +213,8 @@ def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
         not fetched(feed)
         or source is None
         or source.producer_url is None
-        or source.authentication_type not in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
-        or not source.api_key_parameter_name
+        or source.api_key_parameter_name is None
+        or not places_key(source.authentication_type, source.api_key_parameter_name)
         or http_url_problem(source.producer_url) is not None
     ):
         return False

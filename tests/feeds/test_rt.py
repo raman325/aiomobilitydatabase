@@ -875,6 +875,27 @@ async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
     assert [r.raw_query for r in mock_api.requests] == [sent, sent]
 
 
+@pytest.mark.parametrize("auth_type", [1, 2])
+@pytest.mark.parametrize("name", ["", "  ", "\u3000"])
+async def test_a_blank_key_name_sends_the_request_without_the_key(
+    mock_api: MockApi, auth_type: int, name: str
+) -> None:
+    """A blank api_key_parameter_name names no parameter or header, as an
+    absent one: the request goes out as the URL names it, no key on it."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    async with aiohttp.ClientSession() as session:
+        await fetch_feed_message(
+            session,
+            mock_api.url("/rt") + "?a=1",
+            auth_type=auth_type,
+            api_key_name=name,
+            api_key="secret",
+        )
+    (request,) = mock_api.requests
+    assert request.raw_query == "a=1"
+    assert "secret" not in request.headers.values()
+
+
 async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:
     """A fragment is no part of the resource (RFC 9110 section 7.1) and is
     never sent: validators kept from the answer revalidate a URL that has

@@ -347,6 +347,15 @@ TAKES_API_KEY_CASES = [
     pytest.param(_source(authentication_type=0), False, id="no-auth"),
     pytest.param(_source(authentication_type=None), False, id="auth-unset"),
     pytest.param(_source(api_key_parameter_name=None), False, id="no-name"),
+    # A blank name names no parameter, as an absent one (plain_text).
+    pytest.param(
+        _source(authentication_type=1, api_key_parameter_name="  "),
+        False,
+        id="query-blank-name",
+    ),
+    pytest.param(
+        _source(api_key_parameter_name="\u3000"), False, id="header-blank-name"
+    ),
     pytest.param(_source(producer_url=None), False, id="no-url"),
     pytest.param({"entity_types": []}, False, id="no-entity-types"),
     pytest.param({"status": "deprecated"}, False, id="not-live"),

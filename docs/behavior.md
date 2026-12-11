@@ -860,6 +860,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   placeholder query parameter, or a custom header in any casing): the
   request carries one value, the key, in the place of the first, and the
   rest of the producer URL's query exactly as written.
+  A blank `api_key_parameter_name`, like an absent one, names no place
+  for the key: the request goes without it (`takes_api_key()` is False).
   The one key goes to every GTFS-RT feed the catalog links to the handle and
   marks as needing authentication, at each feed's own origin -- which can be
   another vendor's than the agency's that issued the key, as the catalog
