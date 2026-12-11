@@ -260,3 +260,41 @@ async def test_discard_if_stale_waits_for_a_revalidation_in_flight() -> None:
     # The 304 made the entry fresh while the discard waited: it stays.
     assert await discarding is False
     assert cache.remaining(URL) == 60
+
+
+def _no_store(value: str | None) -> Response[str]:
+    fields = {"etag": ('"e1"',), "cache-control": ("no-store",), "date": (DATE,)}
+    return Response(value, fields, requested_at=NOW, received_at=NOW, url=URL)
+
+
+@pytest.mark.parametrize("answer", [None, "v2"], ids=["304", "200"])
+async def test_a_no_store_answer_never_drops_a_copy_seeded_while_it_was_out(
+    answer: str | None,
+) -> None:
+    """A no-store answer ends the stored response its request was made
+    against, and only that one: a copy discarded and seeded in its place
+    while the request was out is another response, which it says nothing
+    about."""
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    assert cache.seed(URL, "old", {"etag": ('"e1"',), "date": (DATE,)}, URL)
+
+    async def replace_meanwhile(*, validators: Validators | None) -> Response[str]:
+        assert validators is not None
+        cache.discard(URL)
+        assert cache.seed(URL, "newer", {"etag": ('"e2"',), "date": (DATE,)}, URL)
+        return _no_store(answer)
+
+    assert await cache.get(URL, replace_meanwhile) == (answer or "old")
+    stored = cache.stored(URL)
+    assert stored is not None
+    assert stored.value == "newer"
+
+
+@pytest.mark.parametrize("answer", [None, "v2"], ids=["304", "200"])
+async def test_a_no_store_answer_drops_the_response_it_was_asked_against(
+    answer: str | None,
+) -> None:
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    assert cache.seed(URL, "old", {"etag": ('"e1"',), "date": (DATE,)}, URL)
+    assert await cache.get(URL, Script(_no_store(answer))) == (answer or "old")
+    assert cache.stored(URL) is None
