@@ -353,11 +353,22 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   entity listing `start_times` detours only the runs they name -- a plain
   trip's start is its first departure -- and none if none parses. A
   replacement stop without `travel_time_to_stop` is left out rather than
-  given an interpolated time. Rebuilt journeys, like every realtime-only
-  trip's, are neither `is_first` nor `is_last`.
+  given an interpolated time. A modification's selectors name calls of
+  the trip's schedule before any detour: a `stop_sequence` names its call
+  (a `stop_id` sent with it must agree), and a bare `stop_id` names one
+  only where the trip calls there once, so on a loop it names none and
+  the modification is not applied. A call with no scheduled time (an
+  untimed stop between timepoints) is never a row, predicted or not, on
+  a rebuilt run as on any other. A rebuilt run outside a query's window
+  still replaces its schedule there: the calls its detour removed don't
+  come back. Rebuilt journeys, like every realtime-only trip's, are
+  neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
-  window rules, no realtime and no grace. It makes no network request, so a
+  window rules, no realtime and no grace. Every board orders its rows by
+  effective departure, then trip id, stop id and scheduled times, so with
+  no realtime the two return the same rows in the same order, and cut a
+  `limit` alike. It makes no network request, so a
   calendar view or config flow keeps working when a producer's realtime
   endpoint is down. For every departure in a range, pass `end` and
   `limit=None`.
@@ -592,7 +603,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   catalog record on every refresh anyway, and with the flag one without a
   hosted dataset raises `StaticDataUnavailableError`, as opening it would.
   A direct-URL handle has no listing: the flag changes nothing. Without
-  it (the default) a refresh only revalidates the dataset. A corrupt or unreadable cache is treated as a cache miss
+  it (the default) a refresh only revalidates the dataset, and a catalog
+  record now naming no dataset, or one without a hosted copy, is no
+  change (False): the handle keeps the index it has. A corrupt or unreadable cache is treated as a cache miss
   and rebuilt rather than raising: as a cached index is opened, SQLite checks
   every page (`PRAGMA quick_check`) and its schema is compared with the
   library's, so one damaged page anywhere is a miss. That check reads pages,
@@ -632,8 +645,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   checkpoint (between files, and every few thousand rows), removes its
   scratch file and closes anything a worker thread hands back; no
   `on_progress` call arrives after the call has ended. `close()` during a
-  refresh stops it: it returns False and publishes nothing, as does a
-  refresh of a closed handle; a body read waiting on the source is aborted
+  refresh stops it: one that comes before the new index is published
+  leaves it unpublished and the refresh returns False, as does a refresh
+  of a closed handle (one that comes after returns True: the handle did
+  change); a body read waiting on the source is aborted
   at once, and no library error arriving after the close is raised. A
   request still waiting for its response ends with the answer or the
   request timeout first. A `purge_cache()` from any client in the process
@@ -733,10 +748,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   credentials you sent still raises), and returns `realtime_errors`. A `close()` stops
   it: no request goes out once the handle is closed, a request already
   out isn't aborted but its result is neither recorded nor raised, and
-  `realtime_source_errors` stays as it stood at the close; the layer the
-  close interrupted takes its `realtime_errors` entry from its sources'
-  records (the last that failed, or `None`), so the two always agree, and
-  `realtime_errors` is returned.
+  `realtime_source_errors` stays as it stood at the close; a layer the
+  close interrupted after recording a source takes its `realtime_errors`
+  entry from its sources' records (the last that failed, or `None`), so
+  the two always agree, while one that recorded nothing (a refresh of a
+  closed handle, say) keeps its entry; `realtime_errors` is returned.
   `transit.realtime_source_errors` maps each fetched source's id (for
   direct URLs, the URL) to its last error or `None`, so a failing layer
   can be traced to its source.
