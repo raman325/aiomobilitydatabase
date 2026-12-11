@@ -253,19 +253,12 @@ def _stated_position(
     """Name each of a row's ``lat``/``lon`` it states but that isn't shown.
 
     ``found`` is the row's :func:`_position`. Without one, a coordinate
-    the row states (not null, not a blank string) is unreadable: not a
-    finite number, part of a position that is no place, or half a
-    position. Listed by :func:`_unreadable`, ``lat`` before ``lon``.
+    the row states (:func:`_unreadable`) is unreadable: not a finite
+    number, part of a position that is no place, or half a position.
+    ``lat`` before ``lon``.
     """
     latitude, longitude = found or (None, None)
-    return _unreadable(
-        {
-            name: None if isinstance(value, str) and not plain_text(value) else value
-            for name in ("lat", "lon")
-            if (value := row.get(name)) is not None
-        },
-        {"lat": latitude, "lon": longitude},
-    )
+    return _unreadable(row, {"lat": latitude, "lon": longitude})
 
 
 def _vehicle_types(value: Any) -> Mapping[str, int] | None:
@@ -466,16 +459,20 @@ def _as_bool(value: Any) -> bool | None:
 def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str, ...]:
     """Name the fields ``row`` states but that were read as None.
 
-    A field the row leaves out (or sets to JSON null) is absent, not
+    A field the row leaves out, sets to JSON null or gives as blank text
+    (empty or whitespace only: :func:`~._text.plain_text`) is absent, not
     unreadable: only a value present yet unknown to this library -- an
     enumeration value a newer GBFS adds, a Datetime naming no instant, or
     no string at all -- is listed.
     """
     return tuple(
-        name
-        for name, value in read.items()
-        if value is None and row.get(name) is not None
+        name for name, value in read.items() if value is None and _states(row.get(name))
     )
+
+
+def _states(value: Any) -> bool:
+    """Whether a row's cell states a value: not null, not blank text."""
+    return value is not None and (not isinstance(value, str) or bool(plain_text(value)))
 
 
 def _ttl_seconds(value: Any) -> float | None:
@@ -1054,11 +1051,9 @@ class GbfsFeedHandle:
             ):
                 continue
             # "If this field is empty, it indicates that the vehicle is
-            # available indefinitely": an empty string is no deadline, not
-            # an unreadable one.
-            until = row.get("available_until")
-            until = None if until == "" else until
-            available_until = _datetime(until)
+            # available indefinitely": an empty (or blank) string is no
+            # deadline, not an unreadable one (_unreadable).
+            available_until = _datetime(row.get("available_until"))
             vehicles.append(
                 GbfsVehicle(
                     id=vehicle_id,
@@ -1082,10 +1077,7 @@ class GbfsFeedHandle:
                     available_until=available_until,
                     unreadable_fields=(
                         *_stated_position(row, found),
-                        *_unreadable(
-                            {"available_until": until},
-                            {"available_until": available_until},
-                        ),
+                        *_unreadable(row, {"available_until": available_until}),
                     ),
                 )
             )

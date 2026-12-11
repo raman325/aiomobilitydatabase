@@ -432,10 +432,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `form_factor`/`propulsion_type` and an alert's `type` are enums, as the
   GTFS-RT vocabularies are: a value newer than this library is `None`, and
   its field is named in the record's `unreadable_fields`, so `None` alone
-  means the document left the field out. So is a vehicle's
+  means the document left the field out (or gave it as null or blank
+  text, which GBFS reads the same way). So is a vehicle's
   `available_until` when it is stated but names no instant, and a
-  station's or vehicle's `lat`/`lon` when stated (not null or blank) but
-  making no usable position -- not a finite number, no place, or half a
+  station's or vehicle's `lat`/`lon` when stated but making no usable
+  position -- not a finite number, no place, or half a
   position -- in the record's order (`lat`, `lon`, then
   `available_until`). An
   alert has `applies_to(station_id=..., region_id=...)` (no stations or
