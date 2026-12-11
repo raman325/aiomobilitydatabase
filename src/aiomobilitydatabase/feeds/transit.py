@@ -13,6 +13,7 @@ import threading
 from collections import Counter
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Collection,
     Iterable,
@@ -142,6 +143,7 @@ from .static_index import (
     BuildCancelledError,
     DamagedIndexError,
     DatableCall,
+    FrequencyTemplate,
     OnDemandRow,
     ScheduledDeparture,
     ScheduledTrip,
@@ -1552,6 +1554,47 @@ def _modified_calls(
     return calls
 
 
+def _detour_selection(
+    modifications: Sequence[TripModifications],
+    frequency: Collection[str],
+    wanted: Collection[str],
+) -> tuple[
+    set[tuple[str, date]],
+    dict[tuple[str, date], list[Modification]],
+    dict[tuple[str, date], set[int]],
+]:
+    """Return what detours select of the ``wanted`` trips, as built.
+
+    The (trip id, day) runs named one by one: a plain trip on each day an
+    entity names, a repetition of a ``frequency`` trip an entity names by
+    start. Then, per frequency trip and day, the modifications selecting
+    every repetition (those of the entities with no start_times, in entity
+    order, as :func:`_applicable` reads them), and the starts entities
+    list.
+    """
+    named: set[tuple[str, date]] = set()
+    every: dict[tuple[str, date], list[Modification]] = {}
+    listed: dict[tuple[str, date], set[int]] = {}
+    for entity in modifications:
+        for source in sorted(set(entity.trip_ids) & set(wanted)):
+            for service_date in sorted(set(entity.service_dates)):
+                if source not in frequency:
+                    named.add((source, service_date))
+                elif entity.start_secs is None:
+                    every.setdefault((source, service_date), []).extend(
+                        entity.modifications
+                    )
+                else:
+                    listed.setdefault((source, service_date), set()).update(
+                        entity.start_secs
+                    )
+                    named.update(
+                        (repetition_trip_id(source, start), service_date)
+                        for start in entity.start_secs
+                    )
+    return named, every, listed
+
+
 def _applicable(
     entities: Sequence[TripModifications],
     source_trip_id: str,
@@ -1708,11 +1751,14 @@ def _run_calls(
     shown); a replacement stop takes none ("no ETA would be available at
     the replacement stops"). A skipped call, a GTFS-Flex call (it marks
     its place for the updates, but is no timed stop to show), and a call
-    with no scheduled time are left out -- the last even where an update
-    gives it a time: the run is shown as its schedule would be, and the
-    schedule's own board never shows an untimed call, so neither a detour
-    nor a run's realtime rebuild can add a row the same board without it
-    lacks.
+    with no scheduled departure are left out -- the last even where an
+    update gives it a time: the run is shown as its schedule would be, and
+    the schedule's own board never shows an untimed call, so neither a
+    detour nor a run's realtime rebuild can add a row the same board
+    without it lacks. (A scheduled call has both times or neither; one
+    keeps only its arrival where a detour or a move to another day puts
+    its departure past the end of datetime, and is no row either: a row
+    is placed by when it departs.)
     """
     resolved = resolve_trip_predictions(entry, calls)
     own = {call.stop_sequence: call for call in calls}
@@ -1728,7 +1774,7 @@ def _run_calls(
         )
         arrival = predicted.arrival if predicted else None
         departure = predicted.departure if predicted else None
-        if call.arrival is None and call.departure is None:
+        if call.departure is None:
             continue
         unmoved = kept is not None and (kept.arrival, kept.departure) == (
             call.arrival,
@@ -1840,6 +1886,442 @@ def _detoured_run(
         service_id=run.service_id,
         block_id=run.block_id,
     )
+
+
+# The instants a datetime can hold, in UTC: a repetition's run exists only
+# where every time it keeps has one (see _Repeating).
+_FIRST_INSTANT = datetime.min.replace(tzinfo=UTC)
+_LAST_INSTANT = datetime.max.replace(tzinfo=UTC)
+_SECOND = timedelta(seconds=1)
+
+
+def _rebuilt_run(
+    instance: TripInstanceCalls,
+    modifications: Sequence[Modification],
+    *,
+    rt_stops: Mapping[str, Stop],
+    stops_by_id: Mapping[str, Stop],
+    window: tuple[datetime, datetime | None] | None,
+) -> RealtimeTrip | None:
+    """Rebuild one scheduled run as ``modifications`` detour it, on its day.
+
+    None where they change nothing. Outside ``window`` it shows no call but
+    still stands in place of its schedule (see
+    :meth:`TransitFeedHandle._detoured_runs`); it carries no update of its
+    own, the runs TripUpdates address being built up front.
+    """
+    calls = _modified_calls(instance, modifications, rt_stops, stops_by_id)
+    if calls == instance.calls:
+        return None
+    return _detoured_run(
+        instance,
+        calls if _run_reaches(calls, window) else [],
+        TripUpdateEntry(stop_updates=(), delay_seconds=None, vehicle_id=None),
+    )
+
+
+@dataclass(frozen=True)
+class _Stretch:
+    """Starts of one repeating detour whose runs it rebuilds alike.
+
+    The runs starting ``lo`` .. ``hi`` (inclusive) exist, and keep the same
+    calls timed: a repetition is its template moved by its start, and only
+    a time moved before its day starts goes untimed. Within ``safe`` --
+    starts whose every time, moved by as much as the detour moves any, has
+    an instant -- each run is the ``representative``'s rebuild moved by the
+    difference in start: ``shown`` holds each call that shows, as (stop,
+    departure in seconds after its day's start plus the start); empty when
+    the detour changes nothing, or when no start in ``safe`` is left to it
+    (all handled elsewhere). Outside ``safe``, at the ends of datetime,
+    each run is rebuilt on its own, its times between ``reach`` seconds
+    (least, most) after its day's start plus the start.
+    """
+
+    lo: int
+    hi: int
+    safe: tuple[int, int] | None
+    representative: int | None
+    shown: tuple[tuple[str, int], ...]
+    reach: tuple[int, int]
+
+    def edges(self) -> list[tuple[int, int]]:
+        """Return the start ranges outside ``safe``, each rebuilt run by run."""
+        if self.safe is None:
+            return [(self.lo, self.hi)]
+        return [
+            edge
+            for edge in ((self.lo, self.safe[0] - 1), (self.safe[1] + 1, self.hi))
+            if edge[0] <= edge[1]
+        ]
+
+
+@dataclass
+class _Repeating:
+    """A frequency trip all of whose repetitions detours select, on one day.
+
+    Every run of ``source`` on ``service_date`` is rebuilt by
+    ``modifications`` -- those of the entities naming the trip and day
+    with no start_times -- except the ``exceptions``: the runs a detour
+    names by start (rebuilt with its own modifications too), those
+    TripUpdates address (predicted), and those realtime removes or
+    replaces. Those are built one by one; the rest only as a query reaches
+    them, and never all at once: how often a trip repeats bounds no
+    query's work.
+    """
+
+    template: FrequencyTemplate
+    source: str
+    service_date: date
+    day_start: datetime
+    modifications: tuple[Modification, ...]
+    exceptions: frozenset[int]
+    stretches: list[_Stretch] | None = None
+
+    @property
+    def margin(self) -> int:
+        """Return the most seconds the detour moves any time, either way.
+
+        A replacement stop is placed ``travel_time_to_stop`` from a call of
+        the schedule, and every propagated delay may move it and any call
+        after it: no time moves further than the largest travel time plus
+        every delay.
+        """
+        travel = max(
+            (
+                abs(replacement.travel_time_to_stop)
+                for modification in self.modifications
+                for replacement in modification.replacements
+                if replacement.travel_time_to_stop is not None
+            ),
+            default=0,
+        )
+        return travel + sum(
+            abs(modification.propagated_delay_seconds or 0)
+            for modification in self.modifications
+        )
+
+    def key(self, start: int) -> TripUpdateKey:
+        """Return the matched realtime key of the run at ``start``."""
+        return (self.source, self.service_date, start)
+
+    def lazy_starts(self, ranges: Iterable[tuple[int, int]]) -> set[int]:
+        """Return the starts in ``ranges`` this detour rebuilds lazily."""
+        repetitions = self.template.repetitions
+        return {
+            start
+            for lo, hi in ranges
+            if lo <= hi
+            for start, _row in repetitions.starts(lo, hi)
+        } - self.exceptions
+
+    def first_lazy(self, lo: int, hi: int) -> int | None:
+        """Return the first start in ``[lo, hi]`` no other path handles."""
+        repetitions = self.template.repetitions
+        start = repetitions.earliest_from(lo)
+        while start is not None and start <= hi and start in self.exceptions:
+            start = repetitions.earliest_from(start + 1)
+        return start if start is not None and start <= hi else None
+
+    def latest_in(self, lo: int, hi: int) -> int | None:
+        """Return the last start in ``[lo, hi]``, if any."""
+        start = self.template.repetitions.latest_by(hi)
+        return start if start is not None and start >= lo else None
+
+    def bounds(self) -> list[tuple[int, int, int, int, int]]:
+        """Return each stretch's starts: (lo, hi, safe lo, safe hi, least time).
+
+        A start moves the template by ``start - anchor``, leaving untimed
+        each time it would move before the day starts: so which template
+        times stay timed changes only where a start crosses ``anchor -
+        time``, and the run's earliest time is then the least kept, its
+        latest always the template's latest. A run exists where both have
+        instants; it is ``safe`` where both still do moved by
+        :attr:`margin`.
+        """
+        # A repeating trip has a start and a timed call: the build keeps
+        # neither a frequencies.txt row with no start nor a template with no
+        # anchor.
+        repetitions = self.template.repetitions
+        times = self.template.times
+        last = repetitions.latest_by(None)
+        assert last is not None
+        first = min(row.start for row in repetitions.rows)
+        anchor = repetitions.anchor
+        least_instant = -((self.day_start - _FIRST_INSTANT) // _SECOND)
+        most_instant = (_LAST_INSTANT - self.day_start) // _SECOND
+        latest = times[-1]
+        margin = self.margin
+        found: list[tuple[int, int, int, int, int]] = []
+        below: int | None = None  # the stretch before's least start, less one
+        for least in times:
+            lo = max(first, anchor - least, anchor + least_instant - least)
+            hi = min(last, anchor + most_instant - latest)
+            if below is not None:
+                hi = min(hi, below)
+            below = anchor - least - 1
+            if lo > hi or self.latest_in(lo, hi) is None:
+                continue
+            found.append(
+                (
+                    lo,
+                    hi,
+                    max(lo, anchor + least_instant - least + margin),
+                    min(hi, anchor + most_instant - latest - margin),
+                    least,
+                )
+            )
+        return found
+
+
+@dataclass
+class _Detours:
+    """Every run realtime's detours rebuild, a repeating trip's by window.
+
+    ``eager`` are the runs built whole up front (see
+    :meth:`TransitFeedHandle._detoured_runs`); the repetitions each of
+    ``repeating`` covers are rebuilt as a query reaches them -- a call of
+    theirs in a slice of its window (:meth:`cover`), or a scheduled row of
+    theirs it read, which a detour must hide -- each exactly as if built up
+    front, so no answer depends on when it was. ``updates.realtime_trips``
+    stays the one list every merge reads: ``prefix`` (the other
+    realtime-only trips), every detoured run built so far in run order
+    (day, then trip id, as up front), then ``copies``.
+    """
+
+    updates: TripUpdates
+    prefix: list[RealtimeTrip]
+    eager: list[RealtimeTrip]
+    copies: list[RealtimeTrip]
+    repeating: dict[tuple[str, date], _Repeating]
+    rt_stops: Mapping[str, Stop]
+    stops_by_id: Mapping[str, Stop]
+    window: tuple[datetime, datetime | None] | None
+    read: Callable[..., Awaitable[Any]]
+    index: StaticIndex
+    built: dict[TripUpdateKey, RealtimeTrip | None] = field(default_factory=dict)
+
+    def publish(self) -> None:
+        """Set ``updates.realtime_trips``: prefix, detoured runs, copies."""
+        detoured = [
+            *self.eager,
+            *(trip for trip in self.built.values() if trip is not None),
+        ]
+        detoured.sort(key=lambda trip: (trip.start_date or date.min, trip.trip_id))
+        self.updates.realtime_trips = [*self.prefix, *detoured, *self.copies]
+
+    async def _instances(
+        self, keys: Iterable[TripUpdateKey]
+    ) -> dict[TripUpdateKey, TripInstanceCalls]:
+        """Read the scheduled runs of these repetitions, by key."""
+        instances = await self.read(
+            self.index.instance_trip_calls,
+            sorted(
+                {
+                    (repetition_trip_id(source, start), day)
+                    for source, day, start in keys
+                    if start is not None
+                }
+            ),
+        )
+        return {
+            (instance.source_trip_id, instance.service_date, instance.start_secs): (
+                instance
+            )
+            for instance in instances
+        }
+
+    async def _stretches(self, entry: _Repeating) -> list[_Stretch]:
+        """Return ``entry``'s stretches, each representative rebuilt once."""
+        if entry.stretches is not None:
+            return entry.stretches
+        bounds = entry.bounds()
+        picks = [
+            entry.first_lazy(safe_lo, safe_hi) if safe_lo <= safe_hi else None
+            for _lo, _hi, safe_lo, safe_hi, _least in bounds
+        ]
+        instances = await self._instances(
+            entry.key(pick) for pick in picks if pick is not None
+        )
+        anchor = entry.template.repetitions.anchor
+        latest = entry.template.times[-1]
+        margin = entry.margin
+        no_update = TripUpdateEntry(
+            stop_updates=(), delay_seconds=None, vehicle_id=None
+        )
+        stretches: list[_Stretch] = []
+        for (lo, hi, safe_lo, safe_hi, least), pick in zip(bounds, picks, strict=True):
+            safe = (safe_lo, safe_hi) if safe_lo <= safe_hi else None
+            shown: tuple[tuple[str, int], ...] = ()
+            instance = None if pick is None else instances.get(entry.key(pick))
+            if pick is None or instance is None:
+                safe = None  # no run to read it from: rebuilt run by run
+            else:
+                calls = _modified_calls(
+                    instance, entry.modifications, self.rt_stops, self.stops_by_id
+                )
+                if calls != instance.calls:
+                    shown = tuple(
+                        (
+                            call.stop_id,
+                            (call.scheduled_departure - entry.day_start) // _SECOND
+                            - pick,
+                        )
+                        for call in _run_calls(no_update, instance.calls, calls)
+                        if call.scheduled_departure is not None
+                    )
+            stretches.append(
+                _Stretch(
+                    lo=lo,
+                    hi=hi,
+                    safe=safe,
+                    representative=pick if safe is not None else None,
+                    shown=shown,
+                    reach=(least - anchor - margin, latest - anchor + margin),
+                )
+            )
+        entry.stretches = stretches
+        return stretches
+
+    def _rebuilt(
+        self, entry: _Repeating, instance: TripInstanceCalls
+    ) -> RealtimeTrip | None:
+        return _rebuilt_run(
+            instance,
+            entry.modifications,
+            rt_stops=self.rt_stops,
+            stops_by_id=self.stops_by_id,
+            window=self.window,
+        )
+
+    async def _build(self, todo: Mapping[TripUpdateKey, _Repeating]) -> None:
+        """Rebuild these runs, each once, and publish them."""
+        todo = {key: entry for key, entry in todo.items() if key not in self.built}
+        if not todo:
+            return
+        instances = await self._instances(todo)
+        for key, entry in todo.items():
+            instance = instances.get(key)
+            # A start with no run that day (its time has no instant): none.
+            self.built[key] = (
+                None if instance is None else self._rebuilt(entry, instance)
+            )
+        self.publish()
+
+    async def cover(
+        self,
+        lo: datetime,
+        hi: datetime,
+        stops: Collection[str],
+        runs: Iterable[tuple[str, date, int | None]] = (),
+    ) -> None:
+        """Rebuild every run a slice of a query's window may show or hide.
+
+        Those with a call at ``stops`` departing in ``[lo, hi]`` -- each a
+        row there, at its scheduled time, which no update moves -- and the
+        runs of the scheduled rows ``runs`` names (trip, day, start), which
+        a detour hides wherever it moves the run. Each is rebuilt once,
+        whatever slices ask for it again.
+        """
+        if not self.repeating:
+            return
+        todo: dict[TripUpdateKey, _Repeating] = {}
+        for source, day, start in runs:
+            entry = self.repeating.get((source, day))
+            if (
+                entry is not None
+                and start is not None
+                and start not in entry.exceptions
+            ):
+                todo[entry.key(start)] = entry
+        wanted = set(stops)
+        for entry in self.repeating.values():
+            for start in await self._starts_showing(entry, lo, hi, wanted):
+                todo[entry.key(start)] = entry
+        await self._build(todo)
+
+    async def _starts_showing(
+        self, entry: _Repeating, lo: datetime, hi: datetime, stops: Collection[str]
+    ) -> set[int]:
+        """Return the lazy starts whose run may show a call at ``stops`` in [lo, hi].
+
+        Exact within a stretch's ``safe`` starts (a call departs at its
+        offset after the start); outside it, every start whose run's times
+        can reach the slice at all.
+        """
+        least = -((entry.day_start - lo) // _SECOND)
+        most = (hi - entry.day_start) // _SECOND
+        ranges: list[tuple[int, int]] = []
+        for stretch in await self._stretches(entry):
+            if stretch.safe is not None:
+                safe_lo, safe_hi = stretch.safe
+                ranges.extend(
+                    (max(least - offset, safe_lo), min(most - offset, safe_hi))
+                    for stop_id, offset in stretch.shown
+                    if stop_id in stops
+                )
+            first, last = stretch.reach
+            ranges.extend(
+                (max(least - last, edge_lo), min(most - first, edge_hi))
+                for edge_lo, edge_hi in stretch.edges()
+            )
+        return entry.lazy_starts(ranges)
+
+    async def ceiling(self, stops: Collection[str]) -> datetime | None:
+        """Return the latest a lazily rebuilt run's call at ``stops`` can depart.
+
+        None when none can. The bound a query's scan reads to, as the
+        schedule's ceiling is (see :func:`_horizons`): a stop only a detour
+        serves has no scheduled ceiling at all.
+        """
+        latest: datetime | None = None
+        for entry in self.repeating.values():
+            most_instant = (_LAST_INSTANT - entry.day_start) // _SECOND
+            for stretch in await self._stretches(entry):
+                candidates: list[int] = []
+                if stretch.safe is not None:
+                    last = entry.latest_in(*stretch.safe)
+                    if last is not None:
+                        candidates.extend(
+                            last + offset
+                            for stop_id, offset in stretch.shown
+                            if stop_id in stops
+                        )
+                for edge_lo, edge_hi in stretch.edges():
+                    last = entry.latest_in(edge_lo, edge_hi)
+                    if last is not None:
+                        candidates.append(last + stretch.reach[1])
+                if candidates:
+                    when = entry.day_start + timedelta(
+                        seconds=min(max(candidates), most_instant)
+                    )
+                    latest = when if latest is None else max(latest, when)
+        return latest
+
+    async def every_run(self) -> list[RealtimeTrip]:
+        """Return a run standing for each set of calls a lazy run shows.
+
+        Each stretch's ``representative`` for its safe starts, which all
+        show calls at the same stops, and every start outside them rebuilt
+        on its own -- for a question about where detoured runs call at all,
+        not when (see :meth:`TransitFeedHandle.get_board_alerts`).
+        """
+        runs: list[RealtimeTrip] = []
+        for entry in self.repeating.values():
+            edges: list[tuple[int, int]] = []
+            picks: list[int] = []
+            for stretch in await self._stretches(entry):
+                if stretch.representative is not None and stretch.shown:
+                    picks.append(stretch.representative)
+                edges.extend(stretch.edges())
+            keys = [entry.key(start) for start in (*picks, *entry.lazy_starts(edges))]
+            instances = await self._instances(keys)
+            runs.extend(
+                trip
+                for key in keys
+                if (instance := instances.get(key)) is not None
+                and (trip := self._rebuilt(entry, instance)) is not None
+            )
+        return runs
 
 
 def _wheelchair(
@@ -2405,6 +2887,13 @@ def _past_ceiling(ceiling: datetime | None, horizon: datetime) -> bool:
     return ceiling is None or horizon >= ceiling
 
 
+def _later(first: datetime | None, second: datetime | None) -> datetime | None:
+    """Return the later of two ceilings, None (never) only when both are."""
+    if first is None or second is None:
+        return first or second
+    return max(first, second)
+
+
 def _pushdown(
     queries: Sequence[ArrivalsQuery],
 ) -> tuple[list[str], list[str] | None, list[str] | None]:
@@ -2460,7 +2949,8 @@ def _board_settles(
     may hold more. Every row realtime can move was read in full before the
     scan began (see :meth:`TransitFeedHandle.get_arrivals`),
     so a wider horizon only adds rows realtime leaves at their scheduled
-    time, after ``horizon``. Such a row changes the board only if the
+    time, after ``horizon`` -- a detoured run rebuilt as the scan reaches
+    it among them (see :class:`_Detours`). Such a row changes the board only if the
     board has room for it (an unlimited board always has, so only its
     ceiling ends it) or the board's last row is itself after ``horizon``.
     """
@@ -4140,14 +4630,15 @@ class TransitFeedHandle:
         *,
         wanted_stops: Collection[str] | None,
         window: tuple[datetime, datetime | None] | None,
-    ) -> tuple[dict[str, Stop], TripUpdates, _Vehicles]:
+    ) -> tuple[dict[str, Stop], TripUpdates, _Vehicles, _Detours]:
         """Read realtime as every query does: its stops, matched runs and vehicles.
 
         The stops TripUpdates define (inheriting what they leave unset, see
         :func:`_inherited_rt_stops`) and their TripModifications' detours,
         then :meth:`_matched_realtime` over the handle's snapshot. One
         path for boards, journeys and a board's alerts, so they agree.
-        Caller holds the reader guard.
+        Caller holds the reader guard, and covers with the detours each
+        slice of the window it reads (see :class:`_Detours`).
         """
         rt_stops: dict[str, Stop] = {}
         modifications: list[TripModifications] = []
@@ -4158,7 +4649,7 @@ class TransitFeedHandle:
         rt_stops = _inherited_rt_stops(
             rt_stops, snapshot.stops_by_id, self._index.timezone_name
         )
-        updates, vehicles = await self._matched_realtime(
+        updates, vehicles, detours = await self._matched_realtime(
             tu_messages,
             vp_messages,
             start,
@@ -4169,7 +4660,7 @@ class TransitFeedHandle:
             wanted_stops=wanted_stops,
             window=window,
         )
-        return rt_stops, updates, vehicles
+        return rt_stops, updates, vehicles, detours
 
     async def _matched_realtime(
         self,
@@ -4183,7 +4674,7 @@ class TransitFeedHandle:
         rt_stops: Mapping[str, Stop] | None = None,
         wanted_stops: Collection[str] | None = None,
         window: tuple[datetime, datetime | None] | None = None,
-    ) -> tuple[TripUpdates, _Vehicles]:
+    ) -> tuple[TripUpdates, _Vehicles, _Detours]:
         """Match every realtime trip reference to the dated run it names.
 
         A TripUpdate without a trip_id is resolved by route, direction,
@@ -4398,18 +4889,50 @@ class TransitFeedHandle:
             if not trip.replaces or trip.replaces in runs
         ]
         updates.realtime_trips.extend(slot_runs)
-        updates.realtime_trips.extend(
-            await self._detoured_runs(
-                updates,
-                modifications,
-                rt_stops=realtime_stops,
-                stops_by_id=stops_by_id,
-                wanted_stops=wanted_stops,
-                window=window,
+        detours = await self._detours(
+            updates,
+            modifications,
+            rt_stops=realtime_stops,
+            stops_by_id=stops_by_id,
+            wanted_stops=wanted_stops,
+            window=window,
+        )
+        positions = [vehicle for vehicles, _ in vp_feeds for vehicle in vehicles]
+        scheduled_trip_ids = set(
+            await self._index_read(
+                self._index.trip_summaries,
+                sorted({vehicle.trip_id for vehicle in positions if vehicle.trip_id}),
             )
+        )
+        return updates, _vehicle_index(claims, positions, scheduled_trip_ids), detours
+
+    async def _detours(
+        self,
+        updates: TripUpdates,
+        modifications: Sequence[TripModifications],
+        *,
+        rt_stops: Mapping[str, Stop],
+        stops_by_id: Mapping[str, Stop],
+        wanted_stops: Collection[str] | None,
+        window: tuple[datetime, datetime | None] | None,
+    ) -> _Detours:
+        """Add the detoured runs and DUPLICATED copies to ``updates``.
+
+        The runs built up front (see :meth:`_detoured_runs`) and every
+        copy now; a repeating trip's runs as each query reaches them (see
+        :class:`_Detours`). Caller holds the reader guard.
+        """
+        eager, repeating = await self._detoured_runs(
+            updates,
+            modifications,
+            rt_stops=rt_stops,
+            stops_by_id=stops_by_id,
+            wanted_stops=wanted_stops,
+            window=window,
         )
         # A DUPLICATED copy is its original's calls, moved to the copy's
         # start and day, with its StopTimeUpdates resolved against them.
+        copies: list[RealtimeTrip] = []
         for record in updates.duplicates:
             assert record.copy_start_date is not None
             assert record.copy_start_secs is not None
@@ -4421,15 +4944,23 @@ class TransitFeedHandle:
                 record.copy_start_secs,
             )
             if run is not None:
-                updates.realtime_trips.append(_copy(record, run))
-        positions = [vehicle for vehicles, _ in vp_feeds for vehicle in vehicles]
-        scheduled_trip_ids = set(
-            await self._index_read(
-                self._index.trip_summaries,
-                sorted({vehicle.trip_id for vehicle in positions if vehicle.trip_id}),
-            )
+                copies.append(_copy(record, run))
+        detours = _Detours(
+            updates=updates,
+            prefix=list(updates.realtime_trips),
+            eager=eager,
+            copies=copies,
+            repeating={
+                (entry.source, entry.service_date): entry for entry in repeating
+            },
+            rt_stops=rt_stops,
+            stops_by_id=stops_by_id,
+            window=window,
+            read=self._index_read,
+            index=self._index,
         )
-        return updates, _vehicle_index(claims, positions, scheduled_trip_ids)
+        detours.publish()
+        return detours
 
     async def _dated_references(
         self,
@@ -4707,7 +5238,7 @@ class TransitFeedHandle:
         async with self._guard.reader():
             stops_by_id = self._snapshot.stops_by_id
             routes_by_id = self._snapshot.routes_by_id
-            rt_stops, updates, vehicles = await self._realtime_overlay(
+            rt_stops, updates, vehicles, detours = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
@@ -4737,13 +5268,17 @@ class TransitFeedHandle:
                 if dep.departure >= start - grace
                 and (end is None or dep.departure <= end)
             ]
-            # Per query, the last instant a matching scheduled departure can
-            # occur (None: never) bounds how far the scan reads.
+            # Per query, the last instant a matching departure can occur
+            # (None: never) bounds how far the scan reads: a scheduled one,
+            # or one of a run a detour rebuilds as the scan reaches it.
             ceilings = [
                 None
                 if _matches_nothing(q)
-                else await self._index_read(
-                    self._index.departures_ceiling, *_filters(q)
+                else _later(
+                    await self._index_read(
+                        self._index.departures_ceiling, *_filters(q)
+                    ),
+                    await detours.ceiling(set(q.stop_ids)),
                 )
                 for q in queries
             ]
@@ -4759,7 +5294,7 @@ class TransitFeedHandle:
                 # Read only the new slice, only for boards still filling.
                 stops, routes, headsigns = _pushdown([queries[i] for i in pending])
                 if horizon >= read_from:
-                    for dep in await self._index_read(
+                    fresh = await self._index_read(
                         self._index.upcoming_departures,
                         stops,
                         routes,
@@ -4767,8 +5302,20 @@ class TransitFeedHandle:
                         horizon - read_from,
                         None,
                         headsigns=headsigns,
-                    ):
+                    )
+                    for dep in fresh:
                         scheduled.setdefault(_departure_key(dep), dep)
+                    # The detoured runs this slice shows, or whose
+                    # scheduled rows it read: rebuilt now, if not yet.
+                    await detours.cover(
+                        read_from,
+                        horizon,
+                        stops,
+                        (
+                            (dep.source_trip_id, dep.service_date, dep.start_secs)
+                            for dep in fresh
+                        ),
+                    )
                 read_from = horizon
                 arrivals = await self._merged_arrivals(
                     # Canonical order (run, then stop sequence): rows the
@@ -5083,7 +5630,7 @@ class TransitFeedHandle:
         async with self._guard.reader():
             routes_by_id = self._snapshot.routes_by_id
             stops_by_id = self._snapshot.stops_by_id
-            rt_stops, updates, vehicles = await self._realtime_overlay(
+            rt_stops, updates, vehicles, detours = await self._realtime_overlay(
                 tu_messages,
                 vehicle_messages,
                 start,
@@ -5120,6 +5667,7 @@ class TransitFeedHandle:
                         grace=grace,
                         addressed=addressed,
                         updates=updates,
+                        detours=detours,
                         stops_by_id=stops_by_id,
                         rt_stops=rt_stops,
                         routes_by_id=routes_by_id,
@@ -5147,6 +5695,7 @@ class TransitFeedHandle:
         grace: timedelta,
         addressed: list[_TripInstance],
         updates: TripUpdates,
+        detours: _Detours,
         stops_by_id: Mapping[str, Stop],
         rt_stops: Mapping[str, Stop],
         routes_by_id: Mapping[str, Route],
@@ -5164,11 +5713,15 @@ class TransitFeedHandle:
         :func:`_pair_cut`).
         """
         rows: list[UpcomingTrip] = []
-        # The last origin departure any scheduled journey between the pair
-        # can have; None means none can ever occur, leaving one pass for
-        # journeys on realtime-only trips.
-        ceiling = await self._index_read(
-            self._index.journeys_ceiling, origin_stop_id, destination_stop_id
+        # The last origin departure any journey between the pair can have
+        # -- scheduled, or on a run a detour rebuilds as the scan reaches
+        # it; None means none can ever occur, leaving one pass for journeys
+        # on the other realtime-only trips.
+        ceiling = _later(
+            await self._index_read(
+                self._index.journeys_ceiling, origin_stop_id, destination_stop_id
+            ),
+            await detours.ceiling({origin_stop_id}),
         )
         scheduled: dict[_RowKey, ScheduledTrip] = {
             _journey_key(trip): trip
@@ -5185,15 +5738,27 @@ class TransitFeedHandle:
         for horizon, final in _horizons(start, end, ceiling):
             # Read only the new slice of origin departures.
             if horizon >= read_from:
-                for trip in await self._index_read(
+                fresh = await self._index_read(
                     self._index.upcoming_trips,
                     origin_stop_id,
                     destination_stop_id,
                     read_from,
                     horizon - read_from,
                     None,
-                ):
+                )
+                for trip in fresh:
                     scheduled.setdefault(_journey_key(trip), trip)
+                # As in get_arrivals: the detoured runs boarding in this
+                # slice, or whose scheduled journeys it read.
+                await detours.cover(
+                    read_from,
+                    horizon,
+                    {origin_stop_id},
+                    (
+                        (trip.source_trip_id, trip.service_date, trip.start_secs)
+                        for trip in fresh
+                    ),
+                )
             read_from = horizon
             rows = _pair_cut(
                 await self._merged_trips(
@@ -5520,7 +6085,7 @@ class TransitFeedHandle:
         stops_by_id: Mapping[str, Stop],
         wanted_stops: Collection[str] | None,
         window: tuple[datetime, datetime | None] | None,
-    ) -> list[RealtimeTrip]:
+    ) -> tuple[list[RealtimeTrip], list[_Repeating]]:
         """Rebuild every scheduled run its detours select, whole.
 
         The runs are exactly the ones the entities name (see
@@ -5535,13 +6100,20 @@ class TransitFeedHandle:
         ``window``, a rebuilt run with no scheduled time in it
         (:func:`_run_reaches`) shows no call -- but it still stands in
         place of its schedule, so a call the detour removed never shows
-        either, wherever the window ends. Each trip is rebuilt once per set of
-        modifications and moved to every day it runs (GTFS times are
-        offsets from the day's start, and a detour only adds offsets).
-        Caller holds the reader guard.
+        either, wherever the window ends.
+
+        Returned are the runs built here: a plain trip's on every day an
+        entity names, each rebuilt once and moved to every day it runs
+        (GTFS times are offsets from the day's start, and a detour only
+        adds offsets), and a frequency trip's repetitions one by one where
+        an entity names them by start or TripUpdates address them. Every
+        other repetition of a frequency trip an entity names with no
+        start_times -- however many -- is left to a :class:`_Repeating`
+        per trip and day, rebuilt only as a query reaches it (see
+        :class:`_Detours`). Caller holds the reader guard.
         """
         if not modifications:
-            return []
+            return [], []
         removed = (
             updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
         )
@@ -5561,20 +6133,20 @@ class TransitFeedHandle:
                 for source_id in mod.trip_ids
             }
             source_ids = sorted(relevant)
-        concrete = await self._index_read(self._index.concrete_trip_ids, source_ids)
+        frequency = await self._index_read(self._index.frequency_templates, source_ids)
         plain_starts = await self._index_read(self._index.plain_trip_starts, source_ids)
-        days = await self._index_read(
-            self._index.run_days,
-            sorted(
-                {
-                    (trip_id, service_date)
-                    for mod in modifications
-                    for source_id in mod.trip_ids
-                    for trip_id in concrete.get(source_id, ())
-                    for service_date in mod.service_dates
-                }
-            ),
+        named, every, listed = _detour_selection(
+            modifications, frequency, set(source_ids)
         )
+        # A repetition TripUpdates address carries its predictions onto its
+        # rebuild: built here too.
+        addressed: dict[TripUpdateKey, tuple[str, date]] = {
+            key: (repetition_trip_id(key[0], key[2]), key[1])
+            for key in updates.trips
+            if key[1] is not None and key[2] is not None and (key[0], key[1]) in every
+        }
+        named.update(addressed.values())
+        days = await self._index_read(self._index.run_days, sorted(named))
         first_day: dict[str, date] = {}
         for trip_id, service_date, _ in days:
             first_day.setdefault(trip_id, service_date)
@@ -5592,9 +6164,7 @@ class TransitFeedHandle:
         for trip_id, service_date, day_start in days:
             template = templates.get(trip_id)
             if template is None:
-                # No calls (a frequency template's own trips row): no run
-                # a detour could rebuild.
-                continue
+                continue  # no calls: no run a detour could rebuild
             source = template.source_trip_id
             key = _run_key((source, template.start_secs), service_date)
             applicable = _applicable(
@@ -5627,7 +6197,25 @@ class TransitFeedHandle:
                 calls=_shifted_calls(template.calls, shift),
             )
             trips.append(_detoured_run(run, today, updates.trips.pop(key, no_update)))
-        return trips
+        # The repetitions built one by one, or not at all.
+        handled = listed
+        for trip, day, start in (*removed, *addressed):
+            if start is not None and day is not None:
+                handled.setdefault((trip, day), set()).add(start)
+        repeating = [
+            _Repeating(
+                template=frequency[source],
+                source=source,
+                service_date=service_date,
+                day_start=day_start,
+                modifications=tuple(every[source, service_date]),
+                exceptions=frozenset(handled.get((source, service_date), ())),
+            )
+            for source, service_date, day_start in await self._index_read(
+                self._index.run_days, sorted(every)
+            )
+        ]
+        return trips, repeating
 
     async def get_scheduled_departures(
         self,
@@ -5927,18 +6515,21 @@ class TransitFeedHandle:
                         for stop_id in stop_ids or ()
                     }
                 )
-                rt_stops, updates, _vehicles = await self._realtime_overlay(
+                rt_stops, updates, _vehicles, detours = await self._realtime_overlay(
                     tu_messages,
                     (),
                     datetime.now(UTC),
                     wanted_stops=every_stop,
                     window=None,
                 )
+                # Where every detoured run calls: a repeating trip's runs
+                # each stood for by one with the same calls.
+                detoured = [*updates.realtime_trips, *await detours.every_run()]
                 for (stop_ids, route_ids), calls in zip(
                     boards, board_calls, strict=True
                 ):
                     wanted = None if stop_ids is None else set(stop_ids)
-                    for trip in updates.realtime_trips:
+                    for trip in detoured:
                         if route_ids is not None and trip.route_id not in route_ids:
                             continue
                         calls.update(

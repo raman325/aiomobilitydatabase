@@ -394,10 +394,15 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   only where the trip calls there once, so on a loop it names none and
   the modification is not applied. A call with no scheduled time (an
   untimed stop between timepoints) is never a row, predicted or not, on
-  a rebuilt run as on any other. A rebuilt run outside a query's window
+  a rebuilt run as on any other -- nor is one whose departure the detour
+  moves past the end of datetime. A rebuilt run outside a query's window
   still replaces its schedule there: the calls its detour removed don't
-  come back. Rebuilt journeys, like every realtime-only trip's, are
-  neither `is_first` nor `is_last`.
+  come back. An entity naming a frequency trip without `start_times`
+  detours every repetition on its days, however many: a query rebuilds
+  only those calling in the slices of its window it reads, and those
+  whose scheduled rows it read, so its work grows with its window and
+  the rows reaching it, as without the detour. Rebuilt journeys, like
+  every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
   window rules, no realtime and no grace. Every board orders its rows by

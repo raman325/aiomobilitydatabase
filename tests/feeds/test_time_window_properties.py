@@ -205,11 +205,12 @@ async def _uncapped[T](
         stops_by_id: Any,
         wanted_stops: Any,
         window: Any,
-    ) -> list[Any]:
+    ) -> tuple[list[Any], list[Any]]:
         # Every named run, rebuilt on its own day: no relevance filter, no
-        # template, no shifting.
+        # template, no shifting -- and every repetition of a trip a detour
+        # names with no start, all up front: nothing left to rebuild lazily.
         if not modifications:
-            return []
+            return [], []
         removed = (
             updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
         )
@@ -254,7 +255,7 @@ async def _uncapped[T](
                     instance, calls, updates.trips.pop(run, no_update)
                 )
             )
-        return trips
+        return trips, []
 
     handle._addressed_runs = nothing_up_front  # type: ignore[method-assign]
     handle._detoured_runs = naive_detours  # type: ignore[method-assign]
