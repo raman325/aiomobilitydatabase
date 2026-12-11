@@ -14,6 +14,7 @@ from aiomobilitydatabase.feeds.exceptions import FeedParseError
 from aiomobilitydatabase.feeds.static_index import (
     StaticIndex,
     _FrequencyRow,
+    _less,
     _Repetitions,
 )
 
@@ -296,3 +297,28 @@ def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:
     index.close()
     assert [departure.departure for departure in departures] == [now]
     assert elapsed < 5
+
+
+_RANGE = st.tuples(st.integers(-3, 25), st.integers(-3, 25))
+
+
+@given(
+    st.integers(0, 20), st.none() | st.integers(-2, 22), st.lists(_RANGE, max_size=4)
+)
+def test_a_range_less_skipped_ranges_is_what_is_left(
+    first: int, last: int | None, skip: list[tuple[int, int]]
+) -> None:
+    """The parts left are apart, ascending, and hold exactly the seconds of
+    the range no skipped range holds -- a skipped range ending before it
+    starts holding none."""
+    parts = _less(first, last, skip)
+    top = 30 if last is None else last
+    held = [
+        secs for lo, hi in parts for secs in range(lo, (top if hi is None else hi) + 1)
+    ]
+    assert held == sorted(set(held))
+    assert held == [
+        secs
+        for secs in range(first, top + 1)
+        if not any(lo <= secs <= hi for lo, hi in skip)
+    ]

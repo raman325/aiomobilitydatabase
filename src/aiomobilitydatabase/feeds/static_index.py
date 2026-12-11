@@ -1557,11 +1557,12 @@ def _less(
 ) -> list[tuple[int, int | None]]:
     """Return ``[first, last]`` (``last`` None: unbounded) less ``skip``.
 
-    The parts left, ascending; ``skip`` holds inclusive ranges, in any
-    order, overlapping or not.
+    The parts left, ascending and apart; ``skip`` holds inclusive ranges,
+    in any order, overlapping or not, one whose start is past its end
+    holding nothing.
     """
     parts: list[tuple[int, int | None]] = []
-    for skip_lo, skip_hi in sorted(skip):
+    for skip_lo, skip_hi in sorted(part for part in skip if part[0] <= part[1]):
         if last is not None and first > last:
             break
         if skip_hi < first:
