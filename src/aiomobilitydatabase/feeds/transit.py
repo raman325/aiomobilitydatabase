@@ -4559,7 +4559,7 @@ class TransitFeedHandle:
         TripProperties' trip_id, start_date and start_time, is not shown.
 
         Frequency-based repetitions (synthetic ``{trip_id}#{start_secs}``
-        ids materialized from frequencies.txt) match RT via
+        ids repeating a frequencies.txt trip) match RT via
         ``TripDescriptor.start_time``: a prediction or cancellation whose
         (trip_id, start_time) equals a repetition's (template id, start)
         applies to exactly that repetition. The matching is deliberately

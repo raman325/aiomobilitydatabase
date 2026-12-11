@@ -996,10 +996,10 @@ def test_every_repetition_carries_the_templates_flex_calls_shifted(
     files, expected = feed
     with tempfile.TemporaryDirectory() as directory:
         index = _build(Path(directory), files)
-    stored = index._conn.execute(
-        "SELECT trip_id, stop_sequence, start_window_secs, end_window_secs "
-        "FROM flex_stop_times"
-    ).fetchall()
+    stored = [
+        (row.trip_id, row.stop_sequence, row.start_window_secs, row.end_window_secs)
+        for row in index.on_demand_rows(["Z"], [], [])
+    ]
     assert sorted(stored, key=repr) == expected
     index.close()
 

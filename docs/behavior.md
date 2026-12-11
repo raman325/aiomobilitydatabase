@@ -174,12 +174,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   vehicle id, else the single position naming its trip_id -- an id the
   schedule does not use -- whatever day it names (two such positions:
   none).
-- **frequencies.txt is materialized at build time**: headway-based trips
-  (common for metro/BRT) expand into concrete repetitions under synthetic
+- **frequencies.txt repeats a trip at query time**: headway-based trips
+  (common for metro/BRT) are stored as their rows, and each query makes
+  the repetitions its window reaches, under synthetic
   `{trip_id}#{start_secs}` ids, so every schedule query — arrivals,
-  origin→destination, routes-serving — sees them as ordinary trips. Each
-  repetition departs its first stop at its start, as `start_time` defines
-  it. Service with `exact_times` 0 (or empty) "does not follow a fixed
+  origin→destination, routes-serving — sees them as ordinary trips. A row
+  of any length builds at once (a cache grows with the feed's rows, not
+  its repetitions), and a query's work grows with its window and the rows
+  reaching it. Each repetition departs its first stop at its start, as
+  `start_time` defines it; where two of a trip's rows share a start, the
+  first listed row holds it. Service with `exact_times` 0 (or empty) "does not follow a fixed
   schedule", so its repetitions report `timepoint_exact=False`, and
   realtime names its runs by a `start_time` that "may be arbitrary": a run
   is the trip moved to that start (and detoured as any run of the trip

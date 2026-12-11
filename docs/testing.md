@@ -19,8 +19,10 @@ The suite combines example-based, property-based, and conformance testing:
     arithmetic against a naive oracle, calendar/calendar_dates service-id
     resolution, DST-transition handling) — this is where the original
     hardcoded `±1 day` scan-window bug was found;
-  - frequencies.txt materialization (arithmetic-progression oracles,
-    descriptor carry-through), GTFS-RT delay propagation (an independent
+  - frequencies.txt repetition (arithmetic-progression oracles,
+    descriptor carry-through, and a differential check: every query on a
+    random feed answers as the same feed with each repetition written out
+    as a plain trip), GTFS-RT delay propagation (an independent
     piecewise oracle over generated StopTimeUpdate sets, run against the pure
     resolver at volume), and `start_date`/`start_time` instance matching over
     windows containing two service-day instances of the same trip;

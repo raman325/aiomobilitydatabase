@@ -709,7 +709,7 @@ class UpcomingTrip:
     schedule, so a realtime-only trip is neither. A
     past-midnight departure (>24:00:00) is flagged relative to the
     service day it belongs to, not the clock day it happens on, and
-    frequency-materialized repetitions count as ordinary trips (the day's
+    frequencies.txt repetitions count as ordinary trips (the day's
     first repetition is the first departure).
 
     ``vehicle_id``/``vehicle`` identify the vehicle running this trip, as
