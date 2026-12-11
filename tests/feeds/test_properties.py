@@ -103,6 +103,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
+from tests.feeds.handles import closing_handles
 from tests.mock_server import MockApi
 
 # One-hour-DST zones, a no-DST zone, a half-hour-offset zone, and UTC.
@@ -3469,7 +3470,10 @@ def _run_arrivals_merge_scenario(
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
             boards: list[list[list[StopArrival]]] = []
             fetches: list[int] = []
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 for queries in batches:
                     before = _rt_fetch_count(api)
@@ -4491,7 +4495,10 @@ def _run_frequencies_rt_scenario(
                 body=msg.SerializeToString(),
                 content_type="application/octet-stream",
             )
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 # One query per stop: the 10-row limit is per query, and the
                 # property counts all 15 rows the window holds across the
@@ -4761,7 +4768,10 @@ def _run_propagation_scenario(
             body = msg.SerializeToString()
             for _ in range(1 + len(pairs)):  # one RT fetch per merging call
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 [arrivals] = await handle.get_arrivals(
                     [ArrivalsQuery(stop_ids, limit=150)], start=now, end=now + lookahead
@@ -5866,7 +5876,10 @@ def _run_multi_rt_scenario(
                     body=message.SerializeToString(),
                     content_type="application/octet-stream",
                 )
-            async with MobilityFeedsClient() as client:
+            async with (
+                MobilityFeedsClient() as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed_from_urls(
                     api.url("/static.zip"),
                     trip_updates_urls=[
@@ -6009,7 +6022,10 @@ def _run_route_filter_scenario(
             body = msg.SerializeToString()
             for _ in range(2):  # one RT fetch per get_arrivals call
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 [unfiltered] = await handle.get_arrivals(
                     [ArrivalsQuery(["S0", "S1", "S2"], limit=_UNLIMITED)],

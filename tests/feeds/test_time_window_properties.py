@@ -626,7 +626,10 @@ def _run[T](
                     return [message]
 
                 handle._fetch_entity_messages = fetch  # type: ignore[method-assign]
-            return await body(handle)
+            try:
+                return await body(handle)
+            finally:
+                handle.close()  # the index it holds now, a swapped-in one included
 
     try:
         return asyncio.run(scenario())

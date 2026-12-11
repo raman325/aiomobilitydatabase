@@ -42,6 +42,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
+from tests.feeds.handles import closing_handles
 from tests.feeds.test_static_build import damage_page
 from tests.mock_server import MockApi
 
@@ -66,7 +67,7 @@ def _current(discovery: dict[str, Any]) -> dict[str, Any]:
 @pytest.fixture
 async def direct_client() -> AsyncGenerator[MobilityFeedsClient, None]:
     """A TOKENLESS client: direct-URL mode needs no catalog credentials."""
-    async with MobilityFeedsClient() as client:
+    async with MobilityFeedsClient() as client, closing_handles(client):
         yield client
 
 
@@ -75,7 +76,10 @@ async def direct_client_cached(
     tmp_path: Path,
 ) -> AsyncGenerator[MobilityFeedsClient, None]:
     """A tokenless client with a static cache directory."""
-    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+    async with (
+        MobilityFeedsClient(cache_dir=str(tmp_path)) as client,
+        closing_handles(client),
+    ):
         yield client
 
 
