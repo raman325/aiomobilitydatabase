@@ -503,6 +503,35 @@ def test_a_detour_of_ten_billion_repetitions_costs_only_what_is_read() -> None:
     assert max(timings.values()) < 5, timings
 
 
+def test_a_board_three_thousand_years_on_reads_only_the_days_the_feed_runs(
+    monkeypatch: Any,
+) -> None:
+    """F's runs of 07-29 .. 07-31 2026 still call in year 5000. A board
+    there reads those three days -- the only ones the feed runs -- not
+    every day from 2026 to the window, of which none could run.
+    """
+    index = _build_index_from_files(_ENDLESS)
+    noon = datetime(5000, 7, 30, 12, tzinfo=UTC)
+    days: list[date] = []
+    original = index.active_service_ids
+
+    def counting(service_date: date) -> set[str]:
+        days.append(service_date)
+        return original(service_date)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        monkeypatch.setattr(index, "active_service_ids", counting)
+        [board] = await handle.get_scheduled_departures(
+            [ArrivalsQuery(["S1"], limit=3)], start=noon
+        )
+        assert sorted((r.service_date, r.scheduled_departure) for r in board) == [
+            (date(2026, 7, day), noon) for day in (29, 30, 31)
+        ]
+        assert len(days) < 100, len(days)
+
+    _run(index, body)
+
+
 def test_a_lazy_detour_rebuilds_only_the_runs_a_query_reaches(
     monkeypatch: Any,
 ) -> None:

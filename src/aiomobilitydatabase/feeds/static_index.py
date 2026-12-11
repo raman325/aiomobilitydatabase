@@ -4427,9 +4427,12 @@ class StaticIndex:
             spans.extend(
                 (secs, secs) for secs in range(low + skip * step, stop + 1, step)
             )
+        # No day after the feed's last runs: the walk ends there however far
+        # past it the window lies.
+        until = before if before <= last_day else last_day + timedelta(days=1)
         for low, high in spans:
             self._add_landing_days(
-                days, (window_start, window_end), (low, high), first, before
+                days, (window_start, window_end), (low, high), first, until
             )
         return days
 
