@@ -1003,10 +1003,7 @@ def test_first_departures_agree_with_trip_spans() -> None:
     try:
         spans = {
             trip: start
-            for trip, _service, repetition, start, _end in index._trip_spans(
-                ["A", "B", "C", "D"]
-            )
-            if repetition is None
+            for trip, _service, start, _end in index._trip_spans(["A", "B", "C", "D"])
         }
         assert index.plain_trip_starts(["A", "B", "C", "D", "F", "F#36000"]) == spans
         assert spans == {"A": 28800, "B": 30000, "C": 32460, "D": 34140}
@@ -1014,8 +1011,7 @@ def test_first_departures_agree_with_trip_spans() -> None:
             str(row)
             for row in index._conn.execute(
                 "EXPLAIN QUERY PLAN SELECT id, service_id FROM trips "
-                "WHERE route_id = ? AND direction_id = ? AND first_secs = ? "
-                "AND start_secs IS NULL AND source_trip_id = id",
+                "WHERE route_id = ? AND direction_id = ? AND first_secs = ?",
                 ("R", 0, 28800),
             )
         )

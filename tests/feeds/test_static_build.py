@@ -443,11 +443,51 @@ def test_structural_int_cell_fails_the_build(
         StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
 
 
+def _without_column(text: str, column: str) -> str:
+    rows = [line.split(",") for line in text.splitlines()]
+    at = rows[0].index(column)
+    return "".join(",".join(cells[:at] + cells[at + 1 :]) + "\n" for cells in rows)
+
+
+@pytest.mark.parametrize(
+    "day",
+    ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+)
+def test_a_calendar_missing_a_weekday_column_fails_the_build(
+    tmp_path: Path, day: str
+) -> None:
+    """GTFS requires all seven weekday columns of calendar.txt.
+
+    A missing one states nothing about that day: reading it as "no
+    service" would drop a whole weekday from the schedule without a word.
+    """
+    files = dict(_FILES)
+    files["calendar.txt"] = _without_column(_FILES["calendar.txt"], day)
+    zip_path = _zip_from_files(tmp_path, files, "weekday.zip")
+    with pytest.raises(FeedParseError, match=day):
+        StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+
+
+def test_an_empty_weekday_cell_means_no_service_that_day(tmp_path: Path) -> None:
+    """A present column's empty cell keeps its meaning: not that weekday."""
+    files = dict(_FILES)
+    files["calendar.txt"] = _with_cell(
+        _FILES["calendar.txt"], "WKDY,1,1,1,1,1,0,0,20260101,20271231", 1, ""
+    )
+    zip_path = _zip_from_files(tmp_path, files, "empty_weekday.zip")
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        assert "WKDY" not in index.active_service_ids(date(2026, 6, 15))  # Monday
+        assert "WKDY" in index.active_service_ids(date(2026, 6, 16))
+    finally:
+        index.close()
+
+
 @pytest.mark.parametrize("cell", _NON_ASCII_INT_CELLS)
 def test_non_ascii_headway_fails_the_build(tmp_path: Path, cell: str) -> None:
-    """headway_secs is structural too: it sets how many repetitions of the
-    template trip get materialized, so a corrupt cell must not be read as a
-    number by int()'s wider grammar.
+    """headway_secs is structural too: it sets when each repetition of the
+    template trip runs, so a corrupt cell must not be read as a number by
+    int()'s wider grammar.
     """
     files = dict(_FILES)
     files["frequencies.txt"] = (
@@ -670,13 +710,19 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_flex_stop_times_location",
         "ix_flex_stop_times_stop",
         "ix_flex_stop_times_trip",
+        "ix_frequencies_trip",
         "ix_stop_times_stop_departure",
         "ix_stop_times_trip_sequence",
+        "ix_template_flex_stop_times_group",
+        "ix_template_flex_stop_times_location",
+        "ix_template_flex_stop_times_stop",
+        "ix_template_flex_stop_times_trip",
+        "ix_template_stop_times_stop",
+        "ix_template_stop_times_trip",
         "ix_trips_route_start",
-        "ix_trips_source",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        14,
+        15,
         {
             "agencies": [
                 "email",
@@ -743,6 +789,15 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
                 "stop_sequence",
                 "trip_id",
             ],
+            "frequencies": [
+                "anchor_secs",
+                "end_secs",
+                "exact_times",
+                "headway_secs",
+                "row_order",
+                "start_secs",
+                "trip_id",
+            ],
             "location_group_stops": ["location_group_id", "stop_id"],
             "location_groups": ["id", "name"],
             "locations": ["description", "id", "name", "polygons"],
@@ -785,6 +840,31 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
                 "wheelchair_boarding",
                 "zone_id",
             ],
+            "template_flex_stop_times": [
+                "drop_off_booking_rule_id",
+                "drop_off_type",
+                "end_window_secs",
+                "location_group_id",
+                "location_id",
+                "pickup_booking_rule_id",
+                "pickup_type",
+                "start_window_secs",
+                "stop_headsign",
+                "stop_id",
+                "stop_sequence",
+                "trip_id",
+            ],
+            "template_stop_times": [
+                "arrival_secs",
+                "departure_secs",
+                "drop_off_type",
+                "pickup_type",
+                "stop_headsign",
+                "stop_id",
+                "stop_sequence",
+                "timepoint",
+                "trip_id",
+            ],
             "trips": [
                 "bikes_allowed",
                 "block_id",
@@ -796,9 +876,6 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
                 "route_id",
                 "service_id",
                 "short_name",
-                "slot_secs",
-                "source_trip_id",
-                "start_secs",
                 "wheelchair_accessible",
             ],
         },
@@ -1615,13 +1692,8 @@ def test_a_frequency_span_of_any_length_is_repeated_in_full(
     zip_path = _zip_from_files(tmp_path, files, "span.zip")
     index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
     try:
-        starts = [
-            secs
-            for (secs,) in index._conn.execute(
-                "SELECT start_secs FROM trips WHERE source_trip_id = 'F' "
-                "AND id != 'F' ORDER BY start_secs"
-            )
-        ]
+        [(_, concrete)] = index.concrete_trip_ids(["F"]).items()
+        starts = sorted(int(trip_id[2:]) for trip_id in concrete if trip_id != "F")
     finally:
         index.close()
     end_secs = parse_gtfs_time(end)
@@ -1652,46 +1724,54 @@ def test_a_start_two_rows_share_is_repeated_once_by_the_first(
     zip_path = _zip_from_files(tmp_path, files, "overlap.zip")
     index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
     try:
-        got = index._conn.execute(
-            "SELECT start_secs, exact_times, slot_secs FROM trips "
-            "WHERE source_trip_id = 'F' AND id != 'F' ORDER BY rowid"
-        ).fetchall()
+        got = [
+            (secs, row.exact_times, row.headway if row.exact_times == 0 else None)
+            for secs, row in index._frequency_trips_of(["F"])["F"].starts()
+        ]
     finally:
         index.close()
     shared = (21600, 1, None) if first == "exact" else (21600, 0, 600)
     assert got == [shared, (22200, 0, 600), (22800, 0, 600), (23400, 1, None)]
 
 
-def test_a_span_of_billions_of_repetitions_is_built_batch_by_batch(
-    tmp_path: Path,
-) -> None:
+def test_a_span_of_billions_of_repetitions_builds_at_once(tmp_path: Path) -> None:
     """One line asking for ten billion repetitions (a span of centuries at
-    a 1 s headway) is materialized lazily: the build stores them a batch at
-    a time, reporting progress as it goes, so a caller can stop it -- not
-    first making every repetition in memory, unstoppable and growing."""
+    a 1 s headway) is stored as the line it is: the build makes none of
+    them, so it takes no longer and stores no more than any line does, and
+    a board makes only the repetitions its window holds."""
     files = {
         **_FILES,
         "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
-        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "stop_times.txt": _FILES["stop_times.txt"]
+        + "F,08:00:00,08:00:00,S1,1\nF,08:01:00,08:01:00,S2,2\n",
         "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
         "F,08:00:00,2777785:00:00,1\n",
     }
     zip_path = _zip_from_files(tmp_path, files, "billions.zip")
-    reports: list[int] = []
-
-    def progress(done: int, _total: int | None) -> None:
-        reports.append(done)
-
-    with pytest.raises(static_index.BuildCancelledError):
-        StaticIndex.build(
-            zip_path,
-            str(tmp_path / "static.db"),
-            DATASET,
-            TZ,
-            progress,
-            cancelled=lambda: len(reports) >= 20,
+    index = StaticIndex.build(zip_path, str(tmp_path / "static.db"), DATASET, TZ)
+    try:
+        stored = sum(
+            index._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("trips", "stop_times", "template_stop_times", "frequencies")
         )
-    assert not (tmp_path / "static.db").exists()
+        feed_rows = sum(
+            files[name].count("\n") - 1
+            for name in ("trips.txt", "stop_times.txt", "frequencies.txt")
+        )
+        assert stored <= feed_rows
+        now = datetime(2026, 6, 15, 15, 30, tzinfo=UTC)  # 08:30 PDT, a Monday
+        board = index.upcoming_departures(["S2"], None, now, timedelta(minutes=10))
+        # Every weekday's repetitions reach this window -- centuries of them
+        # -- each day's 601 departing S2 within its ten minutes.
+        by_day: dict[date, list[str]] = {}
+        for dep in board:
+            if dep.source_trip_id == "F":
+                by_day.setdefault(dep.service_date, []).append(dep.trip_id)
+        assert date(2026, 6, 15) in by_day
+        assert {len(trips) for trips in by_day.values()} == {601}
+        assert by_day[date(2026, 6, 15)][0] == "F#30540"  # S2 at 08:30:00
+    finally:
+        index.close()
 
 
 @given(
@@ -1988,8 +2068,8 @@ _STORED_DAMAGE = {
         "UPDATE trips SET first_secs = X'01'",
         lambda index: index.plain_trip_starts(["DEV1"]),
     ),
-    "a repetition's slot turned into text": (
-        "UPDATE trips SET start_secs = 28800, slot_secs = 'x' WHERE id = 'DEV1'",
+    "a frequency headway turned into text": (
+        "INSERT INTO frequencies VALUES ('DEV1', 0, 28800, 28860, 'x', 0, 28800)",
         lambda index: index.slot_runs([("DEV1", _FLEX_DAY, 28800)]),
     ),
     "flex window seconds turned into text": (

@@ -123,10 +123,16 @@ def _anchor(index: StaticIndex) -> tuple[str, list[str]]:
     ``_random_gtfs_zip`` guarantees the first trip's first two stop_times
     rows reference real ids, which is where non-empty answers come from.
     """
-    rows = index._conn.execute(
-        "SELECT t.source_trip_id, st.stop_id FROM stop_times st "
-        "JOIN trips t ON t.id = st.trip_id ORDER BY st.rowid LIMIT 2"
-    ).fetchall()
+    # A frequency template's calls are kept apart, so its trip anchors only
+    # a feed whose every timed trip repeats.
+    rows = (
+        index._conn.execute(
+            "SELECT trip_id, stop_id FROM stop_times ORDER BY rowid LIMIT 2"
+        ).fetchall()
+        or index._conn.execute(
+            "SELECT trip_id, stop_id FROM template_stop_times ORDER BY rowid LIMIT 2"
+        ).fetchall()
+    )
     if not rows:
         reject()
     return rows[0][0], [stop_id for _, stop_id in rows]
@@ -169,9 +175,15 @@ async def _uncapped[T](
 
     # Every day back to the feed's longest stop time, plus two: reaches
     # every run whatever the clocks do -- no reasoning about day starts.
+    # A frequency template's calls repeat no later than its rows' ends
+    # carry them: each repetition starts before its row's end_time.
     longest = index._conn.execute(
-        "SELECT MAX(MAX(COALESCE(arrival_secs, 0), COALESCE(departure_secs, 0))) "
-        "FROM stop_times"
+        "SELECT MAX(secs) FROM ("
+        " SELECT MAX(COALESCE(arrival_secs, 0), COALESCE(departure_secs, 0)) AS secs"
+        " FROM stop_times UNION ALL"
+        " SELECT MAX(COALESCE(st.arrival_secs, 0), COALESCE(st.departure_secs, 0))"
+        " - f.anchor_secs + f.end_secs"
+        " FROM template_stop_times st JOIN frequencies f ON f.trip_id = st.trip_id)"
     ).fetchone()[0]
     look_back = timedelta(days=(longest or 0) // 86_400 + 2)
 
@@ -265,7 +277,7 @@ async def _uncapped[T](
 def _trip_ids(index: StaticIndex) -> list[str]:
     """Producer-facing trip ids, the anchor's first."""
     anchor = _anchor(index)[0]
-    rows = index._conn.execute("SELECT DISTINCT source_trip_id FROM trips")
+    rows = index._conn.execute("SELECT id FROM trips")
     return [anchor, *sorted(row[0] for row in rows if row[0] != anchor)]
 
 
@@ -423,9 +435,14 @@ def _with_lead(
     if lead is None:
         return entities, []
     anchor_stop = _anchor(index)[1][0]
-    sequence = index._conn.execute(
-        "SELECT stop_sequence FROM stop_times ORDER BY rowid LIMIT 1"
-    ).fetchone()[0]
+    sequence = (
+        index._conn.execute(
+            "SELECT stop_sequence FROM stop_times ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        or index._conn.execute(
+            "SELECT stop_sequence FROM template_stop_times ORDER BY rowid LIMIT 1"
+        ).fetchone()
+    )[0]
     if lead[0] == "shift":
         spec: tuple[Any, ...] = ("trip_delay", 0, lead[1], lead[2], None)
         stops = [anchor_stop]

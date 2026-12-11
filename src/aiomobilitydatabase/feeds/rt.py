@@ -1200,9 +1200,9 @@ def resolve_trip_predictions(
     """Resolve one trip instance's StopTimeUpdates against its calls.
 
     ``calls`` is the instance's complete ordered call list with its
-    scheduled instants (one materialized repetition's for frequency
-    trips), its untimed GTFS-Flex calls included: an update may name one,
-    and it carries or cuts propagation where it stands. Only what the
+    scheduled instants (one repetition's for frequency trips), its untimed
+    GTFS-Flex calls included: an update may name one, and it carries or
+    cuts propagation where it stands. Only what the
     spec states is predicted, walking the calls in order:
 
     - An event (arrival or departure) an update gives is predicted from its
