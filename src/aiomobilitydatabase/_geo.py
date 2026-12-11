@@ -415,10 +415,10 @@ def feeds_in[FeedT: _Boxed](zone: Circle, feeds: Iterable[FeedT]) -> list[FeedT]
     bounding boxes is not. Its box must also meet one of
     :meth:`Circle.bounding_boxes` (the boxes the catalog API is asked
     about), as the API's filter has it, in the plane: true of every box in
-    [-180, 180] the circle reaches, so this only leaves out what the API
-    can't return, a box past 180 degrees of longitude or one near a centre
-    off the globe. So the API client and the public catalog give the same
-    answer for the same data, except where the public catalog's
+    range the circle reaches, so this only leaves out what the API can't
+    return, a box past 180 degrees of longitude or 90 of latitude. So the
+    API client and the public catalog give the same answer for the same
+    data, except where the public catalog's
     differences apply (unpublished GBFS systems; boxes of zero width or
     height, which are the segment or point they cover here, where the
     API's answer depends on its GEOS version: see ``feeds._bounds``). A
