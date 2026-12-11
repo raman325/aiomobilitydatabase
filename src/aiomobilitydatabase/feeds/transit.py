@@ -3797,21 +3797,26 @@ class TransitFeedHandle:
         Once ``closing`` is set (:meth:`refresh_realtime` passes the
         handle's), the call stops: no further request goes out, and no
         source outcome is recorded or raised, a fetch that ends after the
-        close included. The layer's :attr:`realtime_errors` entry is then
+        close included. If this call recorded any of the layer's sources
+        before the close, the layer's :attr:`realtime_errors` entry is then
         rebuilt from its sources' :attr:`realtime_source_errors` as they
         stand -- this call's outcomes before the close, earlier records for
         the rest -- so the two agree: the last of them that failed, or
-        None.
+        None. A call stopped before it recorded any changes nothing.
         """
         messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
+        # Whether this call recorded any of the layer's sources: a call the
+        # close stopped before that changed nothing, so it rebuilds nothing.
+        recorded_any = False
 
         def stopped() -> list[gtfs_realtime_pb2.FeedMessage]:
             # The layer's record is rebuilt from its sources' as they stand
             # -- this call's outcomes before the close, earlier records for
             # the rest -- so the two agree: an error an earlier call left
-            # for the layer doesn't outlive its source's recovery.
-            if entity_type in self._realtime_errors:
+            # for the layer doesn't outlive its source's recovery. A layer
+            # this call never recorded a source of is left as it stood.
+            if recorded_any and entity_type in self._realtime_errors:
                 failed = [
                     recorded
                     for feed in self._rt_feeds_for(entity_type)
@@ -3837,6 +3842,7 @@ class TransitFeedHandle:
             # nothing.
             if memo is not None and (memoed := memo.messages.get(url)) is not None:
                 self._record_source(feed, None)
+                recorded_any = True
                 messages.append(memoed)
                 continue
             outcome = await self._fetch_source(source, url, memo, closing)
@@ -3845,6 +3851,7 @@ class TransitFeedHandle:
                 # (a failure because the client closed after the handle,
                 # say) is no longer the caller's concern.
                 return stopped()
+            recorded_any = True
             if not isinstance(outcome, MobilityFeedsError):
                 self._record_source(feed, None)
                 messages.append(outcome)
@@ -5872,10 +5879,12 @@ class TransitFeedHandle:
         closed, a request already out ends with its answer or the client's
         timeout (it is not aborted) and is then neither recorded nor
         raised. :attr:`realtime_source_errors` stays as it stood at the
-        close, and the interrupted layer's :attr:`realtime_errors` entry is
-        rebuilt from its sources' records so the two agree; that mapping is
-        returned. Like :meth:`refresh_static`, no library error after the
-        close reaches the caller.
+        close, and the interrupted layer's :attr:`realtime_errors` entry --
+        one this refresh had recorded a source of -- is rebuilt from its
+        sources' records so the two agree; every layer it never fetched is
+        left as it stood, so a refresh of a closed handle changes nothing.
+        That mapping is returned. Like :meth:`refresh_static`, no library
+        error after the close reaches the caller.
         """
         memo = _RtMemo()
         for entity_type in list(self._realtime_errors):
@@ -5903,11 +5912,16 @@ class TransitFeedHandle:
         """
         fresh = await self._client.catalog.get_gtfs_feed(self.static_feed_id)
         dataset = fresh.latest_dataset
-        if check_listing and (
-            dataset is None or not dataset.id or not dataset.hosted_url
-        ):
-            raise StaticDataUnavailableError("The feed has no hosted static dataset")
-        if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
+        if dataset is None or not dataset.id or not dataset.hosted_url:
+            # No hosted dataset to move to: a lasting answer only when the
+            # listing is checked, else no change -- whatever dataset id the
+            # record names.
+            if check_listing:
+                raise StaticDataUnavailableError(
+                    "The feed has no hosted static dataset"
+                )
+            return False
+        if dataset.id == self._index.dataset_id:
             return False
         loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
         return await self._swap_index(loaded, fresh)
@@ -6000,7 +6014,9 @@ class TransitFeedHandle:
         longer the one being served.
 
         Returns False, closing the new index, when the handle was closed
-        meanwhile; a cancel while waiting for the swap closes it too.
+        before the publish, and True once it is published, a close landing
+        later included (that close releases the new index); a cancel while
+        waiting for the swap closes it too.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
         published = False
@@ -6032,7 +6048,12 @@ class TransitFeedHandle:
                     snapshot.flex,
                 )
                 published = True
-                if self._closing.is_set():
+                # The refresh's result is fixed here, at the publish: a
+                # close before it published nothing (False), one after it
+                # leaves the new index standing (True), released by the
+                # close as any served index is.
+                closed_first = self._closing.is_set()
+                if closed_first:
                     # An off-loop close() (which sets this before reading
                     # the index) read the old index between the check
                     # above and the publish, and closed that one: the new
@@ -6042,7 +6063,7 @@ class TransitFeedHandle:
                     # here on reads, and closes, the new index itself.
                     self._close_on_read_lock(new_index)
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
-                if self._closing.is_set():
+                if closed_first:
                     return False
         except asyncio.CancelledError:
             if not published:
