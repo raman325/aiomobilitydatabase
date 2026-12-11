@@ -1450,6 +1450,9 @@ def test_rt_parsers_are_total_over_field_presence(data: st.DataObject) -> None:
         assert vehicle.stop_id == expected["stop_id"]
         assert vehicle.current_stop_sequence == expected["current_stop_sequence"]
         assert vehicle.license_plate == expected["license_plate"]
+        # Every drawn value is readable: a finite in-range position, no
+        # start, no timestamp.
+        assert vehicle.unreadable_fields == ()
     updates = trip_updates_from_message(msg)
     _assert_trip_update_keys(
         updates, eligible_keys, canceled_keys, deleted_keys, replaced_keys

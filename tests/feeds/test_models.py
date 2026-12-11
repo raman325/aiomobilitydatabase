@@ -168,6 +168,14 @@ def test_vehicle_and_station_construct() -> None:
     assert vehicle.current_status is VehicleStopStatus.STOPPED_AT
     assert vehicle.congestion_level is CongestionLevel.RUNNING_SMOOTHLY
     assert vehicle.license_plate == "8ABC123"
+    # Nothing unreadable unless said: the default keeps every field's None
+    # meaning "not stated", and the list takes part in equality.
+    assert vehicle.unreadable_fields == ()
+    unreadable = dataclasses.replace(
+        vehicle, trip_start_time=None, unreadable_fields=("trip.start_time",)
+    )
+    assert unreadable != dataclasses.replace(vehicle, trip_start_time=None)
+    assert "unreadable_fields=('trip.start_time',)" in repr(unreadable)
     station = GbfsStation(
         id="st1",
         name="Dock A",

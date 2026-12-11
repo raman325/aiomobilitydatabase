@@ -274,7 +274,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (the spec ignores it then), and its `timestamp` falls back to the
   message's when it sends none. A start stated but unreadable reads as
   `None`, as an absent one does, but the vehicle rides no run (see
-  "An unreadable start names no run").
+  "An unreadable start names no run"). As on GBFS records and
+  `BookingRule`, `unreadable_fields` names what the vehicle states but
+  can't be read, so `None` alone means it wasn't stated. Names are the
+  spec's fields of the VehiclePosition message, in the record's order:
+  `position.latitude` and `position.longitude` (a position that is no
+  place; both are listed), `position.bearing`, `position.speed`,
+  `trip.start_date`, `trip.start_time`, `position.odometer` and
+  `timestamp`. A `timestamp` no datetime holds is listed, and the
+  message's stands in, as for one not sent. A blank start, or a
+  `timestamp` of 0 (its unset value), is absent and not listed.
 - **Rows name their service day**: `StopArrival.service_date` and
   `UpcomingTrip.service_date` are the GTFS service day of the run a row
   belongs to (an after-midnight departure of Thursday's service, shown
@@ -541,7 +550,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one is left out, a DUPLICATED update whose TripProperties start can't
   be read makes no copy, an alert selector with one names nothing, and a
   vehicle with one rides no run's row (a scheduled trip's or a NEW
-  trip's) though it is still returned by `get_vehicles()`. A trip
+  trip's), though `get_vehicles()` still returns it, naming the start in
+  its `unreadable_fields`. A trip
   modification's `start_times` entry that can't be read adds no run (a
   list with no readable entry detours none); a blank entry is no entry,
   so a list of only blanks restricts nothing.
@@ -868,7 +878,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   vehicle, no feed and no box -- and a point that is no place is in no
   zone, however large; `great_circle_m` gives NaN for it. A GTFS-RT
   vehicle or GBFS station or vehicle with such coordinates has no
-  position (both coordinates `None`) but keeps its other readings (a GBFS
+  position (both coordinates `None`; a GTFS-RT vehicle names both in
+  `unreadable_fields`) but keeps its other readings (a GBFS
   vehicle at a station is then placed at its station, as one without
   coordinates is): a GTFS-RT vehicle's
   `bearing`, `speed` and `odometer` are each `None` only when unset or

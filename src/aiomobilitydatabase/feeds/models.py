@@ -847,8 +847,18 @@ class VehiclePosition:
     start of the service day, as GTFS-Flex windows are) -- the pair that pins
     WHICH instance of a trip this vehicle is running. Without them a
     frequency-based trip's concurrent repetitions cannot be told apart.
-    Both degrade to None on absent or malformed values, like every other
-    RT descriptor here.
+    Both are None when absent or blank, and when stated but unreadable.
+
+    ``unreadable_fields`` names the fields the vehicle states but that
+    can't be read, spelled as the spec's fields of the VehiclePosition
+    message, in this record's order: ``position.latitude`` and
+    ``position.longitude`` (a position that is no place: both listed,
+    both None), ``position.bearing``, ``position.speed`` and
+    ``position.odometer`` (not finite), ``trip.start_date`` and
+    ``trip.start_time`` (they don't parse, or a time past what a duration
+    holds: the vehicle then rides no run), and ``timestamp`` (no datetime
+    holds it; the message's stands in, as for one not sent). None there
+    means unknown, not absent.
     """
 
     vehicle_id: str | None
@@ -874,6 +884,7 @@ class VehiclePosition:
     stop: Stop | None
     current_stop_sequence: int | None
     license_plate: str | None
+    unreadable_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

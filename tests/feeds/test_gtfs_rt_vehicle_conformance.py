@@ -94,7 +94,8 @@ def test_a_position_that_is_no_place_is_no_position() -> None:
     position (as GBFS drops such a coordinate) -- listed, in no zone, and
     no zone query raises. Its
     bearing, speed and odometer are its own, kept; a reading like that is
-    unknown alone."""
+    unknown alone. Each is named in ``unreadable_fields``: stated, so its
+    None is unknown, not absent."""
     message, vehicle = _vehicle_message()
     vehicle.position.latitude = 0.0
     vehicle.position.longitude = 0.0
@@ -124,10 +125,16 @@ def test_a_position_that_is_no_place_is_no_position() -> None:
     )
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
     assert (placed.bearing, placed.speed, placed.odometer) == (None, None, None)
+    assert placed.unreadable_fields == (
+        "position.bearing",
+        "position.speed",
+        "position.odometer",
+    )
     assert len(unplaced) == 6
     for item in unplaced:
         assert (item.latitude, item.longitude) == (None, None)
         assert (item.bearing, item.speed, item.odometer) == (90.0, 5.0, 1234.5)
+        assert item.unreadable_fields == ("position.latitude", "position.longitude")
 
     async def body(handle: TransitFeedHandle) -> tuple[int, int]:
         everywhere = await handle.get_vehicles()
@@ -155,13 +162,15 @@ def test_a_vehicle_without_a_timestamp_takes_the_messages(
     own: int | None, header: int | None, expected: int | None
 ) -> None:
     """``vehicle.timestamp``: "Otherwise, consumers must use the message
-    timestamp"."""
+    timestamp". One no datetime holds is stated but unreadable: named in
+    ``unreadable_fields``; 0 is the field's unset value, so not."""
     message, vehicle = _vehicle_message(header_timestamp=header)
     if own is not None:
         vehicle.timestamp = own
     [parsed] = vehicles_from_message(
         message, routes_by_id={}, stops_by_id={}, trip_routes={}
     )
+    assert parsed.unreadable_fields == (("timestamp",) if own == 2**63 else ())
     assert parsed.timestamp == (
         None if expected is None else datetime.fromtimestamp(expected, tz=UTC)
     )
@@ -555,19 +564,20 @@ def test_blank_vehicle_ids_are_absent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("start_time", "expected"),
+    ("start_time", "expected", "unreadable"),
     [
-        ("  ", None),
-        ("23999999999:59:59", timedelta(seconds=86_399_999_999_999)),
-        ("24000000000:00:00", None),
-        ("99999999999999:00:00", None),
+        ("  ", None, ()),
+        ("23999999999:59:59", timedelta(seconds=86_399_999_999_999), ()),
+        ("24000000000:00:00", None, ("trip.start_time",)),
+        ("99999999999999:00:00", None, ("trip.start_time",)),
     ],
 )
 def test_a_vehicle_start_time_a_time_cannot_hold_is_none(
-    start_time: str, expected: timedelta | None
+    start_time: str, expected: timedelta | None, unreadable: tuple[str, ...]
 ) -> None:
     """An hour past what a timedelta holds raised OverflowError out of the
-    whole message; it is unusable, as any start_time that doesn't parse."""
+    whole message; it is unreadable, as any start_time that doesn't parse
+    (named in ``unreadable_fields``), where a blank one is absent."""
     message, vehicle = _vehicle_message()
     vehicle.trip.trip_id = "T"
     vehicle.trip.start_time = start_time
@@ -575,6 +585,7 @@ def test_a_vehicle_start_time_a_time_cannot_hold_is_none(
         message, routes_by_id={}, stops_by_id={}, trip_routes={}
     )
     assert read.trip_start_time == expected
+    assert read.unreadable_fields == unreadable
 
 
 def test_a_blank_rt_stop_id_or_parent_station_is_none() -> None:
@@ -707,3 +718,80 @@ def test_vehicle_run_claims_follow_the_vehicle_entities() -> None:
         False,
         False,
     ]
+
+
+# --- unreadable_fields: stated but unreadable is not absent ---------------------
+
+
+@pytest.mark.parametrize(
+    ("starts", "unreadable"),
+    [
+        ({}, ()),
+        ({"start_date": " ", "start_time": "\t"}, ()),
+        ({"start_date": "20260730", "start_time": "08:00:00"}, ()),
+        ({"start_date": "20261332"}, ("trip.start_date",)),
+        ({"start_date": "2026-07-30"}, ("trip.start_date",)),
+        ({"start_time": "8:00"}, ("trip.start_time",)),
+        (
+            {"start_date": "garbage!", "start_time": "not-a-time"},
+            ("trip.start_date", "trip.start_time"),
+        ),
+    ],
+)
+def test_a_vehicles_unreadable_start_is_named(
+    starts: dict[str, str], unreadable: tuple[str, ...]
+) -> None:
+    """A start stated but unreadable reads as None, as an absent one does;
+    ``unreadable_fields`` tells the two apart. A blank start is absent."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    for field, value in starts.items():
+        setattr(vehicle.trip, field, value)
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.unreadable_fields == unreadable
+    for name in unreadable:  # trip.start_date -> trip_start_date
+        assert getattr(read, name.replace(".", "_")) is None
+
+
+def test_unreadable_fields_follow_the_records_order() -> None:
+    """Every unreadable field at once, named in the order VehiclePosition
+    holds what each becomes."""
+    message, vehicle = _vehicle_message(header_timestamp=1_785_500_100)
+    vehicle.position.latitude = math.nan
+    vehicle.position.longitude = 0.0
+    vehicle.position.bearing = math.inf
+    vehicle.position.speed = math.nan
+    vehicle.position.odometer = -math.inf
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_date = "20261332"
+    vehicle.trip.start_time = "8:00"
+    vehicle.timestamp = 2**63
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.unreadable_fields == (
+        "position.latitude",
+        "position.longitude",
+        "position.bearing",
+        "position.speed",
+        "trip.start_date",
+        "trip.start_time",
+        "position.odometer",
+        "timestamp",
+    )
+    assert read.timestamp == datetime.fromtimestamp(1_785_500_100, tz=UTC)
+
+
+def test_a_vehicle_on_the_map_keeps_its_unreadable_fields() -> None:
+    """``get_vehicles()`` hands back the vehicle as read, listing what it
+    states unreadably."""
+
+    async def body(handle: TransitFeedHandle) -> list[tuple[str, ...]]:
+        return [vehicle.unreadable_fields for vehicle in await handle.get_vehicles()]
+
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_date = "20261332"
+    assert _run_feeds(_feed(), body, [], [message]) == [("trip.start_date",)]
