@@ -55,6 +55,13 @@ packages = ["src/aiomobilitydatabase"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# A connection left for the collector fails its test (Python 3.13+ warns of
+# an unclosed sqlite3 one). Raised in a finalizer, the error is unraisable:
+# pytest reports it as the second warning, an error too.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.mypy]
 strict = true

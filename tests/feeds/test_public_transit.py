@@ -30,6 +30,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     build_sample_feed_zip_bytes,
 )
+from tests.feeds.handles import closing_handles
 from tests.feeds.public_catalog_data import GBFS_ROW, GTFS_ROW, GTFS_RT_ROW, export
 from tests.mock_server import MockApi
 
@@ -70,7 +71,10 @@ def _serve_zip(mock_api: MockApi) -> None:
 
 @pytest.fixture
 async def client(mock_api: MockApi) -> AsyncGenerator[MobilityFeedsClient, None]:
-    async with MobilityFeedsClient(public_catalog_url=mock_api.url(CSV_PATH)) as feeds:
+    async with (
+        MobilityFeedsClient(public_catalog_url=mock_api.url(CSV_PATH)) as feeds,
+        closing_handles(feeds, feeds.public_catalog),
+    ):
         yield feeds
 
 
@@ -78,9 +82,12 @@ async def client(mock_api: MockApi) -> AsyncGenerator[MobilityFeedsClient, None]
 async def cached_client(
     mock_api: MockApi, tmp_path: Path
 ) -> AsyncGenerator[MobilityFeedsClient, None]:
-    async with MobilityFeedsClient(
-        public_catalog_url=mock_api.url(CSV_PATH), cache_dir=str(tmp_path)
-    ) as feeds:
+    async with (
+        MobilityFeedsClient(
+            public_catalog_url=mock_api.url(CSV_PATH), cache_dir=str(tmp_path)
+        ) as feeds,
+        closing_handles(feeds, feeds.public_catalog),
+    ):
         yield feeds
 
 

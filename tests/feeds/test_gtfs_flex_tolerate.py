@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import zipfile
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
@@ -302,7 +303,8 @@ def test_the_kept_trip_never_shows_its_untimed_stop(tmp_path: Path) -> None:
     feed = _around_untimed(
         "trip_id,start_time,end_time,headway_secs\nT,06:00:00,07:00:00,600\n"
     )
-    assert _board(_build(tmp_path, feed), ["S0"], hours=48) == []
+    with closing(_build(tmp_path, feed)) as index:
+        assert _board(index, ["S0"], hours=48) == []
 
 
 @pytest.mark.parametrize(

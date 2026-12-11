@@ -794,6 +794,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `public_catalog.get_transit_feed()`); it is applied per the catalog's
   `authentication_type` (query parameter or header) —
   distinct from the refresh token used to authenticate with the catalog itself.
+  The key replaces whatever the producer URL already gives its name (a
+  placeholder query parameter, or a custom header in any casing): the
+  request carries one value, the key.
   The one key goes to every GTFS-RT feed the catalog links to the handle and
   marks as needing authentication, at each feed's own origin -- which can be
   another vendor's than the agency's that issued the key, as the catalog

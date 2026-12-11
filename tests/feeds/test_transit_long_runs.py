@@ -1640,7 +1640,7 @@ def test_a_repetition_past_what_can_be_stored_fails_the_build_in_words(
         },
     )
     if start + span <= _STORABLE:  # the one repetition's last call
-        _index_from_zip_bytes(feed)
+        _index_from_zip_bytes(feed).close()
     else:
         with pytest.raises(FeedParseError, match="frequency trip 'T'"):
             _index_from_zip_bytes(feed)

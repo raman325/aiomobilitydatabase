@@ -27,7 +27,8 @@ import aiohttp
 import aiohttp.http
 from yarl import URL
 
-from ._redirects import sent_headers
+from .._http import URL_ERRORS
+from ._redirects import requested, sent_headers
 
 # RFC 9111 section 1.2.2: a cache treats any delta-seconds value it cannot
 # represent, or larger than this, as this value.
@@ -907,6 +908,21 @@ class _Entry[T]:
     first_hop_vary: tuple[str, ...] = ()
 
 
+def resource_key(key: str) -> str:
+    """Return the cache key for ``key``: the resource an absolute URL names.
+
+    The rule a request follows (:func:`._redirects.requested`): no fragment
+    -- the target URI excludes it (RFC 9110 section 7.1) and RFC 9111
+    section 2 keys a cache by the target URI -- and no credentials, which
+    go as an Authorization field, matched by Vary like any other field.
+    Any other key (not an absolute URL) is its own.
+    """
+    try:
+        return str(requested(key, {})) if URL(key).is_absolute() else key
+    except URL_ERRORS:
+        return key
+
+
 @dataclass(frozen=True)
 class Stored[T]:
     """A stored response, as :meth:`FreshnessCache.stored` reports it.
@@ -999,6 +1015,9 @@ def _frozen(fields: Fields | None) -> tuple[tuple[str, tuple[str, ...]], ...] | 
 
 class FreshnessCache[T]:
     """Per-handle cache of parsed producer responses, keyed by URL.
+
+    A key that is an absolute URL names the resource a request for it asks
+    for (:func:`resource_key`): ``x#a`` and ``x#b`` are one entry.
 
     ``get`` answers from the stored parse while it is fresh and otherwise
     fetches, passing the stored validators so the producer can answer
@@ -1097,6 +1116,7 @@ class FreshnessCache[T]:
         lock, so awaiting ``get`` for the same key from inside ``fetch``
         deadlocks.
         """
+        key = resource_key(key)
         if predict is not None:
             request_fields = predict()
         entry = self._entries.get(key)
@@ -1128,6 +1148,7 @@ class FreshnessCache[T]:
         response's own lifetime only: a request whose Vary-nominated fields
         differ is not answered by it even while this is positive.
         """
+        key = resource_key(key)
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -1135,6 +1156,7 @@ class FreshnessCache[T]:
 
     def stored(self, key: str) -> Stored[T] | None:
         """Return the stored response for ``key``, or None."""
+        key = resource_key(key)
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -1161,6 +1183,7 @@ class FreshnessCache[T]:
         case, and dates are read as on receipt (see :func:`_received`): a
         Last-Modified that is no HTTP-date validates nothing.
         """
+        key = resource_key(key)
         if key in self._entries:
             return False
         named: dict[str, list[str]] = {}
@@ -1182,6 +1205,7 @@ class FreshnessCache[T]:
 
     def discard(self, key: str) -> None:
         """Forget the stored response for ``key``, validators and all."""
+        key = resource_key(key)
         self._entries.pop(key, None)
 
     async def discard_if_stale(self, key: str, value: T) -> bool:
@@ -1194,6 +1218,7 @@ class FreshnessCache[T]:
         Awaiting it for a key from inside that key's fetch deadlocks, since
         the fetch holds the lock it waits for.
         """
+        key = resource_key(key)
         lock = self._locks.get(key)
         if lock is None:
             lock = self._locks[key] = asyncio.Lock()

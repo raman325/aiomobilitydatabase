@@ -215,15 +215,18 @@ def _resource(url: URL) -> URL:
 def requested(url: str, params: Mapping[str, str]) -> URL:
     """Return the resource a first hop asks for: ``url`` with ``params``.
 
-    The one rule for what a request names (see :func:`_resource`). ``params``
-    are appended to the URL's own query as aiohttp appends them
-    (``extend_query``): a name the query already holds is sent twice, both
-    values in order. :func:`get_withholding` sends exactly this URL, so the
-    URL a response answers for (``response.url``), the one validators kept
-    from it name, and the one a later request asks for are one value.
+    The one rule for what a request names (see :func:`_resource`). Each of
+    ``params`` replaces every value the URL's own query gives its name, in
+    the place of the first (``update_query``): the request carries one
+    value per name, the given one -- an API key in place of a placeholder
+    the producer URL holds under the key's name, as a header key replaces a
+    custom header of its name. :func:`get_withholding` sends exactly this
+    URL, so the URL a response answers for (``response.url``), the one
+    validators kept from it name, and the one a later request asks for are
+    one value.
     """
     resource = _resource(URL(url))
-    return resource.extend_query(params) if params else resource
+    return resource.update_query(params) if params else resource
 
 
 def _resolve(base: URL, location: str, session: aiohttp.ClientSession, url: str) -> URL:
