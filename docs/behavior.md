@@ -571,7 +571,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **An unreadable start names no run**: a TripDescriptor whose
   `start_time` or `start_date` is stated but can't be read (not blank,
   and not a time or a date: `8:00`, `20261332`) names no run, wherever
-  it is read. GTFS-RT: a descriptor that "does not resolve to a single
+  it is read. Whitespace around either is trimmed first -- the same
+  whitespace that makes a value blank -- so ` 20260730` and ` 06:00:00`
+  read as their trimmed values do, as does a trip modification's service
+  date. GTFS-RT: a descriptor that "does not resolve to a single
   trip instance ... is considered an error and the entity containing the
   erroneous TripDescriptor may be discarded by consumers". So it never
   falls back to the run an absent start would name, nor to every run: a

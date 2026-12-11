@@ -21,7 +21,7 @@ from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
 from ._realtime_sources import key_applies, key_refusal
 from ._redirects import get_withholding, network, refused
-from ._text import plain_text
+from ._text import plain_text, trimmed_text
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
 from .exceptions import FeedParseError, SourceConnectionError
@@ -660,9 +660,12 @@ def trip_modifications_from_message(
 def _lenient_service_date(raw: str) -> date | None:
     """YYYYMMDD to a date; anything else is "not a day this applies to".
 
-    Exactly eight ASCII digits naming a real day: ``strptime`` would read
-    ``2026111`` as 2026-11-01 and apply a detour to the wrong day.
+    Exactly eight ASCII digits naming a real day, once the whitespace
+    around them is trimmed (:func:`~._text.trimmed_text`, as a start_time
+    is): ``strptime`` would read ``2026111`` as 2026-11-01 and apply a
+    detour to the wrong day. Blank is None.
     """
+    raw = trimmed_text(raw) or ""
     if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
         return None
     try:
@@ -678,9 +681,13 @@ def _lenient_start_secs(raw: str) -> int | None:
     timedelta, :func:`gtfs_time`) holds: about 24 billion hours, which
     no service day reaches. Such a start, like any other that doesn't
     parse, degrades to None (blank is none) rather than overflowing.
+    Whitespace around it is trimmed (:func:`~._text.trimmed_text`), as
+    around a date.
     """
+    if (text := trimmed_text(raw)) is None:
+        return None
     try:
-        secs = parse_gtfs_time(raw)
+        secs = parse_gtfs_time(text)
     except FeedParseError:
         return None
     return None if secs is None or secs > _MAX_GTFS_SECS else secs
@@ -1396,16 +1403,12 @@ def _trip_start_date(trip: _Started) -> date | None:
     None when absent or blank, and when garbage -- as
     ``_trip_start_secs`` reads start_time: one producer's malformed date
     never fails the whole message, and :func:`names_no_run` tells it from
-    an absent one. ASCII digits only; calendar-invalid dates (month 13,
-    day 32, year 0) are garbage too.
+    an absent one. Read as a trip modification's service date is
+    (:func:`_lenient_service_date`): ASCII digits only, whitespace around
+    them trimmed; calendar-invalid dates (month 13, day 32, year 0) are
+    garbage too.
     """
-    raw = trip.start_date
-    if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
-        return None
-    try:
-        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
-    except ValueError:
-        return None
+    return _lenient_service_date(trip.start_date)
 
 
 def feed_timestamp(message: gtfs_realtime_pb2.FeedMessage) -> datetime | None:
