@@ -31,6 +31,7 @@ from aiomobilitydatabase.feeds.models import (
 from aiomobilitydatabase.feeds.rt import TripUpdateEntry
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
+from tests.feeds.repetitions import concrete_trip_ids
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
 from tests.feeds.test_time_window_properties import _run
@@ -206,7 +207,7 @@ def _up_front(handle: TransitFeedHandle) -> None:
             updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
         )
         source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
-        concrete = index.concrete_trip_ids(source_ids)
+        concrete = concrete_trip_ids(index, source_ids)
         plain_starts = index.plain_trip_starts(source_ids)
         runs = {
             (trip_id, service_date)

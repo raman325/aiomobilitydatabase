@@ -49,6 +49,7 @@ from aiomobilitydatabase.feeds.transit import (
     _horizons,
 )
 
+from tests.feeds.repetitions import concrete_trip_ids
 from tests.feeds.test_properties import _index_from_zip_bytes, _random_gtfs_zip
 
 _SETTINGS = settings(
@@ -215,7 +216,7 @@ async def _uncapped[T](
             updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
         )
         source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
-        concrete = index.concrete_trip_ids(source_ids)
+        concrete = concrete_trip_ids(index, source_ids)
         plain_starts = index.plain_trip_starts(source_ids)
         runs = {
             (trip_id, service_date)

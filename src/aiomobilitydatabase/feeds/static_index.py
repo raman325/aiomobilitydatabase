@@ -4099,28 +4099,6 @@ class StaticIndex:
             return day
         return day + timedelta(days=1)
 
-    def concrete_trip_ids(self, source_trip_ids: list[str]) -> dict[str, list[str]]:
-        """Map each PRODUCER-facing trip id to its concrete instances.
-
-        A plain trip is its own only instance; a frequency trip fans out to
-        its own row and every repetition, all of them listed -- so no query
-        path calls it: a detour of every repetition is resolved a window at
-        a time (see :meth:`frequency_templates`). It lists what the
-        repetitions are, for checking those that do.
-        """
-        found: dict[str, list[str]] = {
-            trip_id: [trip_id]
-            for (trip_id,) in self._select(
-                f"SELECT id FROM trips WHERE id IN {_IDS}", [_ids(source_trip_ids)]
-            )
-        }
-        for trip_id, repetitions in self._frequency_trips_of(found).items():
-            found[trip_id].extend(
-                repetition_trip_id(trip_id, secs) for secs, _ in repetitions.starts()
-            )
-            found[trip_id].sort()
-        return found
-
     def frequency_templates(
         self, trip_ids: Iterable[str]
     ) -> dict[str, FrequencyTemplate]:

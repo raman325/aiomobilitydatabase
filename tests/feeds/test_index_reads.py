@@ -77,7 +77,7 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
     index = fixture_index
     many = ["T1", *_ghosts("ghost")]
     assert index.routes_for_trips(many) == {"T1": "R1"}
-    assert index.concrete_trip_ids(many) == {"T1": ["T1"]}
+    assert index.frequency_templates(many) == {}
     assert index.trip_summaries(many) == index.trip_summaries(["T1"])
     assert index.plain_trip_starts(many) == {"T1": 8 * 3600 + 30}
     assert index.run_days(_runs(many)) == index.run_days(_runs(["T1"])) != []
@@ -92,19 +92,24 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
     assert index.slot_runs([(trip_id, _DAY, 0) for trip_id in many]) == {}
 
 
-def test_concrete_trips_come_in_id_order() -> None:
-    """A template's repetitions are listed by id, as before slicing --
-    not by start, the order the trips index would read them in."""
+def test_a_frequency_template_is_read_among_many_ids() -> None:
+    """A template named among more ids than one statement binds comes
+    back once, its starts and times whole -- and no ghost with it."""
     files = _feed()
     files["frequencies.txt"] = (
         "trip_id,start_time,end_time,headway_secs\nT,01:00:00,07:00:00,18000\n"
     )
     index = _build_index_from_files(files)
     try:
-        concrete = index.concrete_trip_ids(["T", *_ghosts("ghost")])
+        templates = index.frequency_templates(["T", *_ghosts("ghost")])
     finally:
         index.close()
-    assert concrete == {"T": ["T", "T#21600", "T#3600"]}
+    assert list(templates) == ["T"]
+    assert [start for start, _row in templates["T"].repetitions.starts()] == [
+        3600,
+        21600,
+    ]
+    assert templates["T"].times == tuple(sorted(templates["T"].times))
 
 
 def test_the_first_and_last_journey_are_the_days_across_slices() -> None:
@@ -194,7 +199,7 @@ def _every_read(index: StaticIndex, day: date, now: datetime) -> list[Any]:
     lookahead = timedelta(days=2)
     return [
         index.routes_for_trips(trips),
-        index.concrete_trip_ids(trips),
+        index.frequency_templates(trips),
         index.trip_summaries(trips),
         index.plain_trip_starts(trips),
         index.trips_serving(trips, stops),

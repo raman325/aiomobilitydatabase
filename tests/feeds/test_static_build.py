@@ -912,7 +912,7 @@ def test_trip_queries_with_no_ids_do_not_touch_the_database(tmp_path: Path) -> N
     empty list would render as `IN ()` -- a SQLite syntax error.
     """
     built = StaticIndex.build(_write_zip(tmp_path), ":memory:", DATASET, TZ)
-    assert built.concrete_trip_ids([]) == {}
+    assert built.frequency_templates([]) == {}
     assert built.instance_trip_calls([]) == []
     built.close()
 
@@ -1692,8 +1692,8 @@ def test_a_frequency_span_of_any_length_is_repeated_in_full(
     zip_path = _zip_from_files(tmp_path, files, "span.zip")
     index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
     try:
-        [(_, concrete)] = index.concrete_trip_ids(["F"]).items()
-        starts = sorted(int(trip_id[2:]) for trip_id in concrete if trip_id != "F")
+        [template] = index.frequency_templates(["F"]).values()
+        starts = [start for start, _row in template.repetitions.starts()]
     finally:
         index.close()
     end_secs = parse_gtfs_time(end)

@@ -32,6 +32,7 @@ from aiomobilitydatabase.feeds.static_index import StaticIndex, TripCall
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _run_calls
 
 from tests.feeds.on_demand import repeated_rows
+from tests.feeds.repetitions import concrete_trip_ids
 from tests.feeds.test_gtfs_rt_conformance import _detour, _run_feeds
 from tests.feeds.test_gtfs_schedule_conformance import (
     _MIDNIGHT,
@@ -405,7 +406,7 @@ def test_a_frequency_template_repeats_keeps_or_fails_by_its_shape(
             "SELECT id, exact_times FROM trips ORDER BY id"
         ).fetchall()
         if anchored:
-            assert index.concrete_trip_ids(["T"]) == {
+            assert concrete_trip_ids(index, ["T"]) == {
                 "T": [
                     "T",
                     "T#21600",

@@ -41,6 +41,7 @@ from aiomobilitydatabase.feeds.static_index import (
 )
 
 from tests.feeds.on_demand import repeated_rows
+from tests.feeds.repetitions import concrete_trip_ids
 
 _BASE_DAY = date(2026, 3, 6)  # a Friday; New York springs forward on the 8th
 _DAYS = 6
@@ -621,7 +622,7 @@ def _check_realtime(pair: _Pair, feed: _Feed, rnd: random.Random) -> None:
         )
         for source in named
     }
-    assert lazy.concrete_trip_ids(named) == {
+    assert concrete_trip_ids(lazy, named) == {
         source: trips for source, trips in expected_concrete.items() if trips
     }
     for stops in (["S0"], ["S2", "S3"]):
