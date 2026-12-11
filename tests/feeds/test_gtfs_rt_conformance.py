@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import pytest
 from google.transit import gtfs_realtime_pb2
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1770,6 +1771,30 @@ def test_a_duplicate_runs_on_a_day_its_original_does_not() -> None:
     board = _run_feeds(_DIRECTED, _board(start), [message])
     assert [(r.trip_id, r.scheduled_departure) for r in board] == [
         ("T-2", datetime(2028, 1, 5, 9, 30, tzinfo=UTC))
+    ]
+
+
+@pytest.mark.parametrize(
+    "copy",
+    [
+        ("T-2", "20260730", "9:30"),
+        ("T-2", "2026-07-30", "09:30:00"),
+        ("T-2", "20260730", "  "),
+        ("T-2", "", "09:30:00"),
+    ],
+)
+def test_a_duplicate_whose_start_is_unreadable_or_absent_makes_no_copy(
+    copy: tuple[str, str, str],
+) -> None:
+    """TripProperties start_date and start_time are "required if
+    schedule_relationship is DUPLICATED": a copy whose start is missing,
+    blank or unreadable names no run, so no copy is shown and the original
+    runs as scheduled."""
+    message = _descriptor_message(_duplicate(copy))
+    board = _run_feeds(_DIRECTED, _board(_EIGHT - timedelta(minutes=30)), [message])
+    assert [(r.trip_id, r.scheduled_departure) for r in board] == [
+        ("T", _EIGHT),
+        ("X", _at(60)),
     ]
 
 

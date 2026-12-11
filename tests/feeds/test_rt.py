@@ -1109,11 +1109,17 @@ def test_trip_updates_cancellation_wins_regardless_of_entity_order(
 def test_trip_updates_start_time_keys() -> None:
     """TripDescriptor.start_time becomes the start_secs key component:
     parsed for trip entries AND cancellations (>24:00:00 supported), while
-    a garbage start_time degrades to None instead of failing the message.
+    a garbage start_time names no run -- the update is left out (it never
+    falls back to the scheduled run) -- instead of failing the message.
     """
     msg = gtfs_realtime_pb2.FeedMessage()
     msg.header.gtfs_realtime_version = "2.0"
-    cases = [("F1", "06:10:00"), ("F2", "25:00:00"), ("F3", "not-a-time")]
+    cases = [
+        ("F1", "06:10:00"),
+        ("F2", "25:00:00"),
+        ("F3", "not-a-time"),
+        ("F4", "  "),  # blank: absent
+    ]
     for i, (trip_id, start_time) in enumerate(cases):
         entity = msg.entity.add()
         entity.id = f"tu-{i}"
@@ -1129,11 +1135,17 @@ def test_trip_updates_start_time_keys() -> None:
     cancel.trip_update.trip.schedule_relationship = (
         gtfs_realtime_pb2.TripDescriptor.CANCELED
     )
+    garbage_cancel = msg.entity.add(id="tu-cancel-garbage")
+    garbage_cancel.trip_update.trip.trip_id = "F2"
+    garbage_cancel.trip_update.trip.start_time = "6:20"
+    garbage_cancel.trip_update.trip.schedule_relationship = (
+        gtfs_realtime_pb2.TripDescriptor.CANCELED
+    )
     updates = trip_updates_from_message(msg)
     assert set(updates.trips) == {
         ("F1", None, 22200),
         ("F2", None, 90000),
-        ("F3", None, None),
+        ("F4", None, None),
     }
     assert updates.canceled_trips == {("F1", None, 22800)}
 
@@ -1141,8 +1153,9 @@ def test_trip_updates_start_time_keys() -> None:
 def test_trip_updates_start_date_keys() -> None:
     """TripDescriptor.start_date becomes the start_date key component:
     parsed for trip entries AND cancellations, while garbage (bad length,
-    non-digits, calendar-invalid dates) degrades to None -- behaving
-    exactly like an absent date -- instead of failing the message.
+    non-digits, calendar-invalid dates) names no run -- the update is left
+    out, never read as an absent date -- instead of failing the message. A
+    blank date is an absent one.
     """
     msg = gtfs_realtime_pb2.FeedMessage()
     msg.header.gtfs_realtime_version = "2.0"
@@ -1152,6 +1165,7 @@ def test_trip_updates_start_date_keys() -> None:
         ("D3", "2026073"),  # wrong length
         ("D4", "2026073a"),  # non-digit
         ("D5", ""),  # absent
+        ("D6", " "),  # blank: absent
     ]
     for i, (trip_id, start_date) in enumerate(cases):
         entity = msg.entity.add()
@@ -1173,10 +1187,8 @@ def test_trip_updates_start_date_keys() -> None:
     updates = trip_updates_from_message(msg)
     assert set(updates.trips) == {
         ("D1", date(2026, 7, 30), None),
-        ("D2", None, None),
-        ("D3", None, None),
-        ("D4", None, None),
         ("D5", None, None),
+        ("D6", None, None),
     }
     assert updates.canceled_trips == {("D1", date(2026, 7, 31), 22200)}
 

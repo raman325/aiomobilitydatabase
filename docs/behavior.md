@@ -268,7 +268,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `None` (as a docked GBFS vehicle's are), and no zone includes it. Any
   vehicle's `current_status` is `None` without a `current_stop_sequence`
   (the spec ignores it then), and its `timestamp` falls back to the
-  message's when it sends none.
+  message's when it sends none. A start stated but unreadable reads as
+  `None`, as an absent one does, but the vehicle rides no run (see
+  "An unreadable start names no run").
 - **Rows name their service day**: `StopArrival.service_date` and
   `UpcomingTrip.service_date` are the GTFS service day of the run a row
   belongs to (an after-midnight departure of Thursday's service, shown
@@ -365,7 +367,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   rebuilt), with `delay_seconds` only where the detour left the schedule
   alone, and "no ETA would be available at the replacement stops". An
   entity listing `start_times` detours only the runs they name -- a plain
-  trip's start is its first departure -- and none if none parses. A
+  trip's start is its first departure -- and none if none can be read
+  (a blank entry is no entry). A
   replacement stop without `travel_time_to_stop` is left out rather than
   given an interpolated time. A modification's selectors name calls of
   the trip's schedule before any detour: a `stop_sequence` names its call
@@ -520,7 +523,22 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   selector naming a trip with one names its every run, as without one),
   and a blank translation gives way to the next usable one. A
   `start_time` hour past what a `timedelta` holds (about 24 billion) is
-  unusable, read as one that doesn't parse.
+  unreadable, as one that doesn't parse.
+- **An unreadable start names no run**: a TripDescriptor whose
+  `start_time` or `start_date` is stated but can't be read (not blank,
+  and not a time or a date: `8:00`, `20261332`) names no run, wherever
+  it is read. GTFS-RT: a descriptor that "does not resolve to a single
+  trip instance ... is considered an error and the entity containing the
+  erroneous TripDescriptor may be discarded by consumers". So it never
+  falls back to the run an absent start would name, nor to every run: a
+  TripUpdate (prediction, cancellation, NEW trip or DUPLICATED copy) with
+  one is left out, a DUPLICATED update whose TripProperties start can't
+  be read makes no copy, an alert selector with one names nothing, and a
+  vehicle with one rides no run's row (a scheduled trip's or a NEW
+  trip's) though it is still returned by `get_vehicles()`. A trip
+  modification's `start_times` entry that can't be read adds no run (a
+  list with no readable entry detours none); a blank entry is no entry,
+  so a list of only blanks restricts nothing.
 - **Boards and journeys can carry their alerts**: `with_alerts=True` on
   `get_arrivals()` and `get_upcoming_trips()` (shaped like `with_vehicles`)
   fills each row's `alerts` with the alerts that apply to it. The library

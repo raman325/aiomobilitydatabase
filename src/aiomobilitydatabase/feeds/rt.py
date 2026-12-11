@@ -632,15 +632,15 @@ def trip_modifications_from_message(
         )
         if not dates:
             continue
-        # A restriction that does not parse restricts to nothing: it is
-        # never widened to every run.
+        # A blank start is none (no entry); one that does not parse names
+        # no run, so a restriction to nothing readable restricts to
+        # nothing: it is never widened to every run.
+        stated = [raw for raw in modifications.start_times if plain_text(raw)]
         starts = (
             frozenset(
-                secs
-                for raw in modifications.start_times
-                if (secs := _lenient_start_secs(raw)) is not None
+                secs for raw in stated if (secs := _lenient_start_secs(raw)) is not None
             )
-            if modifications.start_times
+            if stated
             else None
         )
         for selected in modifications.selected_trips:
@@ -864,6 +864,23 @@ def vehicles_from_message(
             )
         )
     return vehicles
+
+
+def vehicle_run_claims(message: gtfs_realtime_pb2.FeedMessage) -> list[bool]:
+    """Whether each vehicle :func:`vehicles_from_message` reads claims a run.
+
+    In the same order, one per vehicle entity. A vehicle claims the run its
+    trip names: it needs a trip_id, and a start that can be read where it
+    states one -- a vehicle whose start is unreadable names no run
+    (:func:`names_no_run`), so it is on no run's row, though it is still a
+    vehicle where it is.
+    """
+    return [
+        plain_text(entity.vehicle.trip.trip_id) is not None
+        and not names_no_run(entity.vehicle.trip)
+        for entity in message.entity
+        if entity.HasField("vehicle")
+    ]
 
 
 @dataclass(frozen=True)
@@ -1262,13 +1279,31 @@ _Started = (
 def _trip_start_secs(trip: _Started) -> int | None:
     """Parse TripDescriptor.start_time (hours may exceed 24) to seconds.
 
-    Absent, blank or unparseable start_time becomes None, as does one past
-    what a timedelta holds (:func:`_lenient_start_secs`): RT payloads are
-    best-effort, so one producer's garbage start_time must degrade to "no
-    repetition addressed" rather than failing the whole message (the same
-    leniency ``_epoch_to_utc`` applies to garbage timestamps).
+    None when absent or blank, and when it doesn't parse or is past what a
+    timedelta holds (:func:`_lenient_start_secs`): one producer's garbage
+    start_time never fails the whole message. The two Nones differ:
+    :func:`names_no_run` tells an unreadable start from an absent one.
     """
     return _lenient_start_secs(trip.start_time)
+
+
+def names_no_run(trip: _Started) -> bool:
+    """Whether a descriptor states a start that can't be read: it names no run.
+
+    A start_time or start_date that is present (not blank) yet doesn't
+    parse -- or a start_time past what a time holds -- names a run nobody
+    can tell. Applying the descriptor's data to any run could be wrong:
+    not every run, nor the scheduled run an absent start would name. The
+    spec: "If the TripDescriptor does not resolve to a single trip
+    instance ... it is considered an error and the entity containing the
+    erroneous TripDescriptor may be discarded by consumers". A
+    TripUpdate, a vehicle's run claim and an alert selector naming no run
+    are left out; a blank start is an absent one.
+    """
+    return bool(
+        (plain_text(trip.start_date) and _trip_start_date(trip) is None)
+        or (plain_text(trip.start_time) and _trip_start_secs(trip) is None)
+    )
 
 
 def gtfs_time(secs: int | None) -> timedelta | None:
@@ -1284,12 +1319,11 @@ def whole_seconds(time: timedelta) -> int:
 def _trip_start_date(trip: _Started) -> date | None:
     """Parse TripDescriptor.start_date (``YYYYMMDD``) to a date.
 
-    Absent or garbage start_date becomes None -- the same leniency
-    ``_trip_start_secs`` applies to start_time: one producer's malformed
-    date must degrade to "no service day addressed" (behaving exactly
-    like an absent date downstream) rather than failing the whole
-    message. ASCII digits only; calendar-invalid dates (month 13, day 32,
-    year 0) are garbage too.
+    None when absent or blank, and when garbage -- as
+    ``_trip_start_secs`` reads start_time: one producer's malformed date
+    never fails the whole message, and :func:`names_no_run` tells it from
+    an absent one. ASCII digits only; calendar-invalid dates (month 13,
+    day 32, year 0) are garbage too.
     """
     raw = trip.start_date
     if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
@@ -1351,13 +1385,21 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
 def trip_update_records(
     message: gtfs_realtime_pb2.FeedMessage,
 ) -> list[TripUpdateRecord]:
-    """Parse every TripUpdate entity of a message, in feed order, unmatched."""
+    """Parse every TripUpdate entity of a message, in feed order, unmatched.
+
+    One whose TripDescriptor states an unreadable start names no run
+    (:func:`names_no_run`) and is left out: it neither predicts, cancels
+    nor adds any. A DUPLICATED one whose TripProperties start is
+    unreadable names no copy (:func:`_extra_trips`).
+    """
     records: list[TripUpdateRecord] = []
     for entity in message.entity:
         if not entity.HasField("trip_update"):
             continue
         trip_update = entity.trip_update
         trip = trip_update.trip
+        if names_no_run(trip):
+            continue
         properties = trip_update.trip_properties
         records.append(
             TripUpdateRecord(
@@ -1706,12 +1748,10 @@ def _trip_selector(trip: gtfs_realtime_pb2.TripDescriptor) -> TripSelector | Non
     used ... to specify a route-wide alert". Either way the selector names
     nothing readable.
     """
+    if names_no_run(trip):
+        return None
     start_date = _trip_start_date(trip)
     start_secs = _trip_start_secs(trip)
-    if (plain_text(trip.start_date) and start_date is None) or (
-        plain_text(trip.start_time) and start_secs is None
-    ):
-        return None
     trip_id, route_id = plain_text(trip.trip_id), plain_text(trip.route_id)
     if not trip_id and (
         not route_id
