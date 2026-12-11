@@ -322,3 +322,13 @@ def test_a_range_less_skipped_ranges_is_what_is_left(
         for secs in range(first, top + 1)
         if not any(lo <= secs <= hi for lo, hi in skip)
     ]
+
+
+def test_only_repeating_trips_are_remembered(tmp_path: Path) -> None:
+    """Asking whether a thousand realtime trips repeat keeps none of them:
+    the cache holds the feed's repeating trips at most."""
+    index = _index(tmp_path)
+    assert index._frequency_trips_of([f"RT{n}" for n in range(1000)]) == {}
+    assert set(index._frequency_trips_of(["F1", "RT0"])) == {"F1"}
+    assert set(index._frequency_trips) == {"F1"}
+    index.close()

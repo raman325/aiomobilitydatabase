@@ -2118,7 +2118,9 @@ class StaticIndex:
         self._first_date: date | None = None
         self._first_date_known = False
         self._reach: _Reach | None = None
-        self._frequency_trips: dict[str, _Repetitions | None] = {}
+        # The feed's repeating trips, read once; each one's rows, once asked.
+        self._frequency_trip_ids: frozenset[str] | None = None
+        self._frequency_trips: dict[str, _Repetitions] = {}
 
     # -- construction ------------------------------------------------------
 
@@ -3474,8 +3476,15 @@ class StaticIndex:
         return {stop.id: stop for stop in self.stops()}
 
     def _frequency_trips_of(self, trip_ids: Iterable[str]) -> dict[str, _Repetitions]:
-        """Return each of these trips that repeats, its rows read once."""
-        wanted = set(trip_ids)
+        """Return each of these trips that repeats, its rows read once.
+
+        Only the feed's repeating trips are kept: any other id -- a realtime
+        trip's, say -- is looked up in their set, never remembered.
+        """
+        if self._frequency_trip_ids is None:
+            repeating = self._query("SELECT DISTINCT trip_id FROM frequencies")
+            self._frequency_trip_ids = frozenset(trip_id for (trip_id,) in repeating)
+        wanted = self._frequency_trip_ids.intersection(trip_ids)
         missing = _ids(wanted - self._frequency_trips.keys())
         if missing.values:
             rows: dict[str, list[tuple[int, _FrequencyRow, int]]] = {}
@@ -3487,18 +3496,12 @@ class StaticIndex:
                 rows.setdefault(trip_id, []).append(
                     (order, _FrequencyRow(start, end, headway, exact), anchor)
                 )
-            for trip_id in missing.values:
-                held = sorted(rows.get(trip_id, ()), key=lambda row: row[0])
-                self._frequency_trips[trip_id] = (
-                    _Repetitions(trip_id, held[0][2], tuple(row for _, row, _ in held))
-                    if held
-                    else None
+            for trip_id, held in rows.items():
+                held.sort(key=lambda row: row[0])
+                self._frequency_trips[trip_id] = _Repetitions(
+                    trip_id, held[0][2], tuple(row for _, row, _ in held)
                 )
-        return {
-            trip_id: repetitions
-            for trip_id in wanted
-            if (repetitions := self._frequency_trips[trip_id]) is not None
-        }
+        return {trip_id: self._frequency_trips[trip_id] for trip_id in wanted}
 
     def _named_repetitions(
         self, trip_ids: Iterable[str]
