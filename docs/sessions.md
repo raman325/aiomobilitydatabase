@@ -26,3 +26,17 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+A `MobilityDatabaseClient` made on its own owns the session it creates when
+none is passed: `close()` closes it, and the next request opens a new one.
+An injected session it never closes; once you close it, a request raises
+`RuntimeError`.
+
+`MobilityFeedsClient` follows one rule for everything it hands out: feed
+handles, `public_catalog` and `catalog` take the feeds client's session at
+each request. With no session passed, `close()` closes the one it owns; an
+object kept past `close()` and used again opens a new owned session, which
+the next `close()` closes. With an injected session, everything uses it, and
+nothing closes it. So `catalog` never owns a session itself: its own
+`close()` closes nothing, and after the feeds client's `close()` the
+property makes a new catalog client (one kept from before goes on working).
