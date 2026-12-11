@@ -1466,16 +1466,6 @@ class ScheduledTrip:
     block_id: str | None
 
 
-def _days(first: date, last: date, *, backward: bool = False) -> Iterator[date]:
-    """Yield the dates from ``first`` through ``last``, lazily; or last to first."""
-    for offset in range(max((last - first).days + 1, 0)):
-        yield (
-            last - timedelta(days=offset)
-            if backward
-            else first + timedelta(days=offset)
-        )
-
-
 class _RunQuery(NamedTuple):
     """One trip's runs to choose among: its service, span, and the instant."""
 
@@ -3459,43 +3449,66 @@ class StaticIndex:
                     pattern.added.sort()
             self._patterns.update(patterns)
 
-    def _next_service_day(self, service_id: str, day: date) -> date | None:
-        """Return the first day on or after ``day`` the service can run.
+    def _next_service_day(
+        self, service_id: str, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the first day on or after ``day`` the service runs; or before.
 
         The nearer of its calendar.txt weekdays within range (a week at
         most to look through) and its next ADDED date, skipping REMOVED
-        dates; None if neither is left.
+        dates; None if neither is left. ``backward``: the last day on or
+        before ``day``. Either way a gap between runs is jumped, never
+        walked day by day: the work is a week of weekdays plus one step
+        per REMOVED date the feed lists.
         """
         self._load_patterns([service_id])
         pattern = self._patterns[service_id]
         if pattern is None:
             return None
-        candidate = self._next_possible_day(pattern, day)
+        step = timedelta(days=-1 if backward else 1)
+        end = date.min if backward else date.max
+        candidate = self._next_possible_day(pattern, day, backward=backward)
         while candidate is not None and candidate in pattern.removed:
-            if candidate == date.max:
+            if candidate == end:
                 return None
-            candidate = self._next_possible_day(pattern, candidate + timedelta(days=1))
+            candidate = self._next_possible_day(
+                pattern, candidate + step, backward=backward
+            )
         return candidate
 
     @staticmethod
-    def _next_possible_day(pattern: _ServicePattern, day: date) -> date | None:
-        """Return the nearer of the next weekday in range and next ADDED date."""
+    def _next_possible_day(
+        pattern: _ServicePattern, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the nearer of the next weekday in range and next ADDED date.
+
+        ``backward``: the nearer of the previous ones, on or before ``day``.
+        """
         best: date | None = None
         if pattern.weekly is not None:
             weekdays, lo, hi = pattern.weekly
-            candidate = max(day, lo)
+            step = timedelta(days=-1 if backward else 1)
+            end = date.min if backward else date.max
+            candidate = min(day, hi) if backward else max(day, lo)
             for _ in range(7):
-                if candidate > hi:
+                if not lo <= candidate <= hi:
                     break
                 if weekdays[candidate.weekday()]:
                     best = candidate
                     break
-                if candidate == date.max:
+                if candidate == end:
                     break
-                candidate += timedelta(days=1)
-        index = bisect.bisect_left(pattern.added, day)
-        if index < len(pattern.added) and (best is None or pattern.added[index] < best):
-            best = pattern.added[index]
+                candidate += step
+        if backward:
+            index = bisect.bisect_right(pattern.added, day) - 1
+            if index >= 0 and (best is None or pattern.added[index] > best):
+                best = pattern.added[index]
+        else:
+            index = bisect.bisect_left(pattern.added, day)
+            if index < len(pattern.added) and (
+                best is None or pattern.added[index] < best
+            ):
+                best = pattern.added[index]
         return best
 
     def _first_day_reaching(self, at: datetime, secs: int) -> date | None:
@@ -4056,7 +4069,6 @@ class StaticIndex:
         today = self._service_day_of(now)
         first_dates = self._service_first_dates()
         last_dates = self._service_last_dates()
-        active_by_day: dict[date, set[str]] = {}
         current: dict[str, date] = {}
         for trip_id, service_id, repetition, start_secs, end_secs in trips:
             if start_secs is None or end_secs is None or repetition is not None:
@@ -4065,8 +4077,8 @@ class StaticIndex:
                 continue  # longer than a day: start_date required
             if end_secs < start_secs:
                 continue  # arriving before it departs: times that name no run
-            # Only the days its own service can run: a walk never crosses
-            # years of a calendar the trip has no part in.
+            # Only the days its own service runs: the search jumps between
+            # them (see _nearest_run), never across a gap day by day.
             lower, upper = first_dates.get(service_id), last_dates.get(service_id)
             if lower is None or upper is None:
                 continue
@@ -4074,7 +4086,6 @@ class StaticIndex:
                 _RunQuery(service_id, start_secs, end_secs, now),
                 lower,
                 min(upper, today),
-                active_by_day,
             )
             if day is not None:
                 current[trip_id] = day
@@ -4140,13 +4151,7 @@ class StaticIndex:
             spans.append((trip_id, service_id, repetition, start, end))
         return spans
 
-    def _nearest_run(
-        self,
-        query: _RunQuery,
-        lower: date,
-        upper: date,
-        active_by_day: dict[date, set[str]],
-    ) -> date | None:
+    def _nearest_run(self, query: _RunQuery, lower: date, upper: date) -> date | None:
         """Return the day of the run nearest ``query.now`` in [lower, upper].
 
         Under way is distance zero; otherwise the gap to a run's first
@@ -4155,16 +4160,25 @@ class StaticIndex:
         """
         service_id, start_secs, end_secs, now = query
 
-        def running(days: Iterable[date], most: int) -> list[date]:
+        def running(
+            first: date, last: date, most: int, *, backward: bool = False
+        ) -> list[date]:
+            """Up to ``most`` days in [first, last] the service runs on.
+
+            From ``first`` on, or from ``last`` back: jumping between the
+            service's own days (see :meth:`_next_service_day`), so a gap of
+            millennia between two runs costs nothing.
+            """
             found: list[date] = []
-            for day in days:
-                active = active_by_day.get(day)
-                if active is None:
-                    active = active_by_day[day] = self.active_service_ids(day)
-                if service_id in active:
-                    found.append(day)
-                    if len(found) == most:
-                        break
+            step = timedelta(days=-1 if backward else 1)
+            day = self._next_service_day(
+                service_id, last if backward else first, backward=backward
+            )
+            while day is not None and first <= day <= last and len(found) < most:
+                found.append(day)
+                if day == (first if backward else last):
+                    break  # the range's end; date.min or date.max too
+                day = self._next_service_day(service_id, day + step, backward=backward)
             return found
 
         if lower > upper:
@@ -4180,7 +4194,7 @@ class StaticIndex:
             last_started = upper if to_come is None else to_come - timedelta(days=1)
             # The latest started run is the nearest of those (later runs end
             # later).
-            started = running(_days(lower, last_started, backward=True), 1)
+            started = running(lower, last_started, 1, backward=True)
             latest = started[0] if started else None
             run = self._run_span(latest, start_secs, end_secs) if latest else None
             if latest is not None and run is not None and latest > lower:
@@ -4193,9 +4207,9 @@ class StaticIndex:
                     lower, before, end_secs, min(now, run[1])
                 )
                 if tie_from is not None:
-                    started += running(_days(tie_from, before, backward=True), 1)
+                    started += running(tie_from, before, 1, backward=True)
         # Two runs to come can tie too: two dates sharing one start.
-        coming = running(_days(to_come, upper), 2) if to_come is not None else []
+        coming = running(to_come, upper, 2) if to_come is not None else []
         distances: list[tuple[timedelta, date]] = []
         for day in started:
             if (span := self._run_span(day, start_secs, end_secs)) is not None:

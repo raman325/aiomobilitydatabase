@@ -386,3 +386,56 @@ def test_a_run_whose_day_cannot_be_dated_is_no_current_run(tmp_path: Path) -> No
     )
     at = datetime(1, 1, 5, tzinfo=UTC)
     assert index.current_service_dates(["T1"], at) == {}
+
+
+@pytest.mark.parametrize(
+    ("calendar", "calendar_dates", "expected"),
+    [
+        pytest.param(
+            "",
+            "ALL,00100101,1\nALL,90000101,1\n",
+            date(10, 1, 1),
+            id="added-dates-millennia-apart",
+        ),
+        pytest.param(
+            "ALL,1,0,0,0,0,0,0,00100101,00101231\n",
+            "ALL,90000101,1\n",
+            date(10, 12, 27),  # the last Monday of year 10
+            id="a-calendar-that-ended-millennia-ago",
+        ),
+        pytest.param(
+            "ALL,1,1,1,1,1,1,1,00100101,20260729\n",
+            "".join(f"ALL,202607{day:02},2\n" for day in range(1, 30)),
+            date(2026, 6, 30),  # every July day up to today is REMOVED
+            id="removed-dates-skipped-one-by-one",
+        ),
+    ],
+)
+def test_a_gap_in_service_is_jumped_not_walked(
+    tmp_path: Path, calendar: str, calendar_dates: str, expected: date
+) -> None:
+    """A service whose runs lie millennia apart: the current run is found by
+    jumping between the days the service runs -- a handful of reads, plus
+    one step per REMOVED date the feed lists -- never by reading every day
+    of the gap (2.9 million days took 16 seconds).
+    """
+    index = _index(
+        tmp_path,
+        calendar=calendar,
+        calendar_dates=calendar_dates,
+        stop_times=_TWO_STOPS,
+    )
+    reads = 0
+    query = index._query
+
+    def counted(*args: object) -> object:
+        nonlocal reads
+        reads += 1
+        return query(*args)  # type: ignore[arg-type]
+
+    with patch.object(index, "_query", counted):
+        found = index.current_service_dates(
+            ["T1"], datetime(2026, 7, 30, 12, tzinfo=UTC)
+        )
+    assert found == {"T1": expected}
+    assert reads < 10
