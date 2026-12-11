@@ -1065,3 +1065,74 @@ def test_every_row_ends_where_the_schedule_can_be_read() -> None:
         }
 
     _run(index, body, message)
+
+
+@pytest.mark.parametrize(
+    ("detour_start", "update_start", "run"),
+    [
+        # No update: the start names the repetition whose slot holds it.
+        ("08:07:00", None, "F#28800"),
+        ("08:00:00", None, "F#28800"),
+        # An update moves that slot's run to its own start; a detour naming
+        # any start in the slot selects it there.
+        ("08:07:00", "08:07:00", "F#29220"),
+        ("08:03:00", "08:07:00", "F#29220"),
+        ("08:00:00", "08:07:00", "F#29220"),
+    ],
+)
+def test_a_detour_selects_an_exact_times_0_run_by_its_slot(
+    detour_start: str, update_start: str | None, run: str
+) -> None:
+    """F repeats every ten minutes from 08:00, exact_times=0, so a start
+    there "may be arbitrary": a detour's start_times, like a TripUpdate's,
+    a cancellation's or a vehicle's start, names the run in the headway
+    slot holding it. The detour drops S1 from that run, and only that one.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,08:30:00,600,0\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("F")
+    selection.service_dates.append("20260730")
+    selection.start_times.append(detour_start)
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    if update_start is not None:
+        update = message.entity.add(id="tu").trip_update
+        update.trip.trip_id = "F"
+        update.trip.start_date = "20260730"
+        update.trip.start_time = update_start
+        update.stop_time_update.add(stop_sequence=1).departure.delay = 0
+    start = _MIDNIGHT + timedelta(hours=8)
+
+    async def boards(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        found = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=None), ArrivalsQuery(["S2"], limit=None)],
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+        return [[_arrival(row) for row in rows] for rows in found]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        at_s1, at_s2 = await boards(handle)
+        assert [row[0] for row in at_s1] == ["F#29400", "F#30000"]
+        assert [(row[0], row[6]) for row in at_s2] == [
+            (run, True),
+            ("F#29400", False),
+            ("F#30000", False),
+        ]
+        _up_front(handle)
+        assert await boards(handle) == [at_s1, at_s2]
+
+    _run(index, body, message)

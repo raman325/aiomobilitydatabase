@@ -1601,6 +1601,38 @@ def _detour_selection(
     return named, every, listed
 
 
+def _slotted(
+    entities: Sequence[TripModifications], slots: Mapping[tuple[str, int], int]
+) -> list[TripModifications]:
+    """Return ``entities`` with each start they list read by the slot rule.
+
+    An exact_times=0 trip's start "may be arbitrary": as for a TripUpdate,
+    a cancellation or a vehicle, a detour's start_times name the run in
+    the headway slot holding them (``slots``, see
+    :meth:`StaticIndex.slot_starts`), so each becomes that slot's start.
+    An entity whose trips read a start differently is split into one per
+    trip, in its place: a run's modifications keep their entity order.
+    """
+    found: list[TripModifications] = []
+    for entity in entities:
+        starts = entity.start_secs
+        trips = dict.fromkeys(entity.trip_ids)
+        if starts is None or not any(
+            (trip, secs) in slots for trip in trips for secs in starts
+        ):
+            found.append(entity)
+            continue
+        found.extend(
+            replace(
+                entity,
+                trip_ids=[trip],
+                start_secs=frozenset(slots.get((trip, secs), secs) for secs in starts),
+            )
+            for trip in trips
+        )
+    return found
+
+
 def _applicable(
     entities: Sequence[TripModifications],
     source_trip_id: str,
@@ -1614,7 +1646,8 @@ def _applicable(
     which the caller's run does), and of those listing ``start_times``
     only the run whose own start -- "the start times in the real-time trip
     descriptor": a repetition's, a headway-based run's, a plain trip's
-    first departure -- is listed.
+    first departure -- is listed. An exact_times=0 run's start is its
+    slot's, as the entities' starts are (see :func:`_slotted`).
     """
     return [
         modification
@@ -4813,7 +4846,9 @@ class TransitFeedHandle:
         that operates (see below) -- it is a scheduled run on a new
         schedule, and replaces nothing. A run of an exact_times=0 trip, at
         whatever start, stands in for the repetition whose headway slot
-        holds it (see :meth:`StaticIndex.slot_runs`). A run the detours of
+        holds it (see :meth:`StaticIndex.slot_runs`), and the start_times
+        of ``modifications`` name runs the same way (:func:`_slotted`). A
+        run the detours of
         ``modifications`` select is rebuilt (see :meth:`_detoured_runs`;
         ``rt_stops`` define any stop only realtime does, and only runs that
         can reach ``wanted_stops`` within ``window``, when given, are
@@ -4826,6 +4861,18 @@ class TransitFeedHandle:
         ``vp_messages``, indexed by the run each claims. Caller holds the
         reader guard.
         """
+        modifications = _slotted(
+            modifications,
+            await self._index_read(
+                self._index.slot_starts,
+                {
+                    (trip, secs)
+                    for entity in modifications
+                    for trip in entity.trip_ids
+                    for secs in entity.start_secs or ()
+                },
+            ),
+        )
         descriptor = gtfs_realtime_pb2.TripDescriptor
         removals = (descriptor.CANCELED, descriptor.DELETED)
         # Not in the schedule (a DUPLICATED copy's original is found below):
@@ -4973,7 +5020,7 @@ class TransitFeedHandle:
             """Return the run as the detours selecting it rebuild it, if any do."""
             run = slot.run
             applicable = _applicable(
-                modifications, run.source_trip_id, run.service_date, run.start_secs
+                modifications, run.source_trip_id, run.service_date, slot.slot_start
             )
             calls = (
                 _modified_calls(run, applicable, realtime_stops, stops_by_id)

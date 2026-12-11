@@ -3603,21 +3603,15 @@ class StaticIndex:
         nothing here.
         """
         keys = [key for key in keys if key[1] is not None and key[2] is not None]
-        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        slots = self.slot_starts(
+            (source, secs) for source, _day, secs in keys if secs is not None
+        )
         taken: dict[K, tuple[int, str, date]] = {}
         for key in keys:
             source, day, secs = key
             assert day is not None and secs is not None
-            repetitions = trips.get(source)
-            # The slot holding a start is the latest repetition's at or
-            # before it: the next repetition starts after it.
-            start = None if repetitions is None else repetitions.latest_by(secs)
-            if repetitions is None or start is None:
-                continue
-            row = repetitions.row_of(start)
-            assert row is not None
-            # Exact times: a run of its own, no slot.
-            if row.exact_times == 0 and secs < start + row.headway:
+            start = slots.get((source, secs))
+            if start is not None:
                 taken[key] = (start, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
@@ -3649,6 +3643,32 @@ class StaticIndex:
                     ],
                 ),
             )
+        return found
+
+    def slot_starts(
+        self, starts: Iterable[tuple[str, int]]
+    ) -> dict[tuple[str, int], int]:
+        """Return the headway slot holding each (trip id, start), where one does.
+
+        The slot of an exact_times=0 trip's start is the latest repetition
+        at or before it (the next one starts after it), for one headway:
+        the start of the repetition a realtime run at that start takes the
+        place of (see :meth:`slot_runs`). A start of any other trip, or in
+        no such slot, has none.
+        """
+        pairs = set(starts)
+        trips = self._frequency_trips_of(source for source, _secs in pairs)
+        found: dict[tuple[str, int], int] = {}
+        for source, secs in pairs:
+            repetitions = trips.get(source)
+            start = None if repetitions is None else repetitions.latest_by(secs)
+            if repetitions is None or start is None:
+                continue
+            row = repetitions.row_of(start)
+            assert row is not None
+            # Exact times: a run of its own, no slot.
+            if row.exact_times == 0 and secs < start + row.headway:
+                found[source, secs] = start
         return found
 
     def instance_trip_calls(

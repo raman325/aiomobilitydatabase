@@ -2711,11 +2711,13 @@ def test_a_run_at_a_stop_only_realtime_defines_carries_that_stop() -> None:
     ]
 
 
-def test_a_detour_naming_start_times_selects_runs_by_their_own_start() -> None:
+def test_a_detour_naming_start_times_selects_runs_by_their_slot() -> None:
     """A detour listing start_times selects "the start times in the
-    real-time trip descriptor": one naming 08:12 rebuilds the 08:12 run;
-    one naming only the slot's 08:10 start leaves the 08:12 run in that
-    slot as scheduled. Its update predicts it either way."""
+    real-time trip descriptor", which on an exact_times=0 trip "may be
+    arbitrary": as for any descriptor, a start names the run in the
+    headway slot holding it. One naming 08:12, or the slot's 08:10 start,
+    rebuilds the 08:12 run in that slot; one naming 08:22 (the next slot)
+    leaves it as scheduled. Its update predicts it either way."""
     files = {
         **_THREE_STOPS,
         "frequencies.txt": (
@@ -2725,6 +2727,7 @@ def test_a_detour_naming_start_times_selects_runs_by_their_own_start() -> None:
     for start_time, s0 in (
         ("08:12:00", ("T#29520", "S0", _at(12), None, _at(13), False)),
         ("08:10:00", ("T#29520", "S0", _at(12), None, _at(13), False)),
+        ("08:22:00", ("T#29520", "S0", _at(12), None, _at(13), False)),
     ):
         message = _descriptor_message(
             _slot_update("08:12:00", stops=[{"stop": "S0", "departure": _at(13)}])
@@ -2735,7 +2738,7 @@ def test_a_detour_naming_start_times_selects_runs_by_their_own_start() -> None:
         rows = [row for row in board if row[0] in {"T#29400", "T#29520"}]
         assert rows[0] == s0
         # Rebuilt, the run calls at S2 in S1's place; otherwise it keeps S1.
-        assert ("S1" in {row[1] for row in rows}) is (start_time == "08:10:00")
+        assert ("S1" in {row[1] for row in rows}) is (start_time == "08:22:00")
 
 
 # T calls at S0 08:00, S1 08:10, S2 08:20; S3 is served by no trip.
