@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 from google.transit import gtfs_realtime_pb2
 
+from .._geo import _place
 from ._freshness import Response, Validators, header_fields, request_fields
 from ._freshness import hops as _hops
 from ._language import is_preferred_language
@@ -778,14 +779,15 @@ def vehicles_from_message(
         vehicle = entity.vehicle
         # Position is optional: a vehicle may say only which trip and stop.
         # A coordinate that isn't finite (a float field can carry NaN or
-        # infinity) makes no position, as in GBFS: no place to show or to
-        # test against a zone. Bearing, speed and odometer are read alone:
-        # the spec doesn't tie them to the fix (speed is measured, bearing
-        # may point at the next stop, odometer is the vehicle's reading).
+        # infinity), or a latitude past a pole, makes no position, as in
+        # GBFS: no place to show or to test against a zone. Bearing, speed
+        # and odometer are read alone: the spec doesn't tie them to the fix
+        # (speed is measured, bearing may point at the next stop, odometer
+        # is the vehicle's reading).
         positioned = (
             vehicle.HasField("position")
-            and math.isfinite(vehicle.position.latitude)
-            and math.isfinite(vehicle.position.longitude)
+            and _place(vehicle.position.latitude, vehicle.position.longitude)
+            is not None
         )
         trip_id = plain_text(vehicle.trip.trip_id)
         route_id = plain_text(vehicle.trip.route_id) or (

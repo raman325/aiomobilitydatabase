@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
+from .._geo import _place
 from .._http import CREDENTIAL_HEADERS
 from .._json import loads as json_loads
 from ._documents import cached_document
@@ -231,6 +232,19 @@ def _coordinate(value: Any) -> float | None:
     except (OverflowError, ValueError):
         return None
     return coordinate if math.isfinite(coordinate) else None
+
+
+def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
+    """Return a row's ``lat``/``lon`` as given, or None for no position.
+
+    None when either cell is unknown (:func:`_coordinate`: half a position
+    is no position) or the two are no place (a latitude past a pole, see
+    :func:`~.geo.in_circle`): no place to show or to test against a zone.
+    """
+    latitude, longitude = _coordinate(row.get("lat")), _coordinate(row.get("lon"))
+    if latitude is None or longitude is None or _place(latitude, longitude) is None:
+        return None
+    return latitude, longitude
 
 
 def _vehicle_types(value: Any) -> Mapping[str, int] | None:
@@ -889,10 +903,7 @@ class GbfsFeedHandle:
         status_by_id = {_record_id(row.get("station_id")): row for row in status_rows}
         stations: list[GbfsStation] = []
         for info in info_rows:
-            latitude = _coordinate(info.get("lat"))
-            longitude = _coordinate(info.get("lon"))
-            if latitude is None or longitude is None:
-                latitude = longitude = None  # half a position is no position
+            latitude, longitude = _position(info) or (None, None)
             if zone is not None and (
                 latitude is None
                 or longitude is None
@@ -953,7 +964,7 @@ class GbfsFeedHandle:
             return {}
         rows = _rows(await self._document("station_information", endpoints), "stations")
         return {
-            station_id: (_coordinate(row.get("lat")), _coordinate(row.get("lon")))
+            station_id: _position(row) or (None, None)
             for row in rows
             if (station_id := _record_id(row.get("station_id"))) is not None
         }
@@ -996,21 +1007,16 @@ class GbfsFeedHandle:
             raise
         station_at = (
             await self._station_positions(endpoints)
-            if zone is not None
-            and any(
-                _coordinate(row.get("lat")) is None
-                or _coordinate(row.get("lon")) is None
-                for row in rows
-            )
+            if zone is not None and any(_position(row) is None for row in rows)
             else {}
         )
         vehicles: list[GbfsVehicle] = []
         for row in rows:
             vehicle_id = _record_id(row.get(id_key))
-            latitude = _coordinate(row.get("lat"))
-            longitude = _coordinate(row.get("lon"))
+            found = _position(row)
+            latitude, longitude = found or (None, None)
             station_id = _record_id(row.get("station_id"))
-            located = latitude is not None and longitude is not None
+            located = found is not None
             if vehicle_id is None or not (located or station_id is not None):
                 continue
             position = (
