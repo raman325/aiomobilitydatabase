@@ -1757,3 +1757,29 @@ def test_180_and_minus_180_are_one_meridian(latitude: float) -> None:
         )
         assert distance_to_box_m(zone, west) == 0.0
         assert distance_to_box_m(zone, east) == 0.0
+
+
+@given(
+    lat1=st.floats(-90, 90),
+    lat2=st.floats(-90, 90),
+    longitude=st.floats(-540, 540),
+)
+@example(lat1=-0.8216843234506257, lat2=-9.091608338027143, longitude=-88.1751507338082)
+@example(lat1=8.783777049867538, lat2=36.547337171813666, longitude=-117.71733543154167)
+@settings(max_examples=500)
+def test_180_and_minus_180_measure_alike_from_any_point(
+    lat1: float, lat2: float, longitude: float
+) -> None:
+    """One meridian, one distance, to the last bit: the difference past
+    180 is turned exactly, not rounded twice (once by the subtraction,
+    again by the turn)."""
+    for lat_a, lon_a, lat_b, lon_b in (
+        (lat1, 180.0, lat2, longitude),
+        (lat2, longitude, lat1, 180.0),
+    ):
+        flipped = (
+            (lat_a, -180.0, lat_b, lon_b)
+            if lon_a == 180.0
+            else (lat_a, lon_a, lat_b, -180.0)
+        )
+        assert great_circle_m(lat_a, lon_a, lat_b, lon_b) == great_circle_m(*flipped)

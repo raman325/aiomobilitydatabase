@@ -163,13 +163,16 @@ def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     # Each wrapped first, exactly: a longitude far past 180 is still its
     # meridian, which the difference of two such floats would round away.
-    difference = _wrapped_longitude(lon2) - _wrapped_longitude(lon1)
+    lon1, lon2 = _wrapped_longitude(lon1), _wrapped_longitude(lon2)
+    difference = lon2 - lon1
     # Read modulo 360, onto [-180, 180]: 180 and -180 are one meridian, a
-    # zero difference. Exact, as the difference is within [-360, 360].
+    # zero difference. The turn is taken from the exact difference, rounded
+    # once (fsum): taken from the rounded one, it rounds again, and 180 and
+    # -180 would measure differently from one point.
     if difference > _HALF_TURN_DEG:
-        difference -= _FULL_TURN_DEG
+        difference = math.fsum((lon2, -lon1, -_FULL_TURN_DEG))
     elif difference < -_HALF_TURN_DEG:
-        difference += _FULL_TURN_DEG
+        difference = math.fsum((lon2, -lon1, _FULL_TURN_DEG))
     dlambda = math.radians(difference)
     sin_dlambda, cos_dlambda = math.sin(dlambda), math.cos(dlambda)
     cos_phi1, sin_phi1 = math.cos(phi1), math.sin(phi1)
