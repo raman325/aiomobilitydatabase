@@ -42,13 +42,15 @@ class Circle:
         """Return latitude/longitude boxes that together cover the circle.
 
         For the catalog's ``dataset_latitudes``/``dataset_longitudes``
-        filters, one query per box. A feed's box meets the circle only if it
-        passes ``partially_enclosed`` or ``completely_enclosed`` (the API's
+        filters. A feed box with area meets the circle only if it passes
+        ``partially_enclosed`` or ``completely_enclosed`` (the API's
         default) for a box: the first leaves out a feed box the query box
-        covers, the second one that crosses its edge. So query both and
-        merge; a feed found more than once is one feed. The catalog
-        clients' ``get_gtfs_feeds_in`` and ``get_gbfs_feeds_in`` do this,
-        and test each feed's box against the circle itself.
+        covers, the second one that crosses its edge; a box of zero width
+        or height may pass neither (the API client's ``get_gtfs_feeds_in``
+        also asks each box's latitude and longitude bands for those). The
+        catalog clients' ``get_gtfs_feeds_in`` and ``get_gbfs_feeds_in``
+        find every feed box meeting a box, a feed found more than once
+        being one feed, and test each against the circle itself.
 
         Padded as :func:`in_circle`'s prefilter, so every point the circle
         holds is in a box: one box, or two split at the antimeridian,
@@ -375,11 +377,10 @@ def feeds_in[FeedT: _Boxed](zone: Circle, feeds: Iterable[FeedT]) -> list[FeedT]
     can't return, a box past 180 degrees of longitude or one near a centre
     off the globe. So the API client and the public catalog give the same
     answer for the same data, except where the public catalog's
-    differences apply (unpublished GBFS systems; boxes of zero width or
-    height, which are the segment or point they cover here, where the
-    API's answer depends on its GEOS version: see ``feeds._bounds``). A
-    feed with no box is in no zone, and a zone holding no point (no
-    bounding box) holds no feed.
+    differences apply (unpublished GBFS systems); a box of zero width or
+    height is the segment or point it covers, for both. A feed with no box
+    is in no zone, and a zone holding no point (no bounding box) holds no
+    feed.
 
     Ordered by that distance, then by id (code point order; a feed without
     one after those with one, in the order given).

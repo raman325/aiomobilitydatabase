@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -128,6 +129,52 @@ def _query(
     }
 
 
+def _outward(low: float, high: float) -> tuple[float, float]:
+    return math.nextafter(low, -math.inf), math.nextafter(high, math.inf)
+
+
+def _ranges_query(
+    latitudes: tuple[float, float],
+    longitudes: tuple[float, float],
+    method: BoundingFilterMethod,
+    *,
+    offset: int,
+    limit: int = 2500,
+) -> dict[str, str]:
+    return {
+        "limit": str(limit),
+        "offset": str(offset),
+        "dataset_latitudes": f"{latitudes[0]!r},{latitudes[1]!r}",
+        "dataset_longitudes": f"{longitudes[0]!r},{longitudes[1]!r}",
+        "bounding_filter_method": method.value,
+    }
+
+
+def _plan(box: BoundingBox, *, offset: int = 0, limit: int = 2500) -> list[dict]:
+    """The three queries asked for a box, in order: ``partially_enclosed``
+    for it, then ``completely_enclosed`` for its latitudes around the globe
+    and for its longitudes pole to pole, each band a float step wider."""
+    latitudes = (box.minimum_latitude or 0.0, box.maximum_latitude or 0.0)
+    longitudes = (box.minimum_longitude or 0.0, box.maximum_longitude or 0.0)
+    return [
+        _query(box, PARTIALLY, offset=offset, limit=limit),
+        _ranges_query(
+            _outward(*latitudes),
+            _outward(-180.0, 180.0),
+            COMPLETELY,
+            offset=offset,
+            limit=limit,
+        ),
+        _ranges_query(
+            _outward(-90.0, 90.0),
+            _outward(*longitudes),
+            COMPLETELY,
+            offset=offset,
+            limit=limit,
+        ),
+    ]
+
+
 def _ids(feeds: list[Any]) -> list[str | None]:
     return [feed.id for feed in feeds]
 
@@ -135,7 +182,7 @@ def _ids(feeds: list[Any]) -> list[str | None]:
 # -- GTFS --------------------------------------------------------------------------
 
 
-async def test_both_methods_are_asked_for_the_circles_box(
+async def test_the_three_queries_are_asked_for_the_circles_box(
     mock_api: MockApi, client: MobilityDatabaseClient
 ) -> None:
     zone = Circle(0.0, 0.0, 10_000.0)
@@ -153,10 +200,40 @@ async def test_both_methods_are_asked_for_the_circles_box(
     )
     feeds = await client.get_gtfs_feeds_in(zone)
     assert _ids(feeds) == ["mdb-1", "mdb-2", "mdb-3"]
-    assert _sent(mock_api, GTFS_PATH) == [
-        _query(box, PARTIALLY, offset=0),
-        _query(box, COMPLETELY, offset=0),
-    ]
+    assert _sent(mock_api, GTFS_PATH) == _plan(box)
+
+
+async def test_a_box_of_zero_height_or_width_meeting_the_zone_is_found(
+    mock_api: MockApi, client: MobilityDatabaseClient
+) -> None:
+    """A box of zero height through the centre, reaching past the zone's
+    box, passes neither ``partially_enclosed`` for that box (a segment has
+    another dimension) nor ``completely_enclosed`` (it reaches past): the
+    latitude band finds it. One of zero width, the longitude band; a point
+    inside, either."""
+    zone = Circle(0.0, 0.0, 10_000.0)
+    (box,) = zone.bounding_boxes()
+    asked = Box(
+        box.minimum_latitude or 0.0,
+        box.maximum_latitude or 0.0,
+        box.minimum_longitude or 0.0,
+        box.maximum_longitude or 0.0,
+    )
+    flat = _box(0, 0, -1, 1)
+    assert not matches(PARTIALLY, _as_box(flat), asked)
+    assert not matches(COMPLETELY, _as_box(flat), asked)
+    _token(mock_api)
+    serve_gtfs(
+        mock_api,
+        [
+            gtfs("flat", flat),
+            gtfs("upright", _box(-1, 1, 0.05, 0.05)),  # 5.6 km
+            gtfs("point", _box(0.01, 0.01, 0.01, 0.01)),  # 1.6 km
+            gtfs("far", _box(1, 1, -1, 1)),  # flat, 111 km north
+        ],
+    )
+    feeds = await client.get_gtfs_feeds_in(zone)
+    assert _ids(feeds) == ["flat", "point", "upright"]
 
 
 async def test_each_method_alone_misses_a_feed(
@@ -207,11 +284,16 @@ async def test_a_circle_across_the_antimeridian_asks_both_boxes(
     )
     feeds = await client.get_gtfs_feeds_in(zone)
     assert _ids(feeds) == ["mdb-4", "mdb-1", "mdb-2"]
+    # The two boxes share their latitudes, so their latitude band: asked once.
+    west_partially, latitude_band, west_band = _plan(west)
+    east_partially, same_band, east_band = _plan(east)
+    assert same_band == latitude_band
     assert _sent(mock_api, GTFS_PATH) == [
-        _query(west, PARTIALLY, offset=0),
-        _query(west, COMPLETELY, offset=0),
-        _query(east, PARTIALLY, offset=0),
-        _query(east, COMPLETELY, offset=0),
+        west_partially,
+        latitude_band,
+        west_band,
+        east_partially,
+        east_band,
     ]
 
 
@@ -230,16 +312,13 @@ async def test_a_circle_holding_a_pole_asks_every_longitude(
         ],
     )
     assert _ids(await client.get_gtfs_feeds_in(zone)) == ["mdb-1"]
-    assert _sent(mock_api, GTFS_PATH) == [
-        _query(box, PARTIALLY, offset=0),
-        _query(box, COMPLETELY, offset=0),
-    ]
+    assert _sent(mock_api, GTFS_PATH) == _plan(box)
 
 
 async def test_a_feed_found_twice_is_one_feed(
     mock_api: MockApi, client: MobilityDatabaseClient
 ) -> None:
-    """A box equal to the query's passes both methods."""
+    """A box equal to the query's passes two of its queries."""
     zone = Circle(0.0, 0.0, 10_000.0)
     (box,) = zone.bounding_boxes()
     same = _box(
@@ -251,7 +330,7 @@ async def test_a_feed_found_twice_is_one_feed(
     _token(mock_api)
     serve_gtfs(mock_api, [gtfs("mdb-1", same)])
     assert _ids(await client.get_gtfs_feeds_in(zone)) == ["mdb-1"]
-    assert len(_sent(mock_api, GTFS_PATH)) == 2
+    assert len(_sent(mock_api, GTFS_PATH)) == 3
 
 
 async def test_a_feed_without_an_id_found_twice_is_one_feed(
@@ -308,14 +387,11 @@ async def test_every_page_is_read(
     serve_gtfs(mock_api, [*holding, *inner])
     feeds = await client.get_gtfs_feeds_in(zone)
     assert sorted(_ids(feeds)) == [f"mdb-{i}" for i in range(9)]
-    # Up to a short page: five feeds in 2 + 2 + 1; four in 2 + 2 + 0.
+    # Up to a short page: the five holding feeds in 2 + 2 + 1; the four inner
+    # ones, in each band, 2 + 2 + 0.
+    pages = [_plan(box, offset=offset, limit=2) for offset in (0, 2, 4)]
     assert _sent(mock_api, GTFS_PATH) == [
-        _query(box, PARTIALLY, offset=0, limit=2),
-        _query(box, PARTIALLY, offset=2, limit=2),
-        _query(box, PARTIALLY, offset=4, limit=2),
-        _query(box, COMPLETELY, offset=0, limit=2),
-        _query(box, COMPLETELY, offset=2, limit=2),
-        _query(box, COMPLETELY, offset=4, limit=2),
+        page[query] for query in range(3) for page in pages
     ]
 
 
@@ -603,14 +679,15 @@ async def test_feeds_without_ids_from_a_server_honouring_offset_are_read_on(
     for page in pages:
         mock_api.get(path, payload=page)
     if kind == "GTFS":
-        mock_api.get(path, payload=[])  # the completely-enclosed pass
+        for _ in range(2):  # the two completely-enclosed bands
+            mock_api.get(path, payload=[])
     feeds = await getattr(client, method)(Circle(0.0, 0.0, 10_000.0))
     assert sorted(feed.provider or "" for feed in feeds) == sorted(
         ["one", "two", "three", "four", "five"]
     )
     sent = _sent(mock_api, path)
     expected = ["0", PROBE, "2", PROBE, "4"] + (
-        [PROBE, "6"] if kind == "GBFS" else ["0"]
+        [PROBE, "6"] if kind == "GBFS" else ["0", "0"]
     )
     assert [q["offset"] for q in sent] == expected
     assert sent[1]["limit"] == "1"
@@ -633,7 +710,7 @@ async def test_a_page_shifted_back_by_a_new_feed_is_read_on(
     _token(mock_api)
     box = _box(-1, 1, -1, 1)
     a, b, c = (gtfs(f"gtfs-{name}", box) for name in "abc")
-    for page in ([a, b], [a, b], [], [c], []):  # the third: the probe
+    for page in ([a, b], [a, b], [], [c], [], []):  # the third: the probe
         mock_api.get(GTFS_PATH, payload=page)
     feeds = await client.get_gtfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
     assert sorted(_ids(feeds)) == ["gtfs-a", "gtfs-b", "gtfs-c"]
@@ -642,6 +719,7 @@ async def test_a_page_shifted_back_by_a_new_feed_is_read_on(
         "2",
         PROBE,
         "4",
+        "0",
         "0",
     ]
 
@@ -954,24 +1032,26 @@ async def test_each_gtfs_query_asks_the_server_with_its_own_filter(
     client: MobilityDatabaseClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The partially- and completely-enclosed queries each ask the server,
-    each with its own bounding filter method."""
+    """Each of a box's three queries asks the server with its own filter:
+    its bounding filter method and ranges."""
     monkeypatch.setattr(client_module, "_GTFS_FEEDS_MAX_LIMIT", 2)
     _token(mock_api)
+    zone = Circle(0.0, 0.0, 10_000.0)
+    (box,) = zone.bounding_boxes()
     full = _without_ids(gtfs, "a", "b")
-    for page in (full, [], [], full, [], []):  # [] after a full page: a probe
-        mock_api.get(GTFS_PATH, payload=page)
-    await client.get_gtfs_feeds_in(Circle(0.0, 0.0, 10_000.0))
+    for _ in range(3):  # [] after a full page: a probe, then the end
+        for page in (full, [], []):
+            mock_api.get(GTFS_PATH, payload=page)
+    await client.get_gtfs_feeds_in(zone)
     sent = _sent(mock_api, GTFS_PATH)
-    assert [q["offset"] for q in sent] == ["0", PROBE, "2", "0", PROBE, "2"]
-    assert [q["bounding_filter_method"] for q in sent] == [
-        "partially_enclosed",
-        "partially_enclosed",
-        "partially_enclosed",
-        "completely_enclosed",
-        "completely_enclosed",
-        "completely_enclosed",
+    assert [q["offset"] for q in sent] == ["0", PROBE, "2"] * 3
+    filters = [
+        {k: v for k, v in query.items() if k not in ("limit", "offset")}
+        for query in _plan(box)
     ]
+    assert [
+        {k: v for k, v in q.items() if k not in ("limit", "offset")} for q in sent
+    ] == [query for query in filters for _ in range(3)]
 
 
 _PROBE_ERRORS: dict[int, type[Exception]] = {

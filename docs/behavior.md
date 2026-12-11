@@ -803,11 +803,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   feeds' boxes. To find every feed whose box meets a zone, use
   `get_gtfs_feeds_in(zone)` or `get_gbfs_feeds_in(zone)` on the catalog
   client or the public catalog (see [Catalog client](catalog.md)): the API
-  client's `get_gtfs_feeds_in` queries each box with both
-  `bounding_filter_method` values (upstream, `partially_enclosed` leaves
-  out a feed whose box lies inside the query box, and
-  `completely_enclosed` one crossing its edge) and merges the results; the
-  GBFS method and the public catalog test every box locally. All of them
+  client's `get_gtfs_feeds_in` queries each box with `partially_enclosed`
+  (upstream, it leaves out a feed whose box lies inside the query box) and
+  with `completely_enclosed` for the box's latitudes around the globe and
+  for its longitudes pole to pole (which a box of zero width or height,
+  passing neither filter for the box itself on some GEOS versions, needs)
+  and merges the results; the GBFS method and the public catalog test
+  every box locally. All of them
   then test each feed's box against the circle itself.
 - **Timestamps are tz-aware UTC** throughout the feeds layer.
 

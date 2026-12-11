@@ -340,7 +340,7 @@ async def test_public_catalog_needs_no_token_and_is_built_on_the_client() -> Non
     assert public._client is client  # deliberate friend access: its session, timeout
     await client.close()
     assert client._session is None  # owned session closed
-    assert client.public_catalog is not public  # a new one after close()
+    assert client.public_catalog is public  # the same one after close()
     await client.close()
 
 

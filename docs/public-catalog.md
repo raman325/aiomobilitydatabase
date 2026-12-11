@@ -44,7 +44,7 @@ whose bounding box meets a `Circle`, nearest first, then by id: the catalog
 client's methods of the same names (see [Catalog client](catalog.md)),
 testing the export's boxes the same way, so both give the same answer for
 the same data, except where the differences below apply (unpublished GBFS
-systems; boxes of zero width or height). A feed without a bounding box is
+systems). A feed without a bounding box is
 in no zone. As
 `get_gbfs_feeds`, `get_gbfs_feeds_in` raises `PublicCatalogParseError` when
 the export carries no GBFS feeds at all.
