@@ -399,9 +399,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   still replaces its schedule there: the calls its detour removed don't
   come back. An entity naming a frequency trip without `start_times`
   detours every repetition on its days, however many: a query rebuilds
-  only those calling in the slices of its window it reads, and those
-  whose scheduled rows it read, so its work grows with its window and
-  the rows reaching it, as without the detour. Rebuilt journeys, like
+  only those showing a call it can show in the slices of its window it
+  reads, and never reads the schedule the detour hides, so its work
+  grows with its window and the rows it shows, as without the detour --
+  an open-ended board at a stop the detour takes out of every run comes
+  back empty at once. Rebuilt journeys, like
   every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
