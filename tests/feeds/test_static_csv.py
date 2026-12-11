@@ -167,6 +167,26 @@ def test_a_wide_header_is_read_at_once(tmp_path: Path) -> None:
     assert time.perf_counter() - started < 5
 
 
+@pytest.mark.parametrize(
+    ("lat", "lon"), [("34.0", ""), ("", "-118.0"), ("", ""), ("34.0", "-118.0")]
+)
+def test_half_a_coordinate_pair_is_no_position(
+    tmp_path: Path, lat: str, lon: str
+) -> None:
+    """A stop with only stop_lat (or only stop_lon) has no position, as one
+    with neither: both are None, and it builds as that one does."""
+    stops = _FILES["stops.txt"] + f"S9,Nine,{lat},{lon},,\n"
+    index = _build(tmp_path, {**_FILES, "stops.txt": stops})
+    try:
+        stop = {stop.id: stop for stop in index.stops()}["S9"]
+    finally:
+        index.close()
+    whole = bool(lat) and bool(lon)
+    assert (stop.latitude, stop.longitude) == (
+        (34.0, -118.0) if whole else (None, None)
+    )
+
+
 def test_a_whitespace_only_weekday_is_an_empty_one(tmp_path: Path) -> None:
     """calendar.txt: a weekday cell holding only spaces builds exactly as
     an empty one does, never fails the build where the empty one doesn't."""

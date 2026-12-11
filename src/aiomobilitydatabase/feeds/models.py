@@ -260,7 +260,9 @@ class StaticBuildPhase(StrEnum):
 class Stop:
     """A transit stop from the static GTFS index.
 
-    ``description``/``url``/``zone_id`` are the verbatim ``stop_desc``/
+    ``latitude``/``longitude`` are its ``stop_lat``/``stop_lon``; a stop
+    stating only one of them has no position (both None), as one stating
+    neither. ``description``/``url``/``zone_id`` are the verbatim ``stop_desc``/
     ``stop_url``/``zone_id`` cells (empty -> None). ``wheelchair_boarding``
     and ``timezone`` are the values GTFS resolves for the stop, not its raw
     cells: a stop under a parent station takes the parent's

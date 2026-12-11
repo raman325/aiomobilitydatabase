@@ -913,7 +913,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stations_nearest`), no GTFS-Flex zone or call (`locations_in`,
   `get_on_demand_services`, `get_on_demand_windows`), no GBFS station or
   vehicle, no feed and no box -- and a point that is no place is in no
-  zone, however large; `great_circle_m` gives NaN for it. A GTFS-RT
+  zone, however large; `great_circle_m` gives NaN for it. A stop stating
+  only one of `stop_lat`/`stop_lon` has no position (both `None`), as one
+  stating neither. A GTFS-RT
   vehicle or GBFS station or vehicle with such coordinates has no
   position (both coordinates `None`, each one it states named in
   `unreadable_fields`) but keeps its other readings (a GBFS

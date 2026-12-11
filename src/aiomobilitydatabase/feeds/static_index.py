@@ -2568,12 +2568,17 @@ class StaticIndex:
         rows: list[tuple[object, ...]] = []
         sql = "INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
         for row in reader:
+            latitude = _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE)
+            longitude = _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE)
+            if latitude is None or longitude is None:
+                # Half a pair is no position: neither, as an absent pair.
+                latitude = longitude = None
             rows.append(
                 (
                     row["stop_id"],
                     row.get("stop_name") or None,
-                    _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE),
-                    _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE),
+                    latitude,
+                    longitude,
                     _cell(row, "parent_station"),  # blank is none
                     _defaulted_int(row.get("location_type"), 0),
                     row.get("stop_code") or None,
