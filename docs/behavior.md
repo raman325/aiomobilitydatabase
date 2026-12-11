@@ -487,6 +487,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fields pick English (`en-US` counts), else a translation without a
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
+- **A blank realtime field is an absent one**: as in `stops.txt` and
+  GBFS, a GTFS-RT string of nothing but whitespace reads as empty
+  wherever it is read (alerts, vehicles, TripUpdates, trip
+  modifications, realtime stops). A blank id names nothing (a blank
+  `route_id` gives way to the trip's route, a blank `stop_id` in a
+  selector leaves the selector the rest of its fields), a blank
+  `start_time` or `start_date` is none rather than malformed (an alert
+  selector naming a trip with one names its every run, as without one),
+  and a blank translation gives way to the next usable one. A
+  `start_time` hour past what a `timedelta` holds (about 24 billion) is
+  unusable, read as one that doesn't parse.
 - **Boards and journeys can carry their alerts**: `with_alerts=True` on
   `get_arrivals()` and `get_upcoming_trips()` (shaped like `with_vehicles`)
   fills each row's `alerts` with the alerts that apply to it. The library

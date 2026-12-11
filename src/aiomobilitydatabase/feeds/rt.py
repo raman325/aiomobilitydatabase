@@ -20,6 +20,7 @@ from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
 from ._realtime_sources import key_applies, key_name_problem
 from ._redirects import get_withholding, network, refused
+from ._text import plain_text
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
 from .exceptions import FeedParseError, SourceConnectionError
@@ -56,6 +57,8 @@ _FEED_STATUSES = frozenset({HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMAT
 TripUpdateKey = tuple[str, date | None, int | None]
 
 _START_DATE_LENGTH = 8  # YYYYMMDD
+# The longest GTFS time a model can carry: a timedelta's whole seconds.
+_MAX_GTFS_SECS = timedelta.max // timedelta(seconds=1)
 
 
 def _epoch_to_utc(value: int) -> datetime | None:
@@ -533,7 +536,7 @@ def _stop_from_rt(stop: Any) -> Stop:
         name=_first_translation(stop.stop_name),
         latitude=stop.stop_lat if stop.HasField("stop_lat") else None,
         longitude=stop.stop_lon if stop.HasField("stop_lon") else None,
-        parent_station=stop.parent_station or None,
+        parent_station=plain_text(stop.parent_station),
         location_type=StopLocationType.STOP,
         stop_code=_first_translation(stop.stop_code),
         platform_code=_first_translation(stop.platform_code),
@@ -546,8 +549,8 @@ def _stop_from_rt(stop: Any) -> Stop:
         ),
         description=_first_translation(stop.stop_desc),
         url=_first_translation(stop.stop_url),
-        zone_id=stop.zone_id or None,
-        timezone=stop.stop_timezone or None,
+        zone_id=plain_text(stop.zone_id),
+        timezone=plain_text(stop.stop_timezone),
     )
 
 
@@ -556,7 +559,7 @@ def stops_from_message(message: gtfs_realtime_pb2.FeedMessage) -> dict[str, Stop
     return {
         entity.stop.stop_id: _stop_from_rt(entity.stop)
         for entity in message.entity
-        if entity.HasField("stop") and entity.stop.stop_id
+        if entity.HasField("stop") and plain_text(entity.stop.stop_id)
     }
 
 
@@ -582,13 +585,13 @@ def trip_modifications_from_message(
                     if modification.start_stop_selector.HasField("stop_sequence")
                     else None
                 ),
-                start_stop_id=modification.start_stop_selector.stop_id or None,
+                start_stop_id=plain_text(modification.start_stop_selector.stop_id),
                 end_stop_sequence=(
                     modification.end_stop_selector.stop_sequence
                     if modification.end_stop_selector.HasField("stop_sequence")
                     else None
                 ),
-                end_stop_id=modification.end_stop_selector.stop_id or None,
+                end_stop_id=plain_text(modification.end_stop_selector.stop_id),
                 propagated_delay_seconds=modification.propagated_modification_delay,
                 replacements=[
                     ReplacementCall(
@@ -600,7 +603,7 @@ def trip_modifications_from_message(
                         ),
                     )
                     for replacement in modification.replacement_stops
-                    if replacement.stop_id
+                    if plain_text(replacement.stop_id)
                 ],
             )
             for modification in modifications.modifications
@@ -608,7 +611,7 @@ def trip_modifications_from_message(
             # sent empty names no end, and the modification no span.
             if not modification.HasField("end_stop_selector")
             or modification.end_stop_selector.HasField("stop_sequence")
-            or modification.end_stop_selector.stop_id
+            or plain_text(modification.end_stop_selector.stop_id)
         ]
         if not parsed:
             continue
@@ -631,7 +634,7 @@ def trip_modifications_from_message(
             else None
         )
         for selected in modifications.selected_trips:
-            if trip_ids := list(selected.trip_ids):
+            if trip_ids := [t for t in selected.trip_ids if plain_text(t)]:
                 found.append(
                     TripModifications(
                         trip_ids=trip_ids,
@@ -658,11 +661,18 @@ def _lenient_service_date(raw: str) -> date | None:
 
 
 def _lenient_start_secs(raw: str) -> int | None:
-    """Return a start_time in seconds; hours may exceed 24, garbage degrades."""
+    """Return a start_time in seconds, or None for none or garbage.
+
+    Hours may exceed 24, but not past what the models' GTFS time (a
+    timedelta, :func:`gtfs_time`) holds: about 24 billion hours, which
+    no service day reaches. Such a start, like any other that doesn't
+    parse, degrades to None (blank is none) rather than overflowing.
+    """
     try:
-        return parse_gtfs_time(raw)
+        secs = parse_gtfs_time(raw)
     except FeedParseError:
         return None
+    return None if secs is None or secs > _MAX_GTFS_SECS else secs
 
 
 def _measure(position: Any, name: str) -> float | None:
@@ -710,8 +720,8 @@ def _carriages(
         return ()
     return tuple(
         CarriageDetail(
-            id=carriage.id or None,
-            label=carriage.label or None,
+            id=plain_text(carriage.id),
+            label=plain_text(carriage.label),
             occupancy_status=vocab_or_none(
                 OccupancyStatus,
                 _pb_enum_name(
@@ -733,11 +743,11 @@ def _alert_images(
     return tuple(
         AlertImage(
             url=localized.url,
-            media_type=localized.media_type or None,
-            language=localized.language or None,
+            media_type=plain_text(localized.media_type),
+            language=plain_text(localized.language),
         )
         for localized in image.localized_image
-        if localized.url
+        if plain_text(localized.url)
     )
 
 
@@ -770,8 +780,9 @@ def vehicles_from_message(
             and math.isfinite(vehicle.position.latitude)
             and math.isfinite(vehicle.position.longitude)
         )
-        route_id = (
-            vehicle.trip.route_id or trip_routes.get(vehicle.trip.trip_id) or None
+        trip_id = plain_text(vehicle.trip.trip_id)
+        route_id = plain_text(vehicle.trip.route_id) or (
+            trip_routes.get(trip_id) if trip_id else None
         )
         occupancy = (
             vocab_or_none(
@@ -809,17 +820,18 @@ def vehicles_from_message(
             if vehicle.HasField("congestion_level")
             else None
         )
+        stop_id = plain_text(vehicle.stop_id)
         vehicles.append(
             VehiclePosition(
-                vehicle_id=vehicle.vehicle.id or None,
-                label=vehicle.vehicle.label or None,
+                vehicle_id=plain_text(vehicle.vehicle.id),
+                label=plain_text(vehicle.vehicle.label),
                 latitude=vehicle.position.latitude if positioned else None,
                 longitude=vehicle.position.longitude if positioned else None,
                 bearing=_measure(vehicle.position, "bearing"),
                 speed=_measure(vehicle.position, "speed"),
                 route_id=route_id,
                 route=routes_by_id.get(route_id) if route_id else None,
-                trip_id=vehicle.trip.trip_id or None,
+                trip_id=trip_id,
                 trip_start_date=_trip_start_date(vehicle.trip),
                 trip_start_time=gtfs_time(_trip_start_secs(vehicle.trip)),
                 occupancy_status=occupancy,
@@ -831,14 +843,14 @@ def vehicles_from_message(
                 timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
                 current_status=current_status,
                 congestion_level=congestion,
-                stop_id=vehicle.stop_id or None,
-                stop=stops_by_id.get(vehicle.stop_id) if vehicle.stop_id else None,
+                stop_id=stop_id,
+                stop=stops_by_id.get(stop_id) if stop_id else None,
                 current_stop_sequence=(
                     vehicle.current_stop_sequence
                     if vehicle.HasField("current_stop_sequence")
                     else None
                 ),
-                license_plate=vehicle.vehicle.license_plate or None,
+                license_plate=plain_text(vehicle.vehicle.license_plate),
             )
         )
     return vehicles
@@ -1240,15 +1252,13 @@ _Started = (
 def _trip_start_secs(trip: _Started) -> int | None:
     """Parse TripDescriptor.start_time (hours may exceed 24) to seconds.
 
-    Absent or unparseable start_time becomes None: RT payloads are
+    Absent, blank or unparseable start_time becomes None, as does one past
+    what a timedelta holds (:func:`_lenient_start_secs`): RT payloads are
     best-effort, so one producer's garbage start_time must degrade to "no
     repetition addressed" rather than failing the whole message (the same
     leniency ``_epoch_to_utc`` applies to garbage timestamps).
     """
-    try:
-        return parse_gtfs_time(trip.start_time)
-    except FeedParseError:
-        return None
+    return _lenient_start_secs(trip.start_time)
 
 
 def gtfs_time(secs: int | None) -> timedelta | None:
@@ -1297,7 +1307,7 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
     arrival = stu.arrival if stu.HasField("arrival") else None
     departure = stu.departure if stu.HasField("departure") else None
     return TripStopUpdate(
-        stop_id=stu.stop_id or None,
+        stop_id=plain_text(stu.stop_id),
         stop_sequence=stu.stop_sequence if stu.HasField("stop_sequence") else None,
         relationship=stu.schedule_relationship,
         arrival=_epoch_to_utc(arrival.time) if arrival is not None else None,
@@ -1311,7 +1321,7 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
             else None
         ),
         assigned_stop_id=(
-            stu.stop_time_properties.assigned_stop_id or None
+            plain_text(stu.stop_time_properties.assigned_stop_id)
             if stu.HasField("stop_time_properties")
             else None
         ),
@@ -1341,19 +1351,19 @@ def trip_update_records(
         properties = trip_update.trip_properties
         records.append(
             TripUpdateRecord(
-                trip_id=trip.trip_id,
+                trip_id=plain_text(trip.trip_id) or "",
                 start_date=_trip_start_date(trip),
                 start_secs=_trip_start_secs(trip),
-                route_id=trip.route_id or None,
+                route_id=plain_text(trip.route_id),
                 direction_id=(
                     trip.direction_id if trip.HasField("direction_id") else None
                 ),
                 relationship=trip.schedule_relationship,
-                trip_headsign=properties.trip_headsign or None,
-                copy_trip_id=properties.trip_id or None,
+                trip_headsign=plain_text(properties.trip_headsign),
+                copy_trip_id=plain_text(properties.trip_id),
                 copy_start_date=_trip_start_date(properties),
                 copy_start_secs=_trip_start_secs(properties),
-                trip_short_name=properties.trip_short_name or None,
+                trip_short_name=plain_text(properties.trip_short_name),
                 entry=TripUpdateEntry(
                     stop_updates=tuple(
                         _stop_update(stu) for stu in trip_update.stop_time_update
@@ -1361,7 +1371,7 @@ def trip_update_records(
                     delay_seconds=(
                         trip_update.delay if trip_update.HasField("delay") else None
                     ),
-                    vehicle_id=trip_update.vehicle.id or None,
+                    vehicle_id=plain_text(trip_update.vehicle.id),
                     wheelchair_accessible=_rt_wheelchair(trip_update.vehicle),
                 ),
             )
@@ -1632,13 +1642,13 @@ def _first_translation(translated: object) -> str | None:
     usable = [
         candidate
         for candidate in getattr(translated, "translation", ())
-        if isinstance(candidate.text, str) and candidate.text
+        if plain_text(candidate.text)
     ]
     for candidate in usable:
         if is_preferred_language(candidate.language):
             return str(candidate.text)
     for candidate in usable:
-        if not candidate.language:
+        if not plain_text(candidate.language):
             return str(candidate.text)
     return str(usable[0].text) if usable else None
 
@@ -1688,20 +1698,21 @@ def _trip_selector(trip: gtfs_realtime_pb2.TripDescriptor) -> TripSelector | Non
     """
     start_date = _trip_start_date(trip)
     start_secs = _trip_start_secs(trip)
-    if (trip.start_date and start_date is None) or (
-        trip.start_time and start_secs is None
+    if (plain_text(trip.start_date) and start_date is None) or (
+        plain_text(trip.start_time) and start_secs is None
     ):
         return None
-    if not trip.trip_id and (
-        not trip.route_id
+    trip_id, route_id = plain_text(trip.trip_id), plain_text(trip.route_id)
+    if not trip_id and (
+        not route_id
         or not trip.HasField("direction_id")
         or start_date is None
         or start_secs is None
     ):
         return None
     return TripSelector(
-        trip_id=trip.trip_id or None,
-        route_id=trip.route_id or None,
+        trip_id=trip_id,
+        route_id=route_id,
         direction_id=trip.direction_id if trip.HasField("direction_id") else None,
         start_date=start_date,
         start_time=gtfs_time(start_secs),
@@ -1718,7 +1729,8 @@ def _entity_selectors(alert: gtfs_realtime_pb2.Alert) -> tuple[EntitySelector, .
     """
     selectors: list[EntitySelector] = []
     for entity in alert.informed_entity:
-        if entity.HasField("direction_id") and not entity.route_id:
+        route_id = plain_text(entity.route_id)
+        if entity.HasField("direction_id") and not route_id:
             continue
         trip = None
         if entity.HasField("trip"):
@@ -1727,14 +1739,14 @@ def _entity_selectors(alert: gtfs_realtime_pb2.Alert) -> tuple[EntitySelector, .
                 continue
         selectors.append(
             EntitySelector(
-                agency_id=entity.agency_id or None,
-                route_id=entity.route_id or None,
+                agency_id=plain_text(entity.agency_id),
+                route_id=route_id,
                 route_type=entity.route_type if entity.HasField("route_type") else None,
                 direction_id=entity.direction_id
                 if entity.HasField("direction_id")
                 else None,
                 trip=trip,
-                stop_id=entity.stop_id or None,
+                stop_id=plain_text(entity.stop_id),
             )
         )
     return tuple(selectors)
