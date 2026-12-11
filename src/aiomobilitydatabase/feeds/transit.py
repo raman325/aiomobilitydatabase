@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from collections import Counter
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -971,6 +972,28 @@ def _effective_departure(arrival: StopArrival, fallback: datetime) -> datetime:
     is (a realtime call with no time is not shown).
     """
     return arrival.effective_departure or fallback
+
+
+def _board_order(
+    arrival: StopArrival, start: datetime
+) -> tuple[datetime, str, str, datetime, datetime]:
+    """Return the one sort key of every board, realtime or schedule only.
+
+    Effective departure, then trip and stop, then the scheduled departure
+    and arrival (the same trip at the same stop on two service days, or
+    twice in one run). Rows tied on all of them keep the order they come
+    in, which each board makes canonical (run, then stop sequence) before
+    sorting -- so :meth:`TransitFeedHandle.get_arrivals` with no realtime
+    and :meth:`TransitFeedHandle.get_scheduled_departures` order, and so
+    cut, every board alike.
+    """
+    return (
+        _effective_departure(arrival, start),
+        arrival.trip_id or "",
+        arrival.stop_id,
+        arrival.scheduled_departure or start,
+        arrival.scheduled_arrival or start,
+    )
 
 
 @dataclass(frozen=True)
@@ -2115,22 +2138,24 @@ def _merged_pairs(
 
     Nearest effective departure first, then earliest arrival (an unknown
     arrival last), then the stops' ids; each boarding (see
-    :func:`_boarding`) kept once, at its first journey in that order --
-    one boarding reaching two destination stops is one row, its earliest
-    arrival; cut to ``limit``. Two boardings of one run (a loop trip
-    calling at the origins twice) are two journeys, as in a one-pair
-    query. An undated row (a NEW trip realtime names no day for) is one
-    run with its trip's other undated rows, never with a dated row of its
+    :func:`_boarding`) kept as many times as one pair has it, at its first
+    journeys in that order -- one boarding reaching two destination stops
+    is one row, its earliest arrival; cut to ``limit``. Two boardings of
+    one run (a loop trip calling at the origins twice) are two journeys,
+    as in a one-pair query -- calls at one stop at one time included,
+    which ``UpcomingTrip`` can't tell apart but a pair holds both of. An
+    undated row (a NEW trip realtime names no day for) is one run with
+    its trip's other undated rows, never with a dated row of its
     trip_id, so neither hides the other. A row without a trip_id has no
     identity to merge on (as in ``_extra_trips``): each is kept.
 
     Each pair's rows were already cut to ``limit``, keeping every row tied
     with the ``limit``-th's effective departure (see :func:`_pair_cut`),
-    which loses nothing: a pair has one row per boarding (a scheduled
-    trip's first call at the destination after the origin call, a
-    realtime-only trip's next one), so a boarding past one pair's cut
-    departs strictly after ``limit`` other boardings of that pair alone,
-    which come before it here too.
+    which loses nothing: a pair has one row per origin call (a scheduled
+    trip's first call at the destination after it, a realtime-only trip's
+    next one), so a row past one pair's cut departs strictly after
+    ``limit`` other rows of that pair alone -- each kept here, as the merge
+    keeps every journey one pair has -- which come before it here too.
     """
 
     def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
@@ -2143,12 +2168,16 @@ def _merged_pairs(
             trip.destination_stop_id,
         )
 
+    # How many journeys each boarding is: the most any one pair has.
+    wanted: Counter[_Boarding] = Counter()
+    for rows in found:
+        wanted |= Counter(_boarding(trip) for trip in rows if trip.trip_id)
     kept: list[UpcomingTrip] = []
-    seen: set[_Boarding] = set()
+    taken: Counter[_Boarding] = Counter()
     for trip in sorted((trip for rows in found for trip in rows), key=order):
         boarding = _boarding(trip)
-        if not trip.trip_id or boarding not in seen:
-            seen.add(boarding)
+        if not trip.trip_id or taken[boarding] < wanted[boarding]:
+            taken[boarding] += 1
             kept.append(trip)
     return kept[:limit]
 
@@ -4806,15 +4835,7 @@ class TransitFeedHandle:
         # headway-based runs, detoured runs in run order, and copies). Every
         # part of that is fixed before the scan, so no tie depends on what
         # it read.
-        arrivals.sort(
-            key=lambda a: (
-                _effective_departure(a, start),
-                a.trip_id or "",
-                a.stop_id,
-                a.scheduled_departure or start,
-                a.scheduled_arrival or start,
-            )
-        )
+        arrivals.sort(key=lambda arrival: _board_order(arrival, start))
         return arrivals
 
     async def get_upcoming_trips(
@@ -5499,7 +5520,9 @@ class TransitFeedHandle:
         departure in a date range", pass ``end`` and ``limit=None``.
 
         Rows come back ``realtime=False`` with no predictions and no
-        vehicle, sorted by scheduled departure. Without predictions the
+        vehicle, sorted by scheduled departure -- in exactly the order, and
+        cut by exactly the limit, :meth:`get_arrivals` would give them with
+        no realtime. Without predictions the
         schedule order is final, so an open-ended board settles as soon as
         it is full inside the slice read so far.
         """
@@ -5531,8 +5554,7 @@ class TransitFeedHandle:
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
             boards: list[list[StopArrival] | None] = [None] * len(queries)
-            seen: set[_RowKey] = set()
-            rows: list[StopArrival] = []
+            scheduled: dict[_RowKey, StopArrival] = {}
             read_from = start
             for horizon, final in _horizons(start, end, ceiling):
                 pending = [i for i, board in enumerate(boards) if board is None]
@@ -5547,18 +5569,15 @@ class TransitFeedHandle:
                     headsigns=headsigns,
                 ):
                     key = _departure_key(dep)
-                    if key not in seen:
-                        seen.add(key)
-                        rows.append(_scheduled_row(dep, stops_by_id, routes_by_id))
+                    if key not in scheduled:
+                        scheduled[key] = _scheduled_row(dep, stops_by_id, routes_by_id)
                 read_from = horizon
-                # The index's own total order, so slice boundaries never
-                # change which rows a limit keeps.
-                rows.sort(
-                    key=lambda row: (
-                        row.scheduled_departure or start,
-                        row.trip_id or "",
-                        row.stop_id,
-                    )
+                # get_arrivals' order exactly (see _board_order), from the
+                # same canonical order, so slice boundaries never change
+                # which rows a limit keeps, nor do the twins ever differ.
+                rows = sorted(
+                    (scheduled[key] for key in sorted(scheduled)),
+                    key=lambda row: _board_order(row, start),
                 )
                 for i in pending:
                     board = _select_arrivals(rows, queries[i])
