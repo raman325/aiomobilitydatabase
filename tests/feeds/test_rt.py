@@ -107,6 +107,33 @@ async def test_fetch_header_auth(mock_api: MockApi) -> None:
     assert mock_api.requests[-1].headers.get("X-Api-Key") == "secret123"
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-Api-Key": "custom", "x-api-key": "custom2"},
+        {"x-api-key": "custom", "X-API-KEY": "custom2"},
+        {"x-api-key": "custom"},
+    ],
+    ids=["key-name-first", "other-casings", "one-other-casing"],
+)
+async def test_header_auth_replaces_a_custom_header_of_its_name_in_any_casing(
+    mock_api: MockApi, headers: dict[str, str]
+) -> None:
+    """Field names are case-insensitive (RFC 9110 section 5.1): every
+    casing of the key's name among the custom headers is the one field the
+    key goes in, so the producer sees the key, once."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    await _fetch(
+        mock_api,
+        auth_type=2,
+        api_key_name="X-Api-Key",
+        api_key="secret123",
+        headers=headers,
+    )
+    sent = mock_api.requests[-1].headers
+    assert [v for k, v in sent.items() if k.lower() == "x-api-key"] == ["secret123"]
+
+
 async def test_fetch_query_param_auth(mock_api: MockApi) -> None:
     mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
     await _fetch(mock_api, auth_type=1, api_key_name="api_key", api_key="secret123")

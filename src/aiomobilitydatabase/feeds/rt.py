@@ -109,6 +109,10 @@ def _feed_request(
         if auth_type == _AUTH_TYPE_QUERY_PARAM:
             params[api_key_name] = api_key
         else:
+            # One field, whatever casings the custom headers spell its name
+            # in (RFC 9110 section 5.1): the key replaces them all.
+            name = api_key_name.lower()
+            req_headers = {k: v for k, v in req_headers.items() if k.lower() != name}
             req_headers[api_key_name] = api_key
     return params, req_headers
 
