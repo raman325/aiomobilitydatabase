@@ -1644,19 +1644,6 @@ def _run_reaches(
     return min(times) <= (latest or _LATEST_INSTANT) and max(times) >= earliest
 
 
-def _shifted_calls(calls: Sequence[TripCall], shift: timedelta) -> list[TripCall]:
-    """Return calls moved by ``shift`` (a call moved past datetime goes untimed)."""
-    seconds = round(shift.total_seconds())
-    return [
-        replace(
-            call,
-            arrival=_shifted(call.arrival, seconds),
-            departure=_shifted(call.departure, seconds),
-        )
-        for call in calls
-    ]
-
-
 def _replacing(
     trip: RealtimeTrip,
     concrete_trip_id: str,
@@ -6240,11 +6227,10 @@ class TransitFeedHandle:
         place of its schedule, so a call the detour removed never shows
         either, wherever the window ends.
 
-        Returned are the runs built here: a plain trip's on every day an
-        entity names, each rebuilt once and moved to every day it runs
-        (GTFS times are offsets from the day's start, and a detour only
-        adds offsets), and a frequency trip's repetitions one by one where
-        an entity names them by start or TripUpdates address them. Every
+        Returned are the runs built here, each from its own day's schedule:
+        a plain trip's on every day an entity names, and a frequency trip's
+        repetitions one by one where an entity names them by start or
+        TripUpdates address them. Every
         other repetition of a frequency trip an entity names with no
         start_times -- however many -- is left to a :class:`_Repeating`
         per trip and day, rebuilt only as a query reaches it (see
@@ -6284,57 +6270,39 @@ class TransitFeedHandle:
             if key[1] is not None and key[2] is not None and (key[0], key[1]) in every
         }
         named.update(addressed.values())
-        days = await self._index_read(self._index.run_days, sorted(named))
-        first_day: dict[str, date] = {}
-        for trip_id, service_date, _ in days:
-            first_day.setdefault(trip_id, service_date)
-        templates = {
-            instance.trip_id: instance
-            for instance in await self._index_read(
-                self._index.instance_trip_calls, sorted(first_day.items())
-            )
-        }
-        rebuilt: dict[tuple[str, tuple[int, ...]], list[TripCall] | None] = {}
         no_update = TripUpdateEntry(
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
         trips: list[RealtimeTrip] = []
-        for trip_id, service_date, day_start in days:
-            template = templates.get(trip_id)
-            if template is None:
-                continue  # no calls: no run a detour could rebuild
-            source = template.source_trip_id
-            key = _run_key((source, template.start_secs), service_date)
+        # Each run from its own day's schedule: a detour's time with an
+        # instant on one day may have none on another (near either end of
+        # datetime), so no run is another day's moved. Every run here is one
+        # the message names, by trip and day or by its update.
+        for instance in await self._index_read(
+            self._index.instance_trip_calls, sorted(named)
+        ):
+            source = instance.source_trip_id
+            key = _run_key((source, instance.start_secs), instance.service_date)
             applicable = _applicable(
                 modifications,
                 source,
-                service_date,
-                template.start_secs
-                if template.start_secs is not None
+                instance.service_date,
+                instance.start_secs
+                if instance.start_secs is not None
                 else plain_starts.get(source),
             )
             if not applicable or key in removed:
                 continue
-            cache_key = (trip_id, tuple(id(m) for m in applicable))
-            if cache_key not in rebuilt:
-                calls = _modified_calls(template, applicable, rt_stops, stops_by_id)
-                rebuilt[cache_key] = None if calls == template.calls else calls
-            detoured = rebuilt[cache_key]
-            if detoured is None:
+            calls = _modified_calls(instance, applicable, rt_stops, stops_by_id)
+            if calls == instance.calls:
                 continue
-            shift = day_start - template.day_start_utc
-            today = _shifted_calls(detoured, shift)
-            if not _run_reaches(today, window):
+            if not _run_reaches(calls, window):
                 # Outside the window: none of its calls show, but the
                 # detour still replaces its schedule (see above).
-                today = []
-            run = replace(
-                template,
-                service_date=service_date,
-                day_start_utc=day_start,
-                calls=_shifted_calls(template.calls, shift),
+                calls = []
+            trips.append(
+                _detoured_run(instance, calls, updates.trips.pop(key, no_update))
             )
-            trips.append(_detoured_run(run, today, updates.trips.pop(key, no_update)))
         # The repetitions built one by one, or not at all.
         handled = listed
         for trip, day, start in (*removed, *addressed):

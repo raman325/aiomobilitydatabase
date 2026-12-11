@@ -174,10 +174,10 @@ def _detour_message(trip_id: str, days: int) -> gtfs_realtime_pb2.FeedMessage:
     return message
 
 
-def test_a_detour_is_rebuilt_once_and_only_where_it_can_show() -> None:
+def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
     """Cost, not just correctness: a week of service dates rebuilds the run
-    once (then shifts it to each day), and a detour on a trip that serves
-    none of the queried stops isn't rebuilt at all.
+    once a day it names -- each from its own day, no more -- and a detour
+    on a trip that serves none of the queried stops isn't rebuilt at all.
     """
     feed = _feed(
         "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
@@ -207,7 +207,7 @@ def test_a_detour_is_rebuilt_once_and_only_where_it_can_show() -> None:
         assert _times(board) == [
             datetime(2026, 6, 10 + offset, 8, 20, tzinfo=UTC) for offset in range(7)
         ]
-        assert rebuilds == ["T"]
+        assert rebuilds == ["T"] * 7
 
     message = _detour_message("T", days=7)
     _run(_index_from_zip_bytes(feed), body, message)

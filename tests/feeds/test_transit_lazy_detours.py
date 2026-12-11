@@ -952,3 +952,61 @@ def test_a_time_moved_before_datetime_and_back_stays_lost_to_the_second() -> Non
         assert await board(handle) == lazy
 
     _run(index, body, message)
+
+
+@pytest.mark.parametrize("repeating", [False, True])
+def test_a_detour_is_rebuilt_on_each_day_it_names(repeating: bool) -> None:
+    """P (S0 00:00, S1 00:10, S2 12:00) runs 0001-01-01 .. 01-10; a detour
+    of 01-01 and 01-05 moves S1 on a day and a half earlier. On 01-01 that
+    puts S2 before the first instant there is, so it has none; on 01-05 S2
+    is at 01-04 00:00, a realtime row -- each day's run is its own day's
+    rebuild, whether P is a plain trip or one repetition named by start.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "P,00:00:00,00:00:00,S0,1\nP,00:10:00,00:10:00,S1,2\n"
+        + "P,12:00:00,12:00:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010110\n",
+        **(
+            {
+                "frequencies": "trip_id,start_time,end_time,headway_secs,"
+                "exact_times\nP,00:00:00,00:00:01,60,1\n"
+            }
+            if repeating
+            else {}
+        ),
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.extend(["00010101", "00010105"])
+    if repeating:
+        selection.start_times.append("00:00:00")
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.propagated_modification_delay = -129_600
+    start = datetime(1, 1, 3, 1, tzinfo=UTC)
+
+    async def board(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=start,
+            end=start + timedelta(days=10),
+        )
+        return [_arrival(row) for row in rows]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        rows = await board(handle)
+        detoured = [row for row in rows if row[2] == date(1, 1, 5)]
+        assert [(row[4], row[6]) for row in detoured] == [
+            (datetime(1, 1, 4, tzinfo=UTC), True)
+        ]
+        _up_front(handle)
+        assert await board(handle) == rows
+
+    _run(index, body, message)
