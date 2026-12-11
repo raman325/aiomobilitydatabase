@@ -27,6 +27,7 @@ from ..models import (
     GtfsRtFeed,
     SearchFeedItemResult,
 )
+from ._urls import _has_credentials, http_url_problem
 from .models import PublicGbfsFeed, PublicGtfsFeed, PublicGtfsRtFeed
 
 # Every feed record the catalog API and the public catalog return: the
@@ -115,6 +116,34 @@ def key_name_problem(auth_type: int | None, api_key_name: str) -> str | None:
     return None
 
 
+# One request carries one Authorization field: a key placed there and the
+# URL's own credentials (sent as Basic auth) can't both go.
+CREDENTIALS_BESIDE_AUTHORIZATION = (
+    "The URL's credentials and an Authorization header can't both be sent"
+)
+
+
+def key_refusal(auth_type: int | None, api_key_name: str, url: str) -> str | None:
+    """Why a request to ``url`` placing a key under ``api_key_name`` is refused.
+
+    None when it is sent. Refused before anything goes out: a name a key
+    can't go under (:func:`key_name_problem`), or a key in Authorization
+    beside credentials in ``url`` -- the key is the caller's and the
+    credentials the data's, and neither is the library's to drop. The one
+    rule :func:`takes_api_key` and the request both follow.
+    """
+    problem = key_name_problem(auth_type, api_key_name)
+    if problem is not None:
+        return problem
+    if (
+        auth_type == AUTH_TYPE_HEADER
+        and api_key_name.lower() == "authorization"
+        and _has_credentials(url)
+    ):
+        return CREDENTIALS_BESIDE_AUTHORIZATION
+    return None
+
+
 def is_live(feed: FeedRecord) -> bool:
     """Whether the catalog still maintains this feed.
 
@@ -155,8 +184,11 @@ def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
     True for a feed a handle fetches (live, with a ``producer_url`` and
     entity types) whose ``source_info`` places a key: authentication type
     1 (query parameter) or 2 (header) and an ``api_key_parameter_name`` a
-    key can go under (see :func:`key_name_problem`). A handle refuses to
-    send its key under any other name, so for such a feed this is False.
+    key can go under (see :func:`key_name_problem`), to a ``producer_url``
+    a request can be made to. A handle refuses any other request before it
+    is sent -- a key under another name, a URL it can't fetch, a key in
+    Authorization beside credentials in the URL -- so for such a feed this
+    is False: its key would never go out.
     Whether a key is set doesn't matter: this says where one would go.
     Anything but a realtime feed record raises ``TypeError``.
     """
@@ -168,11 +200,17 @@ def takes_api_key(feed: GtfsRtFeed | PublicGtfsRtFeed) -> bool:
     if (
         not fetched(feed)
         or source is None
+        or source.producer_url is None
         or source.authentication_type not in (AUTH_TYPE_QUERY_PARAM, AUTH_TYPE_HEADER)
         or not source.api_key_parameter_name
+        or http_url_problem(source.producer_url) is not None
     ):
         return False
     return (
-        key_name_problem(source.authentication_type, source.api_key_parameter_name)
+        key_refusal(
+            source.authentication_type,
+            source.api_key_parameter_name,
+            source.producer_url,
+        )
         is None
     )

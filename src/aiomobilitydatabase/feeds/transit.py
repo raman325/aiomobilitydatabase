@@ -2927,7 +2927,8 @@ class TransitFeedHandle:
 
         Each layer of a sibling that :func:`takes_api_key`: one the handle
         fetches whose ``source_info`` places a key (authentication type 1 or
-        2 with an ``api_key_parameter_name`` a key can go under). A layer
+        2 with an ``api_key_parameter_name`` a key can go under) in a
+        request the handle doesn't refuse before sending it. A layer
         with several sources is here when any of them takes the key; a
         subset of :attr:`realtime_layers`. Whether a key was given doesn't
         matter: this says where one would go, so a caller can ask for it.

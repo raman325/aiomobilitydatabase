@@ -725,8 +725,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   or not you gave one (empty for a direct-URL handle, which sends
   `headers`). `takes_api_key(feed)` answers the same for one catalog or
   export realtime feed, without a handle (and without the `feeds` extra):
-  False, too, when the feed names a key parameter or header a handle
-  refuses to send a key under. `await transit.refresh_realtime()` fetches
+  False, too, whenever a handle refuses the request before the key goes
+  out: a key parameter or header it won't send a key under, a
+  `producer_url` no request can be made to (see `feed_url_problem`), or a
+  key in `Authorization` beside credentials in the `producer_url`. `await transit.refresh_realtime()` fetches
   every layer now, through the handle's cache (a fresh source costs no
   request, a feed serving several layers is fetched once), following
   `skip_failed_realtime` as queries do (with it, a rejection of

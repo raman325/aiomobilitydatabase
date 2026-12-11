@@ -18,7 +18,7 @@ from ._freshness import hops as _hops
 from ._language import is_preferred_language
 from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
-from ._realtime_sources import key_applies, key_name_problem
+from ._realtime_sources import key_applies, key_refusal
 from ._redirects import get_withholding, network, refused
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
@@ -90,22 +90,25 @@ def _pb_enum_name(enum_type: Any, value: int) -> str | None:
 
 
 def _feed_request(
+    url: str,
     auth_type: int | None,
     api_key_name: str | None,
     api_key: str | None,
     headers: Mapping[str, str] | None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Return the query parameters and headers of a GTFS-RT request.
+    """Return the query parameters and headers of a GTFS-RT request to ``url``.
 
     See :func:`fetch_feed_message` for how auth and custom headers combine.
+    A request carrying the key that :func:`key_refusal` refuses raises
+    before anything is sent.
     """
     params: dict[str, str] = {}
     req_headers: dict[str, str] = dict(headers) if headers else {}
     if key_applies(auth_type, api_key_name, api_key):
         assert api_key is not None and api_key_name
-        problem = key_name_problem(auth_type, api_key_name)
+        problem = key_refusal(auth_type, api_key_name, url)
         if problem is not None:
-            raise SourceConnectionError(problem)
+            raise SourceConnectionError(problem, url=redact(url))
         if auth_type == _AUTH_TYPE_QUERY_PARAM:
             params[api_key_name] = api_key
         else:
@@ -132,7 +135,7 @@ def feed_request_fields(
     :func:`~._freshness.request_fields`; None when they can't be known).
     """
     _require_http_url(url, "GTFS-RT producer URL")  # request_fields parses it
-    _params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
+    _params, req_headers = _feed_request(url, auth_type, api_key_name, api_key, headers)
     return request_fields(session, url, req_headers)
 
 
@@ -173,7 +176,7 @@ async def fetch_feed_message(
     credentials in ``url``.
     """
     _require_http_url(url, "GTFS-RT producer URL")
-    params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
+    params, req_headers = _feed_request(url, auth_type, api_key_name, api_key, headers)
     requested_at = datetime.now(UTC)
     secret = api_key_name if auth_type == _AUTH_TYPE_HEADER and api_key else None
     shown = redact(url)

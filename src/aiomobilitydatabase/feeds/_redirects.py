@@ -32,6 +32,7 @@ import aiohttp
 from yarl import URL
 
 from .._http import CREDENTIAL_HEADERS, REQUEST_OPTIONS, URL_ERRORS, require_session
+from ._realtime_sources import CREDENTIALS_BESIDE_AUTHORIZATION
 from ._urls import _require_http_url, has_credentials, redact, require_requestable
 from .exceptions import (
     MobilityFeedsError,
@@ -170,10 +171,7 @@ def _with_userinfo(
     authorization = [name for name in headers if name.lower() == "authorization"]
     if authorization and secret is not None and secret.lower() == "authorization":
         # Neither is the library's to drop: the request is refused.
-        raise SourceConnectionError(
-            "The URL's credentials and an Authorization header can't both be sent",
-            url=redact(url),
-        )
+        raise SourceConnectionError(CREDENTIALS_BESIDE_AUTHORIZATION, url=redact(url))
     kept = {name: value for name, value in headers.items() if name not in authorization}
     return {**kept, "Authorization": _basic(*userinfo)}, bool(authorization)
 

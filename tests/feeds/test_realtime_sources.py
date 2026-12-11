@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from yarl import URL
 
 from aiomobilitydatabase import EntityType, GtfsRtFeed, MobilityDatabaseNotFoundError
 from aiomobilitydatabase.feeds import MobilityFeedsClient, takes_api_key
@@ -332,6 +333,10 @@ async def test_a_handle_given_a_sibling_that_is_not_live_has_no_layer_for_it(
             handle.close()
 
 
+CREDENTIALED = "https://u:p@e.com/rt"
+UNFETCHABLE = "ftp://e.com/rt"
+
+
 def _source(**changes: Any) -> dict[str, Any]:
     return {"source_info": {**GTFS_RT_FEED["source_info"], **changes}}
 
@@ -353,7 +358,48 @@ TAKES_API_KEY_CASES = [
         False,
         id="query-name-not-text",
     ),
+    # A key in Authorization beside the URL's own credentials: the handle
+    # refuses the request, so the key never goes out.
+    pytest.param(
+        _source(api_key_parameter_name="Authorization", producer_url=CREDENTIALED),
+        False,
+        id="authorization-beside-url-credentials",
+    ),
+    pytest.param(
+        _source(api_key_parameter_name="authorization", producer_url=CREDENTIALED),
+        False,
+        id="authorization-lowercase-beside-url-credentials",
+    ),
+    pytest.param(
+        _source(api_key_parameter_name="Authorization"), True, id="authorization"
+    ),
+    pytest.param(_source(producer_url=CREDENTIALED), True, id="header-url-credentials"),
+    pytest.param(
+        _source(authentication_type=1, producer_url=CREDENTIALED),
+        True,
+        id="query-url-credentials",
+    ),
+    # A URL no request can be made to is refused before anything is sent.
+    pytest.param(_source(producer_url=UNFETCHABLE), False, id="unfetchable-url"),
+    pytest.param(
+        _source(authentication_type=1, producer_url=UNFETCHABLE),
+        False,
+        id="query-unfetchable-url",
+    ),
 ]
+
+
+def _point_at(changes: dict[str, Any], url: str) -> dict[str, Any]:
+    """Point the feed's producer_url at ``url``, its credentials kept."""
+    changes = copy.deepcopy(changes)
+    source = changes.setdefault("source_info", dict(GTFS_RT_FEED["source_info"]))
+    given = source.get("producer_url", "")
+    if given is not None and given != UNFETCHABLE:
+        target = URL(url)
+        if given == CREDENTIALED:
+            target = target.with_user("u").with_password("p")
+        source["producer_url"] = str(target)
+    return changes
 
 
 @pytest.mark.parametrize("feed", ["mdb-1", None, 1])
@@ -372,7 +418,7 @@ def test_takes_api_key_refuses_a_static_feed() -> None:
 def test_takes_api_key_follows_the_handle_s_rule(
     changes: dict[str, Any], takes: bool
 ) -> None:
-    assert takes_api_key(_api(**changes)) is takes
+    assert takes_api_key(_api(**_point_at(changes, "https://e.com/rt"))) is takes
 
 
 @pytest.mark.parametrize(("changes", "takes"), TAKES_API_KEY_CASES)
@@ -385,10 +431,7 @@ async def test_takes_api_key_agrees_with_what_a_handle_sends(
 ) -> None:
     # The fetch path is the oracle: a key goes out exactly when the answer
     # is True, for the same feed (producer_url pointed at the mock).
-    changes = copy.deepcopy(changes)
-    source = changes.setdefault("source_info", dict(GTFS_RT_FEED["source_info"]))
-    if source.get("producer_url", "") is not None:
-        source["producer_url"] = mock_api.url("/rt/all")
+    changes = _point_at(changes, mock_api.url("/rt/all"))
     feed = _api(**changes)
     assert takes_api_key(feed) is takes
     zip_path = tmp_path / "feed.zip"
@@ -428,10 +471,7 @@ async def test_a_handle_s_layers_follow_fetched_and_takes_api_key(
     # api_key_layers exactly when takes_api_key(); and the handle fetches
     # the source, and sends its key, exactly as the two sets say. (A key
     # name the handle refuses fails the source before any request.)
-    changes = copy.deepcopy(changes)
-    source = changes.setdefault("source_info", dict(GTFS_RT_FEED["source_info"]))
-    if source.get("producer_url", "") is not None:
-        source["producer_url"] = mock_api.url("/rt/all")
+    changes = _point_at(changes, mock_api.url("/rt/all"))
     feed = _api(**changes)
     layers = frozenset(feed.entity_types or ())
     zip_path = tmp_path / "feed.zip"
