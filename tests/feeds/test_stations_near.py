@@ -765,7 +765,8 @@ def _check_widening(
     points: list[tuple[float, float]], latitude: float, longitude: float
 ) -> None:
     """Every point with a place is yielded once, each farther than every
-    bound before it; one past a pole first; the last bound infinite."""
+    bound before it (one past a pole too, by its place); the last bound
+    infinite."""
     batches = _batches(PointGrid(points), latitude, longitude)
     assert batches[-1][1] == math.inf
     assert all(bound < math.inf for _batch, bound in batches[:-1])
@@ -775,12 +776,6 @@ def _check_widening(
         for i, (lat, lon) in enumerate(points)
         if math.isfinite(lat) and math.isfinite(lon)
     ]
-    off_globe = [
-        i
-        for i, (lat, lon) in enumerate(points)
-        if math.isfinite(lon) and 90 < abs(lat) < math.inf
-    ]
-    assert set(off_globe) <= set(batches[0][0])
     for step, (_batch, bound) in enumerate(batches):
         for later, _ in batches[step + 1 :]:
             for position in later:

@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 from aiomobilitydatabase import BoundingBox
 from aiomobilitydatabase._geo import (
     _EARTH_RADIUS_M,
+    _place,
     _wrapped_longitude,
     distance_to_box_m,
 )
@@ -1500,6 +1501,140 @@ def test_in_circle_is_the_great_circle_distance_within_the_radius(
     lat, lon = _destination(zone_lat, zone_lon, bearing, radius * reach)
     expected = great_circle_m(zone_lat, zone_lon, lat, lon) <= radius
     assert in_circle(zone, lat, lon) is expected
+
+
+def _past_a_pole(latitude: float, longitude: float, form: int) -> tuple[float, float]:
+    """Write a point another way: over a pole, or round the globe again."""
+    over = longitude + 180.0
+    return [
+        (latitude, longitude),
+        (180.0 - latitude, over),
+        (-180.0 - latitude, over),
+        (latitude + 360.0, longitude),
+        (latitude - 720.0, longitude + 360.0),
+    ][form]
+
+
+@given(
+    zone_lat=st.floats(-90, 90),
+    zone_lon=st.floats(-180, 180),
+    radius=st.sampled_from([1.0, 500.0, 50_000.0, 3_000_000.0]).flatmap(
+        lambda scale: st.floats(0, scale)
+    ),
+    bearing=st.floats(0, 2 * math.pi),
+    reach=st.floats(0, 1.5),
+    zone_form=st.integers(0, 4),
+    point_form=st.integers(0, 4),
+)
+@example(
+    zone_lat=89.9999,
+    zone_lon=180.0,
+    radius=0.0,
+    bearing=0.0,
+    reach=0.0,
+    zone_form=1,
+    point_form=0,
+)
+@settings(max_examples=1000)
+def test_a_point_past_a_pole_is_held_by_its_distance(  # noqa: PLR0917
+    zone_lat: float,
+    zone_lon: float,
+    radius: float,
+    bearing: float,
+    reach: float,
+    zone_form: int,
+    point_form: int,
+) -> None:
+    """A centre or a point past a pole is the point over it: in_circle,
+    the grid and the boxes hold it exactly when great_circle_m puts it
+    within the radius (a centre just past 90 was turned away by the
+    prefilter, which compared its latitude as written)."""
+    lat, lon = _destination(zone_lat, zone_lon, bearing, radius * reach)
+    centre = _past_a_pole(zone_lat, zone_lon, zone_form)
+    point = _past_a_pole(lat, lon, point_form)
+    zone = Circle(*centre, radius)
+    held = in_circle(zone, *point)
+    assert held is (great_circle_m(*centre, *point) <= radius)
+    if held:
+        candidates = PointGrid([point]).candidates(zone)
+        assert candidates is None or candidates == [0]
+        place = _place(*point)
+        assert any(
+            box.minimum_latitude <= place[0] <= box.maximum_latitude
+            and box.minimum_longitude <= place[1] <= box.maximum_longitude
+            for box in zone.bounding_boxes()
+            if box.minimum_latitude is not None
+            and box.maximum_latitude is not None
+            and box.minimum_longitude is not None
+            and box.maximum_longitude is not None
+        )
+
+
+@pytest.mark.parametrize("pole", [90.0, -90.0])
+@pytest.mark.parametrize(
+    ("lon1", "lon2"), [(0.0, 100.0), (-180.0, 77.0), (12.5, 1e300), (180.0, -0.0)]
+)
+def test_a_pole_is_one_place_at_every_longitude(
+    pole: float, lon1: float, lon2: float
+) -> None:
+    """The same pole at two longitudes is no distance apart, and a
+    zero-radius circle there holds it; from a pole, a point's distance
+    doesn't depend on either longitude."""
+    assert great_circle_m(pole, lon1, pole, lon2) == 0.0
+    assert in_circle(Circle(pole, lon1, 0.0), pole, lon2)
+    assert PointGrid([(pole, lon2)]).candidates(Circle(pole, lon1, 0.0)) in (
+        None,
+        [0],
+    )
+    assert great_circle_m(pole, lon1, 45.0, 30.0) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(45.0, 30.0, pole, lon1) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(pole, lon1, -pole, lon2) == great_circle_m(
+        pole, 0.0, -pole, 0.0
+    )
+
+
+@pytest.mark.parametrize("latitude", [9e306, 1e308, -1.7e308, 1.5e300, 450.0])
+def test_a_huge_latitude_is_in_the_cell_of_its_place(latitude: float) -> None:
+    """A finite latitude, however large, is a place along its meridian
+    (folded exactly): the grid buckets it there rather than overflowing,
+    and finds it as in_circle does."""
+    grid = PointGrid([(latitude, 7.0), (0.0, 0.0)])
+    place = _place(latitude, 7.0)
+    assert -90.0 <= place[0] <= 90.0
+    zone = Circle(latitude, 7.0, 0.0)
+    assert in_circle(zone, *place)
+    assert in_circle(Circle(*place, 0.0), latitude, 7.0)
+    candidates = grid.candidates(zone)
+    assert candidates is None or 0 in candidates
+    batches = list(grid.widening(*place))
+    assert 0 in batches[0][0]
+    assert great_circle_m(*place, latitude, 7.0) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("given", "place"),
+    [
+        ((100.0, 10.0), (80.0, -170.0)),
+        ((-100.0, -170.0), (-80.0, 10.0)),
+        ((180.0, 0.0), (0.0, 180.0)),
+        ((-180.0, -0.0), (0.0, 180.0)),
+        ((270.0, 5.0), (-90.0, 5.0)),
+        ((450.0, 5.0), (90.0, 5.0)),
+        ((-270.0, 5.0), (90.0, 5.0)),
+        ((-300.0, 5.0), (60.0, 5.0)),
+        ((370.0, 540.0), (10.0, -180.0)),
+        ((90.0, 200.0), (90.0, -160.0)),
+        ((-45.0, 30.0), (-45.0, 30.0)),
+    ],
+)
+def test_a_point_s_place(
+    given: tuple[float, float], place: tuple[float, float]
+) -> None:
+    assert _place(*given) == place
 
 
 @pytest.mark.parametrize(

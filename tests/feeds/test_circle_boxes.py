@@ -139,12 +139,29 @@ def test_a_centre_far_past_180_has_its_in_range_equivalent_s_boxes(
         Circle(0.0, 0.0, math.nan),
         Circle(0.0, 0.0, -1000.0),
         Circle(0.0, 0.0, -math.inf),
-        Circle(100.0, 0.0, 1000.0),
-        Circle(-100.0, 0.0, 1000.0),
     ],
 )
 def test_a_circle_that_holds_no_point_has_no_box(zone: Circle) -> None:
     assert zone.bounding_boxes() == []
+
+
+@pytest.mark.parametrize(
+    ("zone", "place"),
+    [
+        (Circle(100.0, 0.0, 1000.0), Circle(80.0, 180.0, 1000.0)),
+        (Circle(-100.0, 10.0, 1000.0), Circle(-80.0, -170.0, 1000.0)),
+        (Circle(90.0001, 0.0, 5.0), Circle(89.9999, 180.0, 5.0)),
+        (Circle(370.0, 20.0, 1000.0), Circle(10.0, 20.0, 1000.0)),
+        (Circle(9e306, 0.0, 1000.0), Circle(56.0, 0.0, 1000.0)),
+    ],
+)
+def test_a_centre_past_a_pole_has_the_boxes_of_its_place(
+    zone: Circle, place: Circle
+) -> None:
+    """Past a pole, a centre is the point over it, as in_circle and
+    great_circle_m read it: so are its boxes."""
+    assert zone.bounding_boxes() == place.bounding_boxes()
+    assert zone.bounding_boxes()
 
 
 def test_a_centre_past_a_pole_keeps_the_points_it_holds() -> None:

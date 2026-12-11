@@ -800,7 +800,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,
   however far, names the meridian it is equivalent to, exactly, wherever a
   zone or a point is measured: these, the stop grid, GTFS-Flex zones and
-  feeds' boxes. To find every feed whose box meets a zone, use
+  feeds' boxes. So does a latitude past a pole, however far, name the
+  point over it on the opposite meridian (latitude 100 at longitude 10 is
+  80 at -170), in all of them alike; and at a pole, the longitude makes no
+  difference to a distance. To find every feed whose box meets a zone, use
   `get_gtfs_feeds_in(zone)` or `get_gbfs_feeds_in(zone)` on the catalog
   client or the public catalog (see [Catalog client](catalog.md)): the API
   client's `get_gtfs_feeds_in` queries each box with both
