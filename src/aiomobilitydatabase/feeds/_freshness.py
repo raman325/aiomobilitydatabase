@@ -1264,6 +1264,16 @@ class FreshnessCache[T]:
             if self._in_flight.get(slot) is asyncio.current_task():
                 del self._in_flight[slot]
 
+    def _drop(self, key: str, entry: _Entry[T] | None) -> None:
+        """Forget ``entry``, the response a request was made against, if stored.
+
+        An answer that may not be stored ends the reuse of that response
+        (RFC 9111 sections 3.2, 5.2.2.5), and of no other: one discarded
+        and seeded in its place while the request was out stays.
+        """
+        if entry is not None and self._entries.get(key) is entry:
+            del self._entries[key]
+
     async def _revalidate(
         self,
         key: str,
@@ -1330,7 +1340,7 @@ class FreshnessCache[T]:
             )
             if not (keep and _storable(freshness, response)):
                 if keep:
-                    self._entries.pop(key, None)
+                    self._drop(key, entry)
                 return entry.value
             entry.fields = merged
             entry.request_fields = upcoming
@@ -1346,7 +1356,7 @@ class FreshnessCache[T]:
         )
         if not (keep and _storable(freshness, response)):
             if keep:
-                self._entries.pop(key, None)
+                self._drop(key, entry)
             return response.value
         first_hop_vary, hop_vary = _hop_vary(response)
         self._entries[key] = _Entry(
