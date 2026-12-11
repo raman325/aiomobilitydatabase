@@ -591,6 +591,43 @@ def test_a_vehicle_start_time_a_time_cannot_hold_is_none(
     assert read.unreadable_fields == unreadable
 
 
+@pytest.mark.parametrize(
+    ("latitude", "longitude"),
+    [
+        (95.0, 0.0),  # past a pole
+        (-90.5, 10.0),
+        (-1e30, 10.0),
+        (10.0, math.nan),  # not finite
+        (math.inf, 10.0),
+        (10.0, None),  # half a position
+        (None, 10.0),
+    ],
+)
+def test_a_realtime_stop_that_is_no_place_has_no_position(
+    latitude: float | None, longitude: float | None
+) -> None:
+    """A realtime Stop's coordinates are read as every point is: a pair
+    that is no place (a latitude past a pole, a coordinate that isn't
+    finite) or half a pair is no position, both None -- as a GBFS station
+    or a GTFS-RT vehicle has -- so a board can't hold it at a place that
+    doesn't exist. A pair that is a place is kept as published."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    odd = message.entity.add(id="odd")
+    odd.stop.stop_id = "S0"
+    if latitude is not None:
+        odd.stop.stop_lat = latitude
+    if longitude is not None:
+        odd.stop.stop_lon = longitude
+    good = message.entity.add(id="good")
+    good.stop.stop_id = "S1"
+    good.stop.stop_lat = 90.0
+    good.stop.stop_lon = 190.0
+    stops = stops_from_message(message)
+    assert (stops["S0"].latitude, stops["S0"].longitude) == (None, None)
+    assert (stops["S1"].latitude, stops["S1"].longitude) == (90.0, 190.0)
+
+
 def test_a_blank_rt_stop_id_or_parent_station_is_none() -> None:
     """A realtime Stop with a blank stop_id is no stop; a blank
     parent_station, zone_id or stop_timezone is none, as in stops.txt."""

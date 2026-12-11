@@ -155,6 +155,23 @@ def _place(latitude: float, longitude: float) -> tuple[float, float] | None:
     return latitude, _wrapped_longitude(longitude)
 
 
+def _position(
+    latitude: float | None, longitude: float | None
+) -> tuple[float, float] | None:
+    """Return a published position as given, or None when it is none.
+
+    Each source's coordinate pair is read through this, so a model never
+    holds a position that :func:`_place` says is no place. None when a
+    coordinate is missing (half a position is no position) or the pair is
+    no place: a coordinate that isn't finite, a latitude past a pole.
+    Otherwise the pair as published, not wrapped: a longitude far past 180
+    is still the meridian it names wherever it is measured.
+    """
+    if latitude is None or longitude is None or _place(latitude, longitude) is None:
+        return None
+    return latitude, longitude
+
+
 def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in meters.
 
@@ -404,12 +421,18 @@ def feeds_in[FeedT: _Boxed](zone: Circle, feeds: Iterable[FeedT]) -> list[FeedT]
     :meth:`Circle.bounding_boxes` (the boxes the catalog API is asked
     about), as the API's filter has it, in the plane: true of every box in
     range the circle reaches, so this only leaves out what the API can't
-    return, a box past 180 degrees of longitude or 90 of latitude. So the
-    API client and the public catalog give the same answer for the same
-    data, except where the public catalog's differences apply (unpublished
-    GBFS systems); a box of zero width or height is the segment or point it
-    covers, for both. A feed with no box is in no zone, and a zone holding
-    no point (no bounding box) holds no feed.
+    return, a box wholly past 180 degrees of longitude or wholly past a
+    pole (a box reaching past a pole is read to it, see :func:`_box_of`).
+    So the API client and the public catalog give the same answer for the
+    same data, except where the public catalog's differences apply
+    (unpublished GBFS systems), and for one kind of box: a box of zero
+    width or height is the segment or point it covers, for both, but one
+    reaching past a pole (along a meridian) or past 180 degrees (along a
+    parallel) lies in none of the bands the API client asks about, so the
+    API returns it only where its GEOS finds a flat box crossing the
+    query box (see ``client._zone_queries``), while the public catalog
+    finds it here. A feed with no box is in no zone, and a zone holding no
+    point (no bounding box) holds no feed.
 
     Ordered by that distance, then by id (code point order; a feed without
     one after those with one, in the order given).

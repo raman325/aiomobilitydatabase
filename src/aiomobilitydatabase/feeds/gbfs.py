@@ -17,7 +17,7 @@ from decimal import (
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
-from .._geo import _place
+from .._geo import _position as _published
 from .._http import CREDENTIAL_HEADERS
 from .._json import loads as json_loads
 from ._documents import cached_document
@@ -262,10 +262,7 @@ def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
     is no position) or the two are no place (a latitude past a pole, see
     :func:`~.geo.in_circle`): no place to show or to test against a zone.
     """
-    latitude, longitude = _coordinate(row.get("lat")), _coordinate(row.get("lon"))
-    if latitude is None or longitude is None or _place(latitude, longitude) is None:
-        return None
-    return latitude, longitude
+    return _published(_coordinate(row.get("lat")), _coordinate(row.get("lon")))
 
 
 def _stated_position(
