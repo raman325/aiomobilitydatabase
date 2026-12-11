@@ -1699,6 +1699,24 @@ class SlotRun(NamedTuple):
     run: TripInstanceCalls
 
 
+class FrequencyTemplate(NamedTuple):
+    """A frequency trip as arithmetic: its starts and its template's times.
+
+    ``repetitions`` answers for the starts in a range (``starts``), and the
+    first or last one (``earliest_from``, ``latest_by``), without listing
+    the rest; its ``anchor`` is the template time a start stands for, each
+    repetition being the template moved by ``start - anchor``. ``times``
+    are the template's call times, ascending: a repetition leaves untimed
+    a time it would move before its day starts (see
+    :func:`_repeated_times`), so which ``anchor - time`` a start reaches
+    decides which of its calls are timed -- and nothing else about its
+    calls changes from one start to the next.
+    """
+
+    repetitions: _Repetitions
+    times: tuple[int, ...]
+
+
 @dataclass(frozen=True)
 class ScheduledDeparture:
     """A scheduled stop event resolved to tz-aware datetimes.
@@ -4147,9 +4165,10 @@ class StaticIndex:
         """Map each PRODUCER-facing trip id to its concrete instances.
 
         A plain trip is its own only instance; a frequency trip fans out to
-        its own row and every repetition, all of them listed.
-        TripModifications name the producer's id, so applying one means
-        finding the repetitions it covers.
+        its own row and every repetition, all of them listed -- so no query
+        path calls it: a detour of every repetition is resolved a window at
+        a time (see :meth:`frequency_templates`). It lists what the
+        repetitions are, for checking those that do.
         """
         found: dict[str, list[str]] = {
             trip_id: [trip_id]
@@ -4163,6 +4182,29 @@ class StaticIndex:
             )
             found[trip_id].sort()
         return found
+
+    def frequency_templates(
+        self, trip_ids: Iterable[str]
+    ) -> dict[str, FrequencyTemplate]:
+        """Return each of these trips that repeats, as arithmetic.
+
+        Nothing is listed: a caller resolving every repetition of a trip
+        (a detour naming no start, say) asks one range at a time.
+        """
+        trips = self._frequency_trips_of(trip_ids)
+        if not trips:
+            return {}
+        times: dict[str, set[int]] = {trip_id: set() for trip_id in trips}
+        for trip_id, arrival, departure in self._select(
+            "SELECT trip_id, arrival_secs, departure_secs FROM template_stop_times "
+            f"WHERE trip_id IN {_IDS}",
+            [_ids(trips)],
+        ):
+            times[trip_id].update(t for t in (arrival, departure) if t is not None)
+        return {
+            trip_id: FrequencyTemplate(repetitions, tuple(sorted(times[trip_id])))
+            for trip_id, repetitions in trips.items()
+        }
 
     def _call_rows(self, sql: str, params: Sequence[object]) -> set[tuple[Any, ...]]:
         """Return a query's distinct rows over stored and template calls.
