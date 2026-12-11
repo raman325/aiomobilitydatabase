@@ -443,6 +443,46 @@ def test_structural_int_cell_fails_the_build(
         StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
 
 
+def _without_column(text: str, column: str) -> str:
+    rows = [line.split(",") for line in text.splitlines()]
+    at = rows[0].index(column)
+    return "".join(",".join(cells[:at] + cells[at + 1 :]) + "\n" for cells in rows)
+
+
+@pytest.mark.parametrize(
+    "day",
+    ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+)
+def test_a_calendar_missing_a_weekday_column_fails_the_build(
+    tmp_path: Path, day: str
+) -> None:
+    """GTFS requires all seven weekday columns of calendar.txt.
+
+    A missing one states nothing about that day: reading it as "no
+    service" would drop a whole weekday from the schedule without a word.
+    """
+    files = dict(_FILES)
+    files["calendar.txt"] = _without_column(_FILES["calendar.txt"], day)
+    zip_path = _zip_from_files(tmp_path, files, "weekday.zip")
+    with pytest.raises(FeedParseError, match=day):
+        StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+
+
+def test_an_empty_weekday_cell_means_no_service_that_day(tmp_path: Path) -> None:
+    """A present column's empty cell keeps its meaning: not that weekday."""
+    files = dict(_FILES)
+    files["calendar.txt"] = _with_cell(
+        _FILES["calendar.txt"], "WKDY,1,1,1,1,1,0,0,20260101,20271231", 1, ""
+    )
+    zip_path = _zip_from_files(tmp_path, files, "empty_weekday.zip")
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        assert "WKDY" not in index.active_service_ids(date(2026, 6, 15))  # Monday
+        assert "WKDY" in index.active_service_ids(date(2026, 6, 16))
+    finally:
+        index.close()
+
+
 @pytest.mark.parametrize("cell", _NON_ASCII_INT_CELLS)
 def test_non_ascii_headway_fails_the_build(tmp_path: Path, cell: str) -> None:
     """headway_secs is structural too: it sets when each repetition of the

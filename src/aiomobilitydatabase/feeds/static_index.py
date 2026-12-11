@@ -2750,16 +2750,23 @@ class StaticIndex:
         reader: csv.DictReader[str],
         report: Callable[[], None] | None = None,
     ) -> None:
+        """Load calendar.txt, which GTFS requires every weekday column of.
+
+        A missing column states nothing about its weekday, so it fails the
+        build rather than reading as no service that day; an empty cell
+        in a present column does read as no service.
+        """
+        if reader.fieldnames is not None and (
+            missing := [day for day in _WEEKDAY_COLUMNS if day not in reader.fieldnames]
+        ):
+            raise _RefusedError(f"calendar.txt has no {', '.join(missing)} column")
         rows: list[tuple[object, ...]] = []
         sql = "INSERT OR REPLACE INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)"
         for row in reader:
             rows.append(
                 (
                     row["service_id"],
-                    *(
-                        _strict_int(row.get(day) or "0", day)
-                        for day in _WEEKDAY_COLUMNS
-                    ),
+                    *(_strict_int(row[day] or "0", day) for day in _WEEKDAY_COLUMNS),
                     _canonical_date(row.get("start_date")),
                     _canonical_date(row.get("end_date")),
                 )
