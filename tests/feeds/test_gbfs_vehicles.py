@@ -362,8 +362,8 @@ async def test_available_until_23(
     A value with no offset names no instant, and a number is no Datetime
     (2.x Timestamps are POSIX seconds, but this field never was one): both
     read as None and are named in ``unreadable_fields``, so None alone
-    still means "available indefinitely", as an absent, null or empty
-    value does.
+    still means "available indefinitely", as an absent, null, empty or
+    blank value does.
     """
     base = mock_api.url()
     mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
@@ -390,6 +390,7 @@ async def test_available_until_23(
                     {**row, "bike_id": "absent"},
                     {**row, "bike_id": "null", "available_until": None},
                     {**row, "bike_id": "empty", "available_until": ""},
+                    {**row, "bike_id": "blank", "available_until": " \t"},
                     {
                         **row,
                         "bike_id": "local",
@@ -412,7 +413,7 @@ async def test_available_until_23(
         assert by_id[vehicle_id].unreadable_fields == ()
     # GBFS: "If this field is empty, it indicates that the vehicle is
     # available indefinitely."
-    for vehicle_id in ("absent", "null", "empty"):
+    for vehicle_id in ("absent", "null", "empty", "blank"):
         assert by_id[vehicle_id].available_until is None
         assert by_id[vehicle_id].unreadable_fields == ()
         assert by_id[vehicle_id].is_available(_AT) is True

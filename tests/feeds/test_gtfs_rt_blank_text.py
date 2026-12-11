@@ -6,6 +6,8 @@ and GBFS text already follow.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import pytest
 from google.transit import gtfs_realtime_pb2
 
@@ -89,6 +91,60 @@ def test_a_trip_update_whose_start_is_unreadable_names_no_run(
     update.trip.trip_id = "T"
     setattr(update.trip, field, value)
     assert trip_update_records(message) == []
+
+
+_PADS = [" ", "\t", "\u3000", "\n "]
+
+
+@pytest.mark.parametrize("pad", _PADS)
+def test_a_start_reads_the_same_with_whitespace_around_it(pad: str) -> None:
+    """Whitespace around a start_date or start_time is trimmed, the same
+    whitespace plain_text calls blank, so both read as they do without it
+    -- in a TripUpdate, a vehicle, an alert selector and a trip
+    modification's service_dates and start_times."""
+    date_cell, time_cell = f"{pad}20260730{pad}", f"{pad}06:00:00{pad}"
+    message = _message()
+    update = message.entity.add(id="u").trip_update
+    update.trip.trip_id = "T"
+    update.trip.start_date = date_cell
+    update.trip.start_time = time_cell
+    vehicle = message.entity.add(id="v").vehicle
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_date = date_cell
+    vehicle.trip.start_time = time_cell
+    alert = message.entity.add(id="a").alert
+    selected = alert.informed_entity.add().trip
+    selected.trip_id = "T"
+    selected.start_date = date_cell
+    selected.start_time = time_cell
+    modifications = message.entity.add(id="m").trip_modifications
+    modifications.service_dates.append(date_cell)
+    modifications.start_times.append(time_cell)
+    modifications.selected_trips.add(trip_ids=["T"])
+    modifications.modifications.add().start_stop_selector.stop_id = "S1"
+
+    [record] = trip_update_records(message)
+    assert (record.start_date, record.start_secs) == (date(2026, 7, 30), 21_600)
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert (read.trip_start_date, read.trip_start_time) == (
+        date(2026, 7, 30),
+        timedelta(hours=6),
+    )
+    assert read.unreadable_fields == ()
+    [found_alert] = alerts_from_message(message)
+    [selector] = found_alert.informed_entities
+    assert selector.trip is not None
+    assert (selector.trip.start_date, selector.trip.start_time) == (
+        date(2026, 7, 30),
+        timedelta(hours=6),
+    )
+    [found] = trip_modifications_from_message(message)
+    assert (found.service_dates, found.start_secs) == (
+        frozenset({date(2026, 7, 30)}),
+        frozenset({21_600}),
+    )
 
 
 def test_blank_modification_ids_are_absent() -> None:

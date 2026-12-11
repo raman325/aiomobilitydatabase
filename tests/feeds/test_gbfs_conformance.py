@@ -926,20 +926,83 @@ async def test_a_bilingual_catalog_record_reads_the_preferred_language(
     }
 
 
-async def test_without_the_preferred_language_the_first_listed_is_read() -> None:
-    """Neither language preferred: the first listed language's whole set,
-    never a mix of the two."""
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_without_the_preferred_language_the_fullest_is_read(
+    reverse: bool,
+) -> None:
+    """Neither language preferred: the language listing the most endpoints
+    is read -- its whole set, never a mix of the two -- whatever the
+    listing order."""
+    listed = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("system_information", "https://e.com/de/si", "de"),
+        _Endpoint("station_information", "https://e.com/de/st", "de"),
+    ]
+    handle = await _created(_Version("2.3", listed[::-1] if reverse else listed))
+    assert handle._endpoints == {
+        "system_information": "https://e.com/de/si",
+        "station_information": "https://e.com/de/st",
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_languages_listing_as_many_are_told_apart_by_their_tag(
+    reverse: bool,
+) -> None:
+    """Two languages listing as many endpoints, neither preferred (or both:
+    "en" and "en-US"): the tag first in sorted order is read, so the
+    listing order never picks the winner."""
+    for first, second in (("fr", "de"), ("en-US", "en")):
+        listed = [
+            _Endpoint("system_information", f"https://e.com/{first}/si", first),
+            _Endpoint("system_information", f"https://e.com/{second}/si", second),
+        ]
+        handle = await _created(_Version("2.3", listed[::-1] if reverse else listed))
+        winner = min(first, second)
+        assert handle._endpoints == {"system_information": f"https://e.com/{winner}/si"}
+
+
+@pytest.mark.parametrize("untagged", [None, "", "  "])
+@pytest.mark.parametrize("untagged_first", [True, False])
+async def test_an_endpoint_without_a_language_joins_every_language(
+    untagged: str | None, untagged_first: bool
+) -> None:
+    """MobilityData's catalog adds ``gbfs`` with no language to a 2.x
+    version whose gbfs.json doesn't list itself (and drops a tag it can't
+    read to none). That isn't a language of its own: it joins the one
+    read, whose own entries win, so it never stands in for the language's
+    files."""
+    shared = [
+        _Endpoint("gbfs", "https://e.com/gbfs.json", untagged),
+        _Endpoint("system_information", "https://e.com/si", untagged),
+    ]
+    french = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+    ]
+    handle = await _created(
+        _Version("2.3", shared + french if untagged_first else french + shared)
+    )
+    assert handle._endpoints == {
+        "gbfs": "https://e.com/gbfs.json",
+        "system_information": "https://e.com/fr/si",
+        "station_information": "https://e.com/fr/st",
+    }
+
+
+async def test_endpoints_without_a_language_are_read_alone_when_all_there_is() -> None:
+    """A version listing no language at all (every 3.x record) is read as
+    listed; so is one whose languages list nothing usable."""
     handle = await _created(
         _Version(
             "2.3",
             [
-                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
-                _Endpoint("system_information", "https://e.com/de/si", "de"),
-                _Endpoint("station_information", "https://e.com/de/st", "de"),
+                _Endpoint("gbfs", "https://e.com/gbfs.json"),
+                _Endpoint("system_information", " ", "fr"),
             ],
         )
     )
-    assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
+    assert handle._endpoints == {"gbfs": "https://e.com/gbfs.json"}
 
 
 async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:

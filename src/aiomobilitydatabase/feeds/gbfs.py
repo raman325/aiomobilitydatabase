@@ -6,7 +6,14 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    InvalidOperation,
+)
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -81,6 +88,18 @@ class _Fractional(float):
     __slots__ = ()
 
 
+# The decimal context _json_number reads in, whatever the thread's is: an
+# exponent past what Decimal holds raises InvalidOperation (never a NaN).
+_EXACT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    Emin=MIN_EMIN,
+    Emax=MAX_EMAX,
+    traps=[InvalidOperation],
+    flags=[],
+)
+
+
 def _json_number(text: str) -> int | float:
     """Read one JSON number with a fraction or exponent, as written.
 
@@ -90,17 +109,19 @@ def _json_number(text: str) -> int | float:
     else is its double, as ``json`` reads it. An exponent too large for
     Decimal (past about 10**18) leaves a double of 0.0 (one of inf isn't
     whole): zero digits are 0, at any exponent; other digits are a
-    fraction too small for any double, :class:`_Fractional` 0.0.
+    fraction too small for any double, :class:`_Fractional` 0.0. Read in
+    a private decimal context (:data:`_EXACT`), so the thread's own --
+    which may not trap InvalidOperation -- never changes the reading.
     """
     double = float(text)
     if not double.is_integer():  # a fraction, or past every double
         return double
     try:
-        exact = Decimal(text)
+        exact = Decimal(text, _EXACT)
     except InvalidOperation:
         digits = text.partition("e")[0].partition("E")[0]
         return 0 if not digits.strip("-0.") else _Fractional(double)
-    if exact == exact.to_integral_value():
+    if exact == exact.to_integral_value(context=_EXACT):
         return int(exact)
     return _Fractional(double)
 
@@ -253,19 +274,12 @@ def _stated_position(
     """Name each of a row's ``lat``/``lon`` it states but that isn't shown.
 
     ``found`` is the row's :func:`_position`. Without one, a coordinate
-    the row states (not null, not a blank string) is unreadable: not a
-    finite number, part of a position that is no place, or half a
-    position. Listed by :func:`_unreadable`, ``lat`` before ``lon``.
+    the row states (:func:`_unreadable`) is unreadable: not a finite
+    number, part of a position that is no place, or half a position.
+    ``lat`` before ``lon``.
     """
     latitude, longitude = found or (None, None)
-    return _unreadable(
-        {
-            name: None if isinstance(value, str) and not plain_text(value) else value
-            for name in ("lat", "lon")
-            if (value := row.get(name)) is not None
-        },
-        {"lat": latitude, "lon": longitude},
-    )
+    return _unreadable(row, {"lat": latitude, "lon": longitude})
 
 
 def _vehicle_types(value: Any) -> Mapping[str, int] | None:
@@ -466,16 +480,20 @@ def _as_bool(value: Any) -> bool | None:
 def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str, ...]:
     """Name the fields ``row`` states but that were read as None.
 
-    A field the row leaves out (or sets to JSON null) is absent, not
+    A field the row leaves out, sets to JSON null or gives as blank text
+    (empty or whitespace only: :func:`~._text.plain_text`) is absent, not
     unreadable: only a value present yet unknown to this library -- an
     enumeration value a newer GBFS adds, a Datetime naming no instant, or
     no string at all -- is listed.
     """
     return tuple(
-        name
-        for name, value in read.items()
-        if value is None and row.get(name) is not None
+        name for name, value in read.items() if value is None and _states(row.get(name))
     )
+
+
+def _states(value: Any) -> bool:
+    """Whether a row's cell states a value: not null, not blank text."""
+    return value is not None and (not isinstance(value, str) or bool(plain_text(value)))
 
 
 def _ttl_seconds(value: Any) -> float | None:
@@ -576,18 +594,42 @@ def _add_endpoint(table: dict[str, str], name: object, url: object) -> None:
 def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
     """Return one language's endpoint table, from one per language listed.
 
-    GBFS 2.x lists every feed once per language the system publishes: the
-    library's preferred language is read if it lists a usable endpoint,
-    else the first language listed that does -- as :func:`_localized`
-    picks text -- and never a mix of two. One listing nothing usable (an
-    empty "en" beside a full "fr") names no endpoints to prefer. ``{}``
-    when no language lists any.
+    GBFS 2.x lists every feed once per language the system publishes, and
+    one language's set is read, never a mix of two: the library's
+    preferred language, else the language listing the most endpoints,
+    then the tag first in sorted order -- so the listing order never
+    picks it. A language listing nothing usable (an empty "en" beside a
+    full "fr") offers nothing to prefer.
+
+    Endpoints listed with no language (none, or a blank tag) are no
+    language of their own. MobilityData's catalog adds ``gbfs`` that way
+    to a 2.x version whose gbfs.json doesn't list itself, and drops a tag
+    it can't read to none. They join the language read, whose own entries
+    win, and are read alone only when no language lists any (every 3.x
+    table). ``{}`` when nothing usable is listed.
     """
-    usable = [(tag, table) for tag, table in tables.items() if table]
-    for tag, table in usable:
-        if is_preferred_language(tag):
-            return table
-    return usable[0][1] if usable else {}
+    shared: dict[str, str] = {}
+    languages: dict[str, dict[str, str]] = {}
+    # Untagged tables merge in a fixed order (None first, then by tag),
+    # so two naming one endpoint differently never depend on listing order.
+    for tag in sorted(
+        (tag for tag in tables if plain_text(tag) is None),
+        key=lambda tag: (tag is not None, str(tag)),
+    ):
+        shared.update(tables[tag])
+    for tag, table in tables.items():
+        if isinstance(tag, str) and plain_text(tag) is not None and table:
+            languages[tag] = table
+    if not languages:
+        return dict(shared)
+    preferred = [tag for tag in languages if is_preferred_language(tag)]
+
+    def merged_size(tag: str) -> int:
+        own = languages[tag]
+        return len(shared) + sum(1 for name in own if name not in shared)
+
+    best = min(preferred or languages, key=lambda tag: (-merged_size(tag), tag))
+    return {**shared, **languages[best]}
 
 
 class GbfsFeedHandle:
@@ -1054,11 +1096,9 @@ class GbfsFeedHandle:
             ):
                 continue
             # "If this field is empty, it indicates that the vehicle is
-            # available indefinitely": an empty string is no deadline, not
-            # an unreadable one.
-            until = row.get("available_until")
-            until = None if until == "" else until
-            available_until = _datetime(until)
+            # available indefinitely": an empty (or blank) string is no
+            # deadline, not an unreadable one (_unreadable).
+            available_until = _datetime(row.get("available_until"))
             vehicles.append(
                 GbfsVehicle(
                     id=vehicle_id,
@@ -1082,10 +1122,7 @@ class GbfsFeedHandle:
                     available_until=available_until,
                     unreadable_fields=(
                         *_stated_position(row, found),
-                        *_unreadable(
-                            {"available_until": until},
-                            {"available_until": available_until},
-                        ),
+                        *_unreadable(row, {"available_until": available_until}),
                     ),
                 )
             )

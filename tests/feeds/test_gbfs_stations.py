@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import decimal
 import json
 import pickle
 from datetime import UTC, date, datetime, timedelta
@@ -12,6 +13,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from aiomobilitydatabase._json import loads as json_loads
+from aiomobilitydatabase.feeds._text import plain_text
 from aiomobilitydatabase.feeds._vocab import vocab_or_none
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import FeedParseError, SourceConnectionError
@@ -926,7 +928,7 @@ def test_a_gbfs_enumeration_takes_its_spec_values_and_nothing_else(
 
 _ABSENT = object()  # the field left out of the row
 # What a row can state: a member, a value a newer GBFS might add, another
-# case or no string at all, JSON null, or nothing.
+# case or no string at all, blank text, JSON null, or nothing.
 _STATED = (
     "bicycle",
     "electric",
@@ -935,6 +937,8 @@ _STATED = (
     "future_value",
     "Bicycle",
     "",
+    "  ",
+    "\u3000",
     7,
     True,
     ["bicycle"],
@@ -948,6 +952,11 @@ def _row(**fields: object) -> dict[str, object]:
     return {name: value for name, value in fields.items() if value is not _ABSENT}
 
 
+def _states(value: object) -> bool:
+    """Whether a row states this value: not JSON null, not blank text."""
+    return value is not None and not (isinstance(value, str) and not plain_text(value))
+
+
 @given(
     values=st.dictionaries(
         st.sampled_from(["form_factor", "propulsion_type", "type"]),
@@ -959,15 +968,15 @@ def test_a_field_is_unreadable_exactly_when_stated_but_read_as_none(
     values: dict[str, object],
     vocabulary: type[GbfsFormFactor | GbfsPropulsionType | GbfsAlertType],
 ) -> None:
-    """Left out or JSON null is absent; any other value read as None is a
-    value this library can't read, and only that is named."""
+    """Left out, JSON null or blank text is absent; any other value read as
+    None is a value this library can't read, and only that is named."""
     row = _row(**values)
     read = {name: vocab_or_none(vocabulary, value) for name, value in row.items()}
     read["max_range_meters"] = None  # read, but not in the row: absent
     assert _unreadable(row, read) == tuple(
         name
         for name in read
-        if name in row and row[name] is not None and read[name] is None
+        if name in row and _states(row[name]) and read[name] is None
     )
 
 
@@ -995,7 +1004,11 @@ async def test_a_vehicle_type_or_alert_names_the_values_it_could_not_read(
     handle = await feeds_client.get_gbfs_feed("gbfs-300")
 
     def expected(stated: object, read: object, name: str) -> tuple[str, ...]:
-        return (name,) if read is None and stated not in (None, _ABSENT) else ()
+        return (
+            (name,)
+            if read is None and stated is not _ABSENT and _states(stated)
+            else ()
+        )
 
     vehicle_types = await handle.get_vehicle_types()
     assert len(vehicle_types) == len(_STATED) ** 2
@@ -1154,14 +1167,18 @@ def test_a_count_id_or_flag_is_read_from_the_number_as_written(literal: str) -> 
         ("-25e-99999999999999999999", False),
     ],
 )
+@pytest.mark.parametrize("trapped", [True, False])
 def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
-    literal: str, whole: bool
+    literal: str, whole: bool, trapped: bool
 ) -> None:
     """An exponent past what Decimal holds raised InvalidOperation out of
     the JSON reader. Zero digits are 0 at any exponent, a count and an id;
     other digits that far below zero are a fraction too small for any
-    double: its 0.0 is no count."""
-    value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
+    double: its 0.0 is no count. The same whatever the thread's decimal
+    context traps: the reading is the library's, not the caller's."""
+    with decimal.localcontext() as context:
+        context.traps[decimal.InvalidOperation] = trapped
+        value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
     assert value == 0
     assert _count(value) == (0 if whole else None)
     assert _record_id(value) == ("0" if whole else None)

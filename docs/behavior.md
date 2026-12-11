@@ -432,10 +432,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `form_factor`/`propulsion_type` and an alert's `type` are enums, as the
   GTFS-RT vocabularies are: a value newer than this library is `None`, and
   its field is named in the record's `unreadable_fields`, so `None` alone
-  means the document left the field out. So is a vehicle's
+  means the document left the field out (or gave it as null or blank
+  text, which GBFS reads the same way). So is a vehicle's
   `available_until` when it is stated but names no instant, and a
-  station's or vehicle's `lat`/`lon` when stated (not null or blank) but
-  making no usable position -- not a finite number, no place, or half a
+  station's or vehicle's `lat`/`lon` when stated but making no usable
+  position -- not a finite number, no place, or half a
   position -- in the record's order (`lat`, `lon`, then
   `available_until`). An
   alert has `applies_to(station_id=..., region_id=...)` (no stations or
@@ -570,7 +571,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **An unreadable start names no run**: a TripDescriptor whose
   `start_time` or `start_date` is stated but can't be read (not blank,
   and not a time or a date: `8:00`, `20261332`) names no run, wherever
-  it is read. GTFS-RT: a descriptor that "does not resolve to a single
+  it is read. Whitespace around either is trimmed first -- the same
+  whitespace that makes a value blank -- so ` 20260730` and ` 06:00:00`
+  read as their trimmed values do, as does a trip modification's service
+  date. GTFS-RT: a descriptor that "does not resolve to a single
   trip instance ... is considered an error and the entity containing the
   erroneous TripDescriptor may be discarded by consumers". So it never
   falls back to the run an absent start would name, nor to every run: a
@@ -655,8 +659,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   not listed, and a catalog version listing no other has no endpoints.
   A GBFS 2.x system publishing several languages lists every file once
   per language: the handle reads English's (`en-US` counts), else the
-  first language listed, whether from the catalog record or from the
-  system's own `gbfs.json`, never a mix of two.
+  language listing the most files, then the tag first in sorted order --
+  never the listing order -- whether from the catalog record or from the
+  system's own `gbfs.json`, and never a mix of two. A file the catalog
+  lists with no language (as it lists `gbfs` for a 2.x system whose
+  `gbfs.json` doesn't list itself) is no language of its own: it joins
+  the language read, whose own files win, and is read alone only when
+  no language lists any.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is

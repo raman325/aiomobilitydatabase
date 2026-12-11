@@ -17,3 +17,14 @@ def plain_text(value: object) -> str | None:
     is kept as the feed gives it, spacing included.
     """
     return value if isinstance(value, str) and value.strip() else None
+
+
+def trimmed_text(value: object) -> str | None:
+    """Return the text :func:`plain_text` keeps, without whitespace around it.
+
+    For a value read as one token -- a date, a time -- where whitespace
+    around it is no part of it: the same whitespace :func:`plain_text`
+    calls blank, so a blank value is None here too.
+    """
+    text = plain_text(value)
+    return None if text is None else text.strip()
