@@ -2255,12 +2255,16 @@ def _csv_row(*values: str) -> str:
     return buf.getvalue()
 
 
+# GTFS trims every character at or below U+0020 around a cell, no other.
+_GTFS_SPACES = "".join(map(chr, range(0x21)))
+
+
 def _expected_lenient_int(cell: str) -> int | None:
     """Oracle for descriptive int cells: a cell of nothing but ASCII digits
     is that int (even outside every vocabulary); anything else -- blank,
     signed, unicode-digit, underscore-grouped, past the int-string
     conversion cap, garbage -- is None."""
-    cell = cell.strip()
+    cell = cell.strip(_GTFS_SPACES)
     if not cell or not (cell.isascii() and cell.isdigit()):
         return None
     if len(cell) > _DIGIT_LIMIT:
@@ -2288,7 +2292,7 @@ def _expected_defaulted_enum(
 ) -> IntEnum | None:
     """Oracle for vocabulary cells whose empty value GTFS defines ("0 or
     empty"): blank -> that member; anything else as :func:`_expected_enum`."""
-    if not cell.strip():
+    if not cell.strip(_GTFS_SPACES):
         return enum_cls(default)
     return _expected_enum(enum_cls, cell)
 
@@ -2296,20 +2300,20 @@ def _expected_defaulted_enum(
 def _expected_defaulted_text(cell: str, default: str) -> str:
     """Oracle for route colours: "defaults to ... when omitted or left empty"
     (whitespace-only included); anything else as written, trimmed."""
-    return cell.strip() or default
+    return cell.strip(_GTFS_SPACES) or default
 
 
 def _expected_text(cell: str) -> str | None:
     """Oracle for text cells: as written less the whitespace around it
     (GTFS: extra spaces "should be removed"); blank -> None."""
-    return cell.strip() or None
+    return cell.strip(_GTFS_SPACES) or None
 
 
 def _expected_timepoint(cell: str | None) -> bool | None:
     """Oracle for the timepoint tri-state: absent column (None) or blank ->
     True (GTFS default: times are exact), 0 -> False, 1 -> True, anything
     else -> None."""
-    if cell is None or not cell.strip():
+    if cell is None or not cell.strip(_GTFS_SPACES):
         return True
     parsed = _expected_lenient_int(cell)
     return {0: False, 1: True}.get(parsed) if parsed is not None else None
@@ -2512,7 +2516,7 @@ def test_descriptive_cells_parse_total_and_map_per_rules(cells: dict[str, str]) 
             (dep.bikes_allowed, cells["bikes_allowed"]),
             (dep.pickup_type, cells["pickup_type"]),
         ):
-            if member is not None and cell.strip():
+            if member is not None and cell.strip(_GTFS_SPACES):
                 assert member.value == int(cell)
     finally:
         index.close()
@@ -2598,7 +2602,7 @@ _DATE_CELL = st.one_of(
 def _expected_lenient_date(cell: str) -> date | None:
     """Oracle for lenient YYYYMMDD cells: exactly 8 ASCII digits forming a
     real calendar date -> that date; anything else -> None."""
-    cell = cell.strip()
+    cell = cell.strip(_GTFS_SPACES)
     if len(cell) != 8 or not (cell.isascii() and cell.isdigit()):
         return None
     try:

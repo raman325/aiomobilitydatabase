@@ -21,8 +21,10 @@ import sys
 import tempfile
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import IntEnum
@@ -441,6 +443,18 @@ class _RefusedError(ValueError):
     """A cell or row the library refused, in the library's own words."""
 
 
+# Around a cell, what GTFS's "extra spaces" are trimmed as: every character
+# at or below U+0020 -- as MobilityData's validator trims (Java's
+# String.trim) -- and never other Unicode whitespace, which is the value's:
+# a name of U+3000 alone is that name, and U+00A0 before a number no space.
+_TRIMMED = "".join(map(chr, range(0x21)))
+
+
+def _trim(text: str) -> str:
+    """Return ``text`` without the characters at or below U+0020 around it."""
+    return text.strip(_TRIMMED)
+
+
 def _coordinate(value: str, field: str, limit: float) -> float | None:
     """Parse a stop_lat/stop_lon cell: None when blank.
 
@@ -452,9 +466,9 @@ def _coordinate(value: str, field: str, limit: float) -> float | None:
     the value as written, not its double: ``90.000000000000001`` is past
     the pole, though its double is 90.0 (see :func:`_past_limit`).
     """
-    if not value.strip():
+    if not _trim(value):
         return None
-    parsed = ascii_number(value)  # spaces and tabs only: no Unicode strip
+    parsed = ascii_number(value)  # trimmed (see _trim): no Unicode strip
     if parsed is None:
         raise _RefusedError(f"{field} is not a finite decimal number: {value!r}")
     if _past_limit(parsed, limit, lambda: exact_number(value)):
@@ -531,7 +545,7 @@ def _strict_int(value: str, field: str) -> int:
     ``parse_gtfs_time``, and the same reasoning: a corrupt structural
     value that silently parses is worse than a failed build.
     """
-    if (parsed := _ascii_int(value.strip())) is None:
+    if (parsed := _ascii_int(_trim(value))) is None:
         raise FeedParseError(f"Invalid GTFS {field}: {value!r}")
     return parsed
 
@@ -558,7 +572,7 @@ def parse_gtfs_time(value: str) -> int | None:
     is, so an 18-digit hour converts and then overflows at INSERT. The
     total is checked here instead.
     """
-    value = value.strip()
+    value = _trim(value)
     if not value:
         return None
     parts = value.split(":")
@@ -597,7 +611,7 @@ def _lenient_int(value: str | None) -> int | None:
     """
     if value is None:
         return None
-    return _ascii_int(value.strip())
+    return _ascii_int(_trim(value))
 
 
 _GTFS_DATE_LENGTH = 8  # YYYYMMDD
@@ -613,7 +627,7 @@ def _lenient_date(value: str | None) -> date | None:
     """
     if value is None:
         return None
-    value = value.strip()
+    value = _trim(value)
     if len(value) != _GTFS_DATE_LENGTH or not _ascii_digits(value):
         return None
     try:
@@ -667,7 +681,7 @@ def _stored_timepoint(value: str | None) -> int | None:
     the column must mean "unknown", not "absent" -- the absent-means-exact
     default would otherwise be indistinguishable from a bad value.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return 1
     parsed = _lenient_int(value)
     return parsed if parsed in (0, 1) else None
@@ -683,14 +697,14 @@ def _defaulted_int(value: str | None, default: int) -> int | None:
     blank cell is ``default``, not unknown. Anything else parses as
     :func:`_lenient_int` does: garbage stays NULL, surfacing as None.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return default
     return _lenient_int(value)
 
 
 def _defaulted_text(value: str | None, default: str) -> str:
     """Return a text cell, or GTFS's default when omitted or empty (colours)."""
-    return value if value is not None and value.strip() else default
+    return value if value is not None and _trim(value) else default
 
 
 # What a corrupt archive can raise while it, or one of its members, is
@@ -746,11 +760,13 @@ class _TrimmedCells:
 
     GTFS: "Extra spaces between fields or field names should be removed.
     Many parsers consider the spaces to be part of the value, which may
-    cause errors." Whitespace around a cell is not part of its value, nor
-    of a field name: `` stop_id`` names the stop_id column, and a cell of
-    spaces is an empty one (as MobilityData's validator reads them). One
-    rule for every file and every cell, so no loader trims, or forgets
-    to, on its own. Whitespace inside a value is the value's.
+    cause errors." Spaces around a cell are not part of its value, nor of
+    a field name: `` stop_id`` names the stop_id column, and a cell of
+    spaces is an empty one (as MobilityData's validator reads them, see
+    :func:`_trim`: every character at or below U+0020, no other Unicode
+    whitespace). One rule for every file and every cell, so no loader
+    trims, or forgets to, on its own. Whitespace inside a value is the
+    value's.
     """
 
     def __init__(self, reader: Iterator[list[str]], line_num: Callable[[], int]):
@@ -758,7 +774,7 @@ class _TrimmedCells:
         self._line_num = line_num
 
     def __next__(self) -> list[str]:
-        return [cell.strip() for cell in next(self._reader)]
+        return [_trim(cell) for cell in next(self._reader)]
 
     @property
     def line_num(self) -> int:
@@ -766,10 +782,38 @@ class _TrimmedCells:
         return self._line_num()
 
 
+class _DuplicatedColumnsRow(dict[str, str]):
+    """A row of a file whose header names some columns more than once.
+
+    Which cell is such a column's? csv keeps the last; MobilityData's
+    validator calls the header an error (duplicated_column). Reading one
+    of them -- any column the library reads -- is refused, naming it; the
+    duplicates of a column the library never reads are never noticed.
+    """
+
+    def __init__(self, row: dict[str, str], duplicated: frozenset[str]) -> None:
+        super().__init__(row)
+        self._duplicated = duplicated
+
+    def _refuse(self, column: str) -> None:
+        if column in self._duplicated:
+            raise _RefusedError(f"the header names {column!r} more than once")
+
+    def __getitem__(self, column: str) -> str:
+        self._refuse(column)
+        return super().__getitem__(column)
+
+    def get(self, column: str, default: Any = None) -> Any:
+        self._refuse(column)
+        return super().get(column, default)
+
+
 class _FullRowReader(csv.DictReader[str]):
     """A DictReader that refuses a row whose cells don't fit the header.
 
-    Its cells and field names are read trimmed (see :class:`_TrimmedCells`).
+    Its cells and field names are read trimmed (see :class:`_TrimmedCells`);
+    a column the header names more than once can't be read (see
+    :class:`_DuplicatedColumnsRow`).
     RFC 4180 has each record carry the header's field count (maintainer's
     choices, in every file):
 
@@ -786,6 +830,7 @@ class _FullRowReader(csv.DictReader[str]):
         super().__init__(f)
         raw = self.reader
         self.reader = _TrimmedCells(raw, lambda: raw.line_num)  # type: ignore[assignment]
+        self._duplicated: frozenset[str] | None = None
 
     def __next__(self) -> dict[str, str]:
         row = super().__next__()
@@ -797,7 +842,12 @@ class _FullRowReader(csv.DictReader[str]):
         extras: list[str] = row.pop(self.restkey, [])  # type: ignore[assignment]
         if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
-        return row
+        if self._duplicated is None:
+            counts = Counter(self.fieldnames or ())
+            self._duplicated = frozenset(
+                name for name, count in counts.items() if count > 1
+            )
+        return _DuplicatedColumnsRow(row, self._duplicated) if self._duplicated else row
 
 
 def _reason(err: BaseException) -> str:
@@ -1002,7 +1052,7 @@ def _location_row(feature: object) -> tuple[str, str | None, str | None, str] | 
     if not isinstance(feature, dict) or feature.get("type") != "Feature":
         return None
     location_id = _geojson_text(feature.get("id"))
-    if location_id is None or not location_id.strip():
+    if location_id is None or not _trim(location_id):
         return None
     polygons = _polygons(feature.get("geometry"))
     if polygons is None:
@@ -1243,7 +1293,7 @@ def _later(when: datetime | None, shift: timedelta) -> datetime | None:
 def _cell(row: dict[str, str], column: str) -> str | None:
     """Return a row's cell, or None when absent or blank."""
     value = row.get(column) or ""
-    return value if value.strip() else None
+    return value if _trim(value) else None
 
 
 _FLEX_INSERT_SQL = "INSERT INTO flex_stop_times VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -1276,10 +1326,12 @@ def _require_storable_repetitions(
 ) -> None:
     """Refuse a frequency trip whose repetitions shift a time past storage.
 
-    Every time was storable as read, but a repetition adds its shift: one
-    past what SQLite stores -- an INTEGER, as every GTFS time here is --
-    fails the build here, in words, as an unstorable cell does. Checked
-    against the last repetition's start (see :meth:`_Repetitions.latest_by`).
+    Every time was storable as read, but a repetition, made at query time,
+    adds its shift: one whose times would pass what a stored time can be
+    (an SQLite INTEGER) fails the build here, in words, as an unstorable
+    cell does -- so every time a query reads or makes keeps that bound.
+    Checked against the last repetition's start (see
+    :meth:`_Repetitions.latest_by`).
     """
     times = [
         *(secs for row in template for secs in row[1:3]),
@@ -1325,7 +1377,81 @@ class _FrequencyRow(NamedTuple):
         return first if first < self.end else None
 
 
-class _Repetitions(NamedTuple):
+class _RowIndex:
+    """A trip's frequencies.txt rows, indexed by the spans they cover.
+
+    Each question finds the rows it needs by bisection and a tree of the
+    latest end among rows sorted by start, never by reading every row: its
+    work grows with the rows whose spans reach the instant or range asked
+    about (one, when the rows overlap nowhere, as GTFS asks), plus their
+    log.
+    """
+
+    def __init__(self, rows: Sequence[_FrequencyRow]) -> None:
+        self._rows = rows
+        self._by_start = sorted(range(len(rows)), key=lambda n: rows[n].start)
+        self._starts = [rows[n].start for n in self._by_start]
+        size = 1
+        while size < len(rows):
+            size *= 2
+        self._size = size
+        # A max tree over the rows by start: node k holds the latest end
+        # of its leaves, so a walk skips every subtree ending too soon.
+        self._tree = [-1] * (2 * size)
+        for leaf, n in enumerate(self._by_start):
+            self._tree[size + leaf] = rows[n].end
+        for node in range(size - 1, 0, -1):
+            self._tree[node] = max(self._tree[2 * node], self._tree[2 * node + 1])
+        # Each row's last start, by end: the latest start of the rows over
+        # by an instant is a prefix's maximum.
+        lasts = sorted(
+            (row.end, last) for row in rows if (last := row.latest_by(None)) is not None
+        )
+        self._ends = [end for end, _ in lasts]
+        self._last_by_end = list(itertools.accumulate((last for _, last in lasts), max))
+
+    def reaching(self, lo: int, hi: int | None) -> list[int]:
+        """Return the rows whose span reaches ``[lo, hi]``, in file order.
+
+        Those starting at or before ``hi`` (None: any) and ending after
+        ``lo``.
+        """
+        count = (
+            len(self._starts) if hi is None else bisect.bisect_right(self._starts, hi)
+        )
+        found: list[int] = []
+        stack = [(1, 0, self._size)]
+        while stack:
+            node, first, past = stack.pop()
+            if first >= count or self._tree[node] <= lo:
+                continue
+            if node >= self._size:
+                found.append(self._by_start[node - self._size])
+                continue
+            middle = (first + past) // 2
+            stack.append((2 * node, first, middle))
+            stack.append((2 * node + 1, middle, past))
+        found.sort()
+        return found
+
+    def first_after(self, secs: int) -> int | None:
+        """Return the least row start after ``secs``."""
+        at = bisect.bisect_right(self._starts, secs)
+        return self._starts[at] if at < len(self._starts) else None
+
+    def last_over_by(self, secs: int | None) -> int | None:
+        """Return the latest last start of rows ending by ``secs``.
+
+        The rows ending at or before ``secs``; None: every row.
+        """
+        count = (
+            len(self._ends) if secs is None else bisect.bisect_right(self._ends, secs)
+        )
+        return self._last_by_end[count - 1] if count else None
+
+
+@dataclass(frozen=True)
+class _Repetitions:
     """A frequency trip: its calls repeat at each start its rows hold.
 
     The rows' starts together, in ascending order, a start two rows share
@@ -1333,53 +1459,72 @@ class _Repetitions(NamedTuple):
     headway are the repetition's. ``anchor`` is the template time a start
     stands for: each repetition is the template's calls moved by ``start
     - anchor``. Nothing is ever listed whole unless asked for: each
-    question is arithmetic on the rows, or a walk over the starts in the
-    range asked about.
+    question is arithmetic on the rows reaching it (see :class:`_RowIndex`),
+    or a walk over the starts in the range asked about.
     """
 
     trip_id: str
     anchor: int
     rows: tuple[_FrequencyRow, ...]
+    _index: _RowIndex = dataclass_field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_index", _RowIndex(self.rows))
 
     def row_of(self, secs: int) -> _FrequencyRow | None:
         """Return the row making the repetition at ``secs``; None if none."""
-        return next((row for row in self.rows if row.holds(secs)), None)
+        return next(
+            (
+                row
+                for n in self._index.reaching(secs, secs)
+                if (row := self.rows[n]).holds(secs)
+            ),
+            None,
+        )
 
     def starts(
         self, lo: int | None = None, hi: int | None = None
     ) -> list[tuple[int, _FrequencyRow]]:
-        """Return each start in ``[lo, hi]`` (None: unbounded) with its row."""
-        found: list[tuple[int, _FrequencyRow]] = []
-        for n, row in enumerate(self.rows):
+        """Return each start in ``[lo, hi]`` (None: unbounded) with its row.
+
+        Only the rows reaching the range are read, in file order, so a
+        start made by an earlier row is already taken when a later one
+        makes it again.
+        """
+        found: dict[int, _FrequencyRow] = {}
+        for n in self._index.reaching(-1 if lo is None else lo, hi):
+            row = self.rows[n]
             first = row.start if lo is None else row.earliest_from(lo)
             last = row.latest_by(hi)
             if first is None or last is None:
                 continue
-            found.extend(
-                (secs, row)
-                for secs in range(first, last + 1, row.headway)
-                if not any(earlier.holds(secs) for earlier in self.rows[:n])
-            )
-        found.sort(key=lambda start: start[0])
-        return found
+            for secs in range(first, last + 1, row.headway):
+                found.setdefault(secs, row)
+        return sorted(found.items(), key=lambda start: start[0])
 
     def latest_by(self, secs: int | None) -> int | None:
         """Return the last start at or before ``secs`` (None: the last)."""
-        return max(
-            (last for row in self.rows if (last := row.latest_by(secs)) is not None),
-            default=None,
-        )
+        over = self._index.last_over_by(secs)
+        if secs is None:
+            return over
+        lasts = [
+            last
+            for n in self._index.reaching(secs, secs)
+            if (last := self.rows[n].latest_by(secs)) is not None
+        ]
+        if over is not None:
+            lasts.append(over)
+        return max(lasts, default=None)
 
     def earliest_from(self, secs: int) -> int | None:
         """Return the first start at or after ``secs``."""
-        return min(
-            (
-                first
-                for row in self.rows
-                if (first := row.earliest_from(secs)) is not None
-            ),
-            default=None,
-        )
+        running = [
+            first
+            for n in self._index.reaching(secs, secs)
+            if (first := self.rows[n].earliest_from(secs)) is not None
+        ]
+        later = self._index.first_after(secs)
+        return min([*running, later] if later is not None else running, default=None)
 
 
 # The most digits a stored start can have: SQLite's largest integer has 19.
@@ -1463,11 +1608,12 @@ def _less(
 ) -> list[tuple[int, int | None]]:
     """Return ``[first, last]`` (``last`` None: unbounded) less ``skip``.
 
-    The parts left, ascending; ``skip`` holds inclusive ranges, in any
-    order, overlapping or not.
+    The parts left, ascending and apart; ``skip`` holds inclusive ranges,
+    in any order, overlapping or not, one whose start is past its end
+    holding nothing.
     """
     parts: list[tuple[int, int | None]] = []
-    for skip_lo, skip_hi in sorted(skip):
+    for skip_lo, skip_hi in sorted(part for part in skip if part[0] <= part[1]):
         if last is not None and first > last:
             break
         if skip_hi < first:
@@ -2023,7 +2169,9 @@ class StaticIndex:
         self._first_date: date | None = None
         self._first_date_known = False
         self._reach: _Reach | None = None
-        self._frequency_trips: dict[str, _Repetitions | None] = {}
+        # The feed's repeating trips, read once; each one's rows, once asked.
+        self._frequency_trip_ids: frozenset[str] | None = None
+        self._frequency_trips: dict[str, _Repetitions] = {}
 
     # -- construction ------------------------------------------------------
 
@@ -2337,8 +2485,10 @@ class StaticIndex:
         of its first TIMED call by stop_sequence (the loader already lets a
         lone arrival or departure stand for both; sequences never repeat
         within a trip); a trip of one call starts at its arrival. Matches
-        :meth:`_trip_spans`. Runs once all stop_times, frequency
-        repetitions included, are loaded.
+        :meth:`_trip_spans`. Runs once all stop_times are loaded, a
+        frequency trip's calls moved to the template tables: no repetition
+        is stored, nor its first departure (its start, made at query time),
+        and the trip itself, left without calls, has none.
         """
         # Separate statements, not executescript: that commits first, and the
         # build must stay one transaction (see build).
@@ -2418,12 +2568,17 @@ class StaticIndex:
         rows: list[tuple[object, ...]] = []
         sql = "INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
         for row in reader:
+            latitude = _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE)
+            longitude = _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE)
+            if latitude is None or longitude is None:
+                # Half a pair is no position: neither, as an absent pair.
+                latitude = longitude = None
             rows.append(
                 (
                     row["stop_id"],
                     row.get("stop_name") or None,
-                    _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE),
-                    _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE),
+                    latitude,
+                    longitude,
                     _cell(row, "parent_station"),  # blank is none
                     _defaulted_int(row.get("location_type"), 0),
                     row.get("stop_code") or None,
@@ -2659,9 +2814,10 @@ class StaticIndex:
         and stores no more. The trip's own trips row stays, with no calls
         and no first departure, so realtime lookups keyed by the bare
         template id (e.g. vehicle positions) still resolve a route; each
-        repetition reads its trip's row, and carries ``(source_trip_id,
-        start_secs)`` = (template trip id, repetition start), the identity
-        a GTFS-RT TripDescriptor (trip_id + start_time) addresses. A trip
+        repetition reads its trip's row, its id naming the trip and its
+        start (see :func:`_repetition_of`) -- the identity a GTFS-RT
+        TripDescriptor (trip_id + start_time) addresses, which a query's
+        answer carries as ``source_trip_id`` and ``start_secs``. A trip
         whose rows hold no start has no repetition, and no calls. A row
         referencing a trip with no stop_times template is skipped,
         matching the loaders' no-referential-checks policy. A trip id the
@@ -3036,7 +3192,7 @@ class StaticIndex:
                 if parse is _lenient_time and gtfs_time_offset(value) is None:
                     value = None  # past timedelta's range: not a usable time
                 notice[field] = value
-                if value is None and cell is not None and cell.strip():
+                if value is None and cell is not None and _trim(cell):
                     unreadable.append(field)
             rows.append(
                 (
@@ -3379,8 +3535,15 @@ class StaticIndex:
         return {stop.id: stop for stop in self.stops()}
 
     def _frequency_trips_of(self, trip_ids: Iterable[str]) -> dict[str, _Repetitions]:
-        """Return each of these trips that repeats, its rows read once."""
-        wanted = set(trip_ids)
+        """Return each of these trips that repeats, its rows read once.
+
+        Only the feed's repeating trips are kept: any other id -- a realtime
+        trip's, say -- is looked up in their set, never remembered.
+        """
+        if self._frequency_trip_ids is None:
+            repeating = self._query("SELECT DISTINCT trip_id FROM frequencies")
+            self._frequency_trip_ids = frozenset(trip_id for (trip_id,) in repeating)
+        wanted = self._frequency_trip_ids.intersection(trip_ids)
         missing = _ids(wanted - self._frequency_trips.keys())
         if missing.values:
             rows: dict[str, list[tuple[int, _FrequencyRow, int]]] = {}
@@ -3392,18 +3555,12 @@ class StaticIndex:
                 rows.setdefault(trip_id, []).append(
                     (order, _FrequencyRow(start, end, headway, exact), anchor)
                 )
-            for trip_id in missing.values:
-                held = sorted(rows.get(trip_id, ()), key=lambda row: row[0])
-                self._frequency_trips[trip_id] = (
-                    _Repetitions(trip_id, held[0][2], tuple(row for _, row, _ in held))
-                    if held
-                    else None
+            for trip_id, held in rows.items():
+                held.sort(key=lambda row: row[0])
+                self._frequency_trips[trip_id] = _Repetitions(
+                    trip_id, held[0][2], tuple(row for _, row, _ in held)
                 )
-        return {
-            trip_id: repetitions
-            for trip_id in wanted
-            if (repetitions := self._frequency_trips[trip_id]) is not None
-        }
+        return {trip_id: self._frequency_trips[trip_id] for trip_id in wanted}
 
     def _named_repetitions(
         self, trip_ids: Iterable[str]
@@ -4128,7 +4285,9 @@ class StaticIndex:
         can be placed by arithmetic: the caller starts at the service's
         first day and skips windows ending before ``at``. Day starts only
         increase, so it is the day after the one ``at - secs`` falls in,
-        unless that day starts exactly then.
+        unless that day starts exactly then. Past the range's last instant
+        the day is placed from that instant instead: an earlier day, whose
+        windows ending before ``at`` the caller skips alike.
         """
         try:
             point = at - timedelta(seconds=secs)
@@ -4136,6 +4295,7 @@ class StaticIndex:
             return None
         if point < _EARLIEST_INSTANT:
             return None
+        point = min(point, _LATEST_INSTANT - timedelta(microseconds=1))
         day = self._service_day_of(point)
         if self._service_day_start(day) == point:
             return day
@@ -5044,7 +5204,7 @@ class StaticIndex:
         window_start = now - grace
         # Clamped so a window reaching the end of datetime (an explicit far
         # end, or a calendar running "forever") never overflows date math.
-        window_end = min(now + lookahead, _LATEST_INSTANT)
+        window_end = now + min(lookahead, _LATEST_INSTANT - now)
         if self._first_service_date() is None:
             return  # no service can run on any day
         local_today = window_start.astimezone(self._tz).date()
@@ -5897,8 +6057,10 @@ class _OnDemandDating:
                     continue
                 return  # past the end of datetime: nothing later dates
             if window_end < self._start:
-                # Before start: only near the dated range's start, where
+                # Before start: only near the dated range's ends, where
                 # _first_day_reaching can't place the first reaching day.
+                if candidate == date.max:
+                    return
                 candidate = index._next_service_day(
                     call.service_id, candidate + timedelta(days=1)
                 )
