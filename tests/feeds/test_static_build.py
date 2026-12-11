@@ -1592,47 +1592,106 @@ def test_a_trip_named_like_a_repetition_fails_the_build(
 
 
 @pytest.mark.parametrize(
-    ("end", "headway", "repetitions"),
+    ("end", "headway"),
     [
-        pytest.param("32:00:00", 3600, 24, id="a-whole-day"),
-        pytest.param("32:00:01", 3600, None, id="a-second-more"),
-        # Ten billion repetitions: refused before any is made, not built
-        # forever with memory growing.
-        pytest.param("2777785:00:00", 1, None, id="ten-billion"),
+        pytest.param("28:00:00", 1800, id="a-whole-day"),
+        pytest.param("28:30:00", 1800, id="past-a-day"),
+        pytest.param("80:00:00", 3600, id="three-days"),
     ],
 )
-def test_a_frequency_row_spans_at_most_a_day(
-    tmp_path: Path, end: str, headway: int, repetitions: int | None
+def test_a_frequency_span_of_any_length_is_repeated_in_full(
+    tmp_path: Path, end: str, headway: int
 ) -> None:
-    """A frequencies.txt row states one service day's headway: its span runs
-    from start_time to end_time, at most a day -- a longer one would repeat
-    the next service day's hours. Refused as written, before a single
-    repetition is materialized, so the build's work is bounded by the rows
-    the file holds."""
+    """GTFS bounds neither a frequencies.txt time (past 24:00:00 is the
+    service day continuing) nor its span: every start before end_time is a
+    repetition, however long the span, none dropped or refused."""
     files = {
         **_FILES,
         "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
         "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
         "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
-        f"F,08:00:00,{end},{headway}\n",
+        f"F,04:00:00,{end},{headway}\n",
     }
     zip_path = _zip_from_files(tmp_path, files, "span.zip")
-    if repetitions is None:
-        _assert_refused(
-            tmp_path,
-            zip_path.read_bytes(),
-            "Malformed frequencies.txt: frequencies row for trip 'F' spans more "
-            f"than a day: 08:00:00 to {end}",
-        )
-        return
     index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
     try:
-        [(count,)] = index._conn.execute(
-            "SELECT COUNT(*) FROM trips WHERE source_trip_id = 'F' AND id != 'F'"
+        starts = [
+            secs
+            for (secs,) in index._conn.execute(
+                "SELECT start_secs FROM trips WHERE source_trip_id = 'F' "
+                "AND id != 'F' ORDER BY start_secs"
+            )
+        ]
+    finally:
+        index.close()
+    end_secs = parse_gtfs_time(end)
+    assert end_secs is not None
+    assert starts == list(range(4 * 3600, end_secs, headway))
+
+
+@pytest.mark.parametrize("first", ["exact", "headway"])
+def test_a_start_two_rows_share_is_repeated_once_by_the_first(
+    tmp_path: Path, first: str
+) -> None:
+    """Overlapping frequencies.txt rows of one trip make each start once,
+    in start order, and a start both rows reach takes the row listed first:
+    its exact_times and, for headway service, its headway as the slot."""
+    rows = {
+        "exact": "F,06:00:00,07:00:00,1800,1\n",
+        "headway": "F,06:00:00,06:30:00,600,0\n",
+    }
+    second = "headway" if first == "exact" else "exact"
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs,exact_times\n"
+        + rows[first]
+        + rows[second],
+    }
+    zip_path = _zip_from_files(tmp_path, files, "overlap.zip")
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        got = index._conn.execute(
+            "SELECT start_secs, exact_times, slot_secs FROM trips "
+            "WHERE source_trip_id = 'F' AND id != 'F' ORDER BY rowid"
         ).fetchall()
     finally:
         index.close()
-    assert count == repetitions
+    shared = (21600, 1, None) if first == "exact" else (21600, 0, 600)
+    assert got == [shared, (22200, 0, 600), (22800, 0, 600), (23400, 1, None)]
+
+
+def test_a_span_of_billions_of_repetitions_is_built_batch_by_batch(
+    tmp_path: Path,
+) -> None:
+    """One line asking for ten billion repetitions (a span of centuries at
+    a 1 s headway) is materialized lazily: the build stores them a batch at
+    a time, reporting progress as it goes, so a caller can stop it -- not
+    first making every repetition in memory, unstoppable and growing."""
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
+        "F,08:00:00,2777785:00:00,1\n",
+    }
+    zip_path = _zip_from_files(tmp_path, files, "billions.zip")
+    reports: list[int] = []
+
+    def progress(done: int, _total: int | None) -> None:
+        reports.append(done)
+
+    with pytest.raises(static_index.BuildCancelledError):
+        StaticIndex.build(
+            zip_path,
+            str(tmp_path / "static.db"),
+            DATASET,
+            TZ,
+            progress,
+            cancelled=lambda: len(reports) >= 20,
+        )
+    assert not (tmp_path / "static.db").exists()
 
 
 @given(

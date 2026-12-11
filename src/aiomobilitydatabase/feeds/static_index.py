@@ -1191,21 +1191,22 @@ def _require_storable_repetitions(
     trip_id: str,
     template: Sequence[Sequence[Any]],
     flex_template: Sequence[Sequence[Any]],
-    starts: Iterable[int],
+    last_start: int | None,
     anchor: int,
 ) -> None:
     """Refuse a frequency trip whose repetitions shift a time past storage.
 
     Every time was storable as read, but a repetition adds its shift: one
     past what SQLite stores fails the build here, in words, as an
-    unstorable cell does -- not as an OverflowError at INSERT.
+    unstorable cell does -- not as an OverflowError at INSERT. Checked
+    against the last repetition's start (see :func:`_last_repetition_start`)
+    before any repetition is made.
     """
     times = [
         *(secs for row in template for secs in row[1:3]),
         *(secs for flex in flex_template for secs in flex[5:7]),
     ]
     latest = max((secs for secs in times if secs is not None), default=None)
-    last_start = max(starts, default=None)
     if latest is None or last_start is None:
         return
     if latest + last_start - anchor > _SQLITE_INT_MAX:
@@ -1213,6 +1214,52 @@ def _require_storable_repetitions(
             f"frequency trip {trip_id!r}'s repetition starting at "
             f"{last_start}s has times past what can be stored"
         )
+
+
+type _FrequencySpan = tuple[int, int, int, int | None]
+
+
+def _repetition_starts(
+    spans: Sequence[_FrequencySpan],
+) -> Iterator[tuple[int, int | None, int]]:
+    """Yield a frequency trip's repetitions as (start, exact_times, headway).
+
+    Each span (start, end, headway, exact_times) repeats ``start + n *
+    headway`` while STRICTLY less than ``end``; together in ascending start
+    order, a start two rows share made once, by the row listed first.
+    Lazily, one start per row held at a time (a heap merging the rows'
+    progressions): however many repetitions a span holds, none is made
+    before the build stores the ones before it, batch by batch, reporting
+    progress (and so asking ``cancelled``) as it goes.
+    """
+    heap = [
+        (start, order, end, headway, exact_times)
+        for order, (start, end, headway, exact_times) in enumerate(spans)
+        if start < end
+    ]
+    heapq.heapify(heap)
+    previous: int | None = None
+    while heap:
+        start, order, end, headway, exact_times = heap[0]
+        if start != previous:
+            yield start, exact_times, headway
+            previous = start
+        if start + headway < end:
+            heapq.heapreplace(heap, (start + headway, order, end, headway, exact_times))
+        else:
+            heapq.heappop(heap)
+
+
+def _last_repetition_start(spans: Sequence[_FrequencySpan]) -> int | None:
+    """Return the latest start :func:`_repetition_starts` yields, by arithmetic."""
+    return max(
+        (
+            start + (end - 1 - start) // headway * headway
+            for start, end, headway, _exact_times in spans
+            if start < end
+        ),
+        default=None,
+    )
 
 
 def _shifted(secs: int | None, shift: int) -> int | None:
@@ -2222,9 +2269,12 @@ class StaticIndex:
         trip id the feed uses -- in trips.txt, or on fixed or Flex calls
         trips.txt doesn't list -- that equals a synthetic one (a literal
         ``#<secs>`` suffix) fails the build: the two trips' calls would
-        share one id. Malformed rows (unparseable or missing times, a span
-        longer than a day, non-positive headway) raise, mirroring
-        stop_times.
+        share one id. Malformed rows (unparseable or missing times,
+        non-positive headway) raise, mirroring stop_times. Repetitions are
+        made lazily, in start order (see :func:`_repetition_starts`), and
+        stored batch by batch: a span of any length is materialized in
+        full, holding no more than a batch at a time, and a build asked to
+        stop (``cancelled``) stops at the next batch.
         """
         spans = cls._parse_frequency_spans(reader)
         cls._take_feed_trip_ids(conn)
@@ -2295,16 +2345,14 @@ class StaticIndex:
                 )
             conn.execute("DELETE FROM stop_times WHERE trip_id = ?", (trip_id,))
             conn.execute("DELETE FROM flex_stop_times WHERE trip_id = ?", (trip_id,))
-            starts: dict[int, tuple[int | None, int]] = {}
-            for start_secs, end_secs, headway_secs, exact_times in trip_spans:
-                rep_start = start_secs
-                while rep_start < end_secs:
-                    starts.setdefault(rep_start, (exact_times, headway_secs))
-                    rep_start += headway_secs
             _require_storable_repetitions(
-                trip_id, template, flex_template, starts, anchor
+                trip_id,
+                template,
+                flex_template,
+                _last_repetition_start(trip_spans),
+                anchor,
             )
-            for rep_start, (exact_times, headway_secs) in sorted(starts.items()):
+            for rep_start, exact_times, headway_secs in _repetition_starts(trip_spans):
                 synthetic_id = repetition_trip_id(trip_id, rep_start)
                 cls._refuse_a_taken_id(conn, trip_id, rep_start, synthetic_id)
                 shift = rep_start - anchor
@@ -2403,17 +2451,16 @@ class StaticIndex:
     @staticmethod
     def _parse_frequency_spans(
         reader: csv.DictReader[str],
-    ) -> dict[str, list[tuple[int, int, int, int | None]]]:
+    ) -> dict[str, list[_FrequencySpan]]:
         """Parse frequencies rows into per-trip spans.
 
         Each span is (start, end, headway, exact_times): exact_times is 0
         for an absent or blank cell ("0 or empty"), 0/1 as written, and
         None when unparseable or outside that vocabulary. Raises (via the
         ``_load_all`` wrapping into FeedParseError) on rows missing a
-        start/end time, spanning more than a day from start to end, or
-        carrying a non-positive headway.
+        start/end time or carrying a non-positive headway.
         """
-        spans: dict[str, list[tuple[int, int, int, int | None]]] = {}
+        spans: dict[str, list[_FrequencySpan]] = {}
         for row in reader:
             trip_id = row["trip_id"]
             start_secs = parse_gtfs_time(row.get("start_time", ""))
@@ -2421,15 +2468,6 @@ class StaticIndex:
             if start_secs is None or end_secs is None:
                 raise _RefusedError(
                     f"frequencies row for trip {trip_id!r} lacks a start/end time"
-                )
-            if end_secs - start_secs > _ONE_DAY:
-                # One row is one service day's headway: a longer span would
-                # repeat the next day's hours. Refused as written, before any
-                # repetition is made, so a row's repetitions are at most a
-                # day's worth -- not billions, built forever.
-                raise _RefusedError(
-                    f"frequencies row for trip {trip_id!r} spans more than a "
-                    f"day: {row['start_time']} to {row['end_time']}"
                 )
             headway_secs = _strict_int(row["headway_secs"], "headway_secs")
             if headway_secs <= 0:
