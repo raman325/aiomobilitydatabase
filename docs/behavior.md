@@ -208,7 +208,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
-  alone: two stops that only share a name stay apart. A station is named
+  alone: two stops that only share a name stay apart. A blank
+  `parent_station` (whitespace only) is an empty one: `Stop.parent_station`
+  is None and the stop is a station of its own. A station is named
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
   so its name doesn't change as the zone moves; a `parent_station` naming

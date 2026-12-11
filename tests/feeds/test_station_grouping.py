@@ -150,6 +150,24 @@ def test_a_blank_name_is_no_name() -> None:
     ]
 
 
+def test_a_blank_parent_station_is_no_parent() -> None:
+    """A whitespace-only parent_station names no station, as an empty one
+    doesn't: each such platform is a station of its own, never merged with
+    unrelated platforms under the id "  "."""
+    groups = group_stations(
+        [
+            _stop("P1", "Oak Ave", parent="  "),
+            _stop("P2", "Elm St", parent="\t"),
+            _stop("P3", "Ash Rd", parent=""),
+        ]
+    )
+    assert groups == [
+        StationGroup(id="P3", name="Ash Rd", stop_ids=("P3",)),
+        StationGroup(id="P2", name="Elm St", stop_ids=("P2",)),
+        StationGroup(id="P1", name="Oak Ave", stop_ids=("P1",)),
+    ]
+
+
 def test_same_named_parentless_stops_stay_apart() -> None:
     """GTFS relates stops only through parent_station: two parentless stops
     sharing a name (one feed's "Main St" in two towns) are two stations."""
@@ -198,7 +216,7 @@ _stops_strategy = st.builds(
     st.lists(
         st.tuples(
             st.sampled_from([None, "Alpha", "alpha", "Beta", "S3"]),
-            st.sampled_from([None, "", "ST1", "ST2", "S0"]),
+            st.sampled_from([None, "", " ", "ST1", "ST2", "S0"]),
             st.sampled_from([None, 0, 1, 2, 3, 4]),
         ),
         max_size=12,
@@ -227,12 +245,15 @@ def test_group_ids_unique_and_sorted(stops: list[Stop]) -> None:
 
 @given(_stops_strategy)
 def test_groups_follow_parent_station_alone(stops: list[Stop]) -> None:
-    """A boarding stop's group is its parent station, or itself without one:
-    names never enter into it."""
+    """A boarding stop's group is its parent station, or itself without one
+    (a blank parent_station is none): names never enter into it."""
     by_id = {stop.id: stop for stop in stops}
     for group in group_stations(stops):
         for stop_id in group.stop_ids:
-            assert (by_id[stop_id].parent_station or stop_id) == group.id
+            parent = by_id[stop_id].parent_station
+            assert ((parent if parent and parent.strip() else None) or stop_id) == (
+                group.id
+            )
 
 
 def test_group_stations_is_exported_and_keeps_its_old_path() -> None:
