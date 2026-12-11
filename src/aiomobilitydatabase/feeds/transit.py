@@ -90,6 +90,7 @@ from .models import (
     EntitySelector,
     FeedInfo,
     FlexLocation,
+    Frequency,
     LocationGroup,
     NearbyStation,
     OnDemandService,
@@ -141,6 +142,7 @@ from .static_index import (
     BuildCancelledError,
     DamagedIndexError,
     DatableCall,
+    OnDemandRow,
     ScheduledDeparture,
     ScheduledTrip,
     SlotRun,
@@ -151,6 +153,7 @@ from .static_index import (
     gtfs_time_offset,
     repetition_trip_id,
 )
+from .static_index import _shifted as _shifted_secs
 
 if TYPE_CHECKING:
     from .client import MobilityFeedsClient
@@ -2281,21 +2284,57 @@ def _passes(kind: PickupDropOffType | None, wanted: bool | None) -> bool:
     return wanted is None or (kind is not PickupDropOffType.NONE) is wanted
 
 
-def _datable(service: OnDemandService) -> DatableCall:
+def _datable(service: OnDemandService, row: OnDemandRow) -> DatableCall:
     """Return the fields :meth:`StaticIndex.on_demand_windows` dates a call by.
 
-    Only calls with both window ends known are dated; GTFS times are whole
-    seconds, so the offsets convert back exactly.
+    Only calls with both window ends known are dated.
     """
-    assert service.start_pickup_drop_off_window is not None
-    assert service.end_pickup_drop_off_window is not None
-    second = timedelta(seconds=1)
+    assert row.start_window_secs is not None
+    assert row.end_window_secs is not None
     return DatableCall(
-        service_id=service.service_id,
-        start_window_secs=service.start_pickup_drop_off_window // second,
-        end_window_secs=service.end_pickup_drop_off_window // second,
+        trip_id=row.trip_id,
+        stop_sequence=row.stop_sequence,
+        service_id=row.service_id,
+        start_window_secs=row.start_window_secs,
+        end_window_secs=row.end_window_secs,
         pickup_booking_rule=service.pickup_booking_rule,
         drop_off_booking_rule=service.drop_off_booking_rule,
+        frequencies=tuple(
+            (frequency.start, frequency.end, frequency.headway)
+            for frequency in row.frequencies
+        ),
+        template_departure_secs=row.template_departure_secs,
+    )
+
+
+def _repetition(
+    service: OnDemandService, row: OnDemandRow, start_secs: int
+) -> OnDemandService:
+    """Return a frequency trip's call on its repetition starting at ``start_secs``.
+
+    The call moved by the start less the template's departure (see
+    :class:`OnDemandService`), with the exact_times of the first row making
+    that start.
+    """
+    assert row.template_departure_secs is not None
+    shift = start_secs - row.template_departure_secs
+    frequency = next(
+        frequency for frequency in row.frequencies if frequency.holds(start_secs)
+    )
+    return replace(
+        service,
+        trip_id=repetition_trip_id(row.trip_id, start_secs),
+        start_pickup_drop_off_window=gtfs_time_offset(
+            _shifted_secs(row.start_window_secs, shift)
+        ),
+        end_pickup_drop_off_window=gtfs_time_offset(
+            _shifted_secs(row.end_window_secs, shift)
+        ),
+        exact_times=None
+        if frequency.exact_times is None
+        else frequency.exact_times == 1,
+        frequencies=(),
+        template_departure=None,
     )
 
 
@@ -6274,6 +6313,10 @@ class TransitFeedHandle:
         is a ``TypeError``; all as in :class:`ArrivalsQuery`). Sorted by
         route, trip and stop_sequence.
 
+        A frequency-based trip's call is one entry too, however many times
+        frequencies.txt repeats it: its ``frequencies`` say when, and
+        :meth:`get_on_demand_windows` dates each repetition.
+
         ``pickup`` True keeps the calls a rider may be picked up at -- any
         ``pickup_type`` but ``NONE``, an unknown one (None) counting as
         allowing it -- and False those forbidding a pickup; ``drop_off``
@@ -6287,7 +6330,12 @@ class TransitFeedHandle:
         if route_ids is not None and not route_ids:
             return []  # no route asked for: no call, and no read
         async with self._guard.reader():
-            return await self._on_demand_services(zone, route_ids, pickup, drop_off)
+            return [
+                service
+                for service, _row in await self._on_demand_services(
+                    zone, route_ids, pickup, drop_off
+                )
+            ]
 
     async def _on_demand_services(
         self,
@@ -6295,8 +6343,11 @@ class TransitFeedHandle:
         route_ids: Sequence[str] | None,
         pickup: bool | None,
         drop_off: bool | None,
-    ) -> list[OnDemandService]:
-        """:meth:`get_on_demand_services`, under a reader guard the caller holds."""
+    ) -> list[tuple[OnDemandService, OnDemandRow]]:
+        """:meth:`get_on_demand_services`, under a reader guard the caller holds.
+
+        Each entry with the index row it is made from.
+        """
         flex = self._flex
         locations = self.locations_in(zone)
         near = {stop.id for stop in self.stops_in(zone)}
@@ -6320,30 +6371,47 @@ class TransitFeedHandle:
         rules = {rule.id: rule for rule in flex.booking_rules}
 
         services = [
-            OnDemandService(
-                trip_id=row.trip_id,
-                route_id=row.route_id,
-                route=routes.get(row.route_id),
-                service_id=row.service_id,
-                headsign=row.headsign,
-                stop_headsign=row.stop_headsign,
-                stop_sequence=row.stop_sequence,
-                start_pickup_drop_off_window=gtfs_time_offset(row.start_window_secs),
-                end_pickup_drop_off_window=gtfs_time_offset(row.end_window_secs),
-                location_id=row.location_id,
-                location=by_location.get(row.location_id or ""),
-                location_group_id=row.location_group_id,
-                location_group=by_group.get(row.location_group_id or ""),
-                stop_id=row.stop_id,
-                stop=stops.get(row.stop_id or ""),
-                pickup_type=row.pickup_type,
-                drop_off_type=row.drop_off_type,
-                pickup_booking_rule_id=row.pickup_booking_rule_id,
-                pickup_booking_rule=rules.get(row.pickup_booking_rule_id or ""),
-                drop_off_booking_rule_id=row.drop_off_booking_rule_id,
-                drop_off_booking_rule=rules.get(row.drop_off_booking_rule_id or ""),
-                wheelchair_accessible=row.wheelchair_accessible,
-                exact_times=row.exact_times,
+            (
+                OnDemandService(
+                    trip_id=row.trip_id,
+                    route_id=row.route_id,
+                    route=routes.get(row.route_id),
+                    service_id=row.service_id,
+                    headsign=row.headsign,
+                    stop_headsign=row.stop_headsign,
+                    stop_sequence=row.stop_sequence,
+                    start_pickup_drop_off_window=gtfs_time_offset(
+                        row.start_window_secs
+                    ),
+                    end_pickup_drop_off_window=gtfs_time_offset(row.end_window_secs),
+                    location_id=row.location_id,
+                    location=by_location.get(row.location_id or ""),
+                    location_group_id=row.location_group_id,
+                    location_group=by_group.get(row.location_group_id or ""),
+                    stop_id=row.stop_id,
+                    stop=stops.get(row.stop_id or ""),
+                    pickup_type=row.pickup_type,
+                    drop_off_type=row.drop_off_type,
+                    pickup_booking_rule_id=row.pickup_booking_rule_id,
+                    pickup_booking_rule=rules.get(row.pickup_booking_rule_id or ""),
+                    drop_off_booking_rule_id=row.drop_off_booking_rule_id,
+                    drop_off_booking_rule=rules.get(row.drop_off_booking_rule_id or ""),
+                    wheelchair_accessible=row.wheelchair_accessible,
+                    exact_times=row.exact_times,
+                    frequencies=tuple(
+                        Frequency(
+                            start_time=gtfs_time_offset(frequency.start),
+                            end_time=gtfs_time_offset(frequency.end),
+                            headway_secs=frequency.headway,
+                            exact_times=None
+                            if frequency.exact_times is None
+                            else frequency.exact_times == 1,
+                        )
+                        for frequency in row.frequencies
+                    ),
+                    template_departure=gtfs_time_offset(row.template_departure_secs),
+                ),
+                row,
             )
             for row in rows
             if (wanted is None or row.route_id in wanted)
@@ -6351,11 +6419,7 @@ class TransitFeedHandle:
             and _passes(row.drop_off_type, drop_off)
         ]
         services.sort(
-            key=lambda service: (
-                service.route_id,
-                service.trip_id,
-                service.stop_sequence,
-            )
+            key=lambda pair: (pair[0].route_id, pair[0].trip_id, pair[0].stop_sequence)
         )
         return services
 
@@ -6388,9 +6452,14 @@ class TransitFeedHandle:
         after 9999-12-01 UTC is dated. Each window carries its booking rules
         placed on it (:class:`BookingWindow`).
 
-        Sorted by window start, trip and stop_sequence, cut to ``limit``:
-        the filters apply first, so a limited answer is full of calls that
-        pass them.
+        A frequency-based trip's call is dated once per repetition, each
+        window carrying that repetition as its ``service`` (see
+        :class:`OnDemandService`); the work follows the windows dated, never
+        how many times the call repeats.
+
+        Sorted by window start, the run's trip_id (a repetition's own) and
+        stop_sequence, cut to ``limit``: the filters apply first, so a
+        limited answer is full of calls that pass them.
         """
         self._require_open()
         if isinstance(route_ids, str):
@@ -6408,8 +6477,8 @@ class TransitFeedHandle:
             return []
         async with self._guard.reader():
             services = [
-                service
-                for service in await self._on_demand_services(
+                (service, row)
+                for service, row in await self._on_demand_services(
                     zone, route_ids, pickup, drop_off
                 )
                 if service.start_pickup_drop_off_window is not None
@@ -6419,18 +6488,18 @@ class TransitFeedHandle:
                 and service.start_pickup_drop_off_window
                 <= service.end_pickup_drop_off_window
             ]
-            # The tie-break order: trip, then stop_sequence.
-            services.sort(key=lambda service: (service.trip_id, service.stop_sequence))
             dated = await self._index_read(
                 self._index.on_demand_windows,
-                [_datable(service) for service in services],
+                [_datable(service, row) for service, row in services],
                 start,
                 end,
                 limit,
             )
         return [
             OnDemandWindow(
-                service=services[call.call],
+                service=services[call.call][0]
+                if call.start_secs is None
+                else _repetition(*services[call.call], call.start_secs),
                 service_date=call.service_date,
                 window_start=call.window_start,
                 window_end=call.window_end,

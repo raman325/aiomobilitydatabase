@@ -22,7 +22,8 @@ The suite combines example-based, property-based, and conformance testing:
   - frequencies.txt repetition (arithmetic-progression oracles,
     descriptor carry-through, and a differential check: every query on a
     random feed answers as the same feed with each repetition written out
-    as a plain trip), GTFS-RT delay propagation (an independent
+    as a plain trip, on-demand calls and dated windows included), GTFS-RT
+    delay propagation (an independent
     piecewise oracle over generated StopTimeUpdate sets, run against the pure
     resolver at volume), and `start_date`/`start_time` instance matching over
     windows containing two service-day instances of the same trip;

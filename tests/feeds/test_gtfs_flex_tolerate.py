@@ -31,6 +31,7 @@ from aiomobilitydatabase.feeds.rt import stated_copy_calls, trip_updates_from_me
 from aiomobilitydatabase.feeds.static_index import StaticIndex, TripCall
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _run_calls
 
+from tests.feeds.on_demand import repeated_rows
 from tests.feeds.test_gtfs_rt_conformance import _detour, _run_feeds
 from tests.feeds.test_gtfs_schedule_conformance import (
     _MIDNIGHT,
@@ -113,7 +114,10 @@ def _flex_rows(index: StaticIndex) -> list[tuple[object, ...]]:
 
 
 def _zone_calls(index: StaticIndex) -> list[tuple[object, ...]]:
-    """Every Flex call serving the zone Z -- each repetition's -- in order."""
+    """Every Flex call serving the zone Z -- each repetition's -- in order.
+
+    A frequency trip's call is one row carrying its rows: written out here.
+    """
     return sorted(
         (
             row.trip_id,
@@ -126,7 +130,7 @@ def _zone_calls(index: StaticIndex) -> list[tuple[object, ...]]:
             row.pickup_type,
             row.drop_off_type,
         )
-        for row in index.on_demand_rows(["Z"], [], [])
+        for row in repeated_rows(index.on_demand_rows(["Z"], [], []))
     )
 
 

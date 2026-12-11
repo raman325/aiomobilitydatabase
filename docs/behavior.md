@@ -183,7 +183,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   its repetitions), and a query's work grows with its window and the rows
   reaching it. Each repetition departs its first stop at its start, as
   `start_time` defines it; where two of a trip's rows share a start, the
-  first listed row holds it. Service with `exact_times` 0 (or empty) "does not follow a fixed
+  first listed row holds it. A GTFS-Flex call of such a trip is listed
+  once, carrying its rows (see *On-demand service in a zone*), and dated
+  per repetition. Service with `exact_times` 0 (or empty) "does not follow a fixed
   schedule", so its repetitions report `timepoint_exact=False`, and
   realtime names its runs by a `start_time` that "may be arbitrary": a run
   is the trip moved to that start (and detoured as any run of the trip
@@ -475,15 +477,24 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   within a window. Each carries its trip, route, `service_id`, its
   `start_pickup_drop_off_window`/`end_pickup_drop_off_window` as
   `timedelta` offsets into the service day (None where unknown, never "no
-  limit"), `exact_times` (True on a plain trip or an `exact_times=1`
-  repetition; False on a headway-based one, whose windows are approximate;
-  None when frequencies.txt's value is unparseable, or for a frequencies.txt
-  trip with no timed call to repeat from, kept as one trip, its windows
-  unknown),
+  limit"), `exact_times` (True on a plain trip; on a frequencies.txt
+  trip's call, what its rows' `exact_times` say -- True for 1, False for
+  headway-based service, whose windows are approximate -- and None where
+  they disagree or one is unparseable, or for a frequencies.txt trip with
+  no timed call to repeat from, kept as one trip, its windows unknown),
   pickup/drop-off types, and
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
-  record). `route_ids` follows the filter rule above (an empty one: `[]`).
+  record). A frequencies.txt trip's call is one entry however many times
+  it repeats: its trip's own id, its windows as stated, `frequencies` its
+  rows in file order (each a `Frequency`: `start_time`, `end_time`,
+  `headway_secs`, `exact_times`, as frequencies.txt spells them) and
+  `template_departure` the departure of the trip's first timed call. A
+  repetition starting at S is the call moved by S minus
+  `template_departure`, named `{trip_id}#{S in seconds}`, with the
+  `exact_times` of the first row making S. Every other call has
+  `frequencies=()` and `template_departure=None`.
+  `route_ids` follows the filter rule above (an empty one: `[]`).
   `pickup=True` keeps the calls a rider may be picked up at (any
   `pickup_type` but `NONE`; an unknown one counts as allowing it) and
   `pickup=False` those forbidding a pickup; `drop_off` does the same by
@@ -496,11 +507,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **On-demand windows on dates, with booking**: `await
   get_on_demand_windows(zone, start=..., end=..., limit=...,
   route_ids=..., pickup=..., drop_off=...)` places each of those calls on every GTFS service date its
-  trip runs, as an `OnDemandWindow` (`window_start`/`window_end` instants,
+  trip runs (a frequencies.txt call once per repetition, the window's
+  `service` being that repetition, so its id, windows and `exact_times`
+  are the repetition's), as an `OnDemandWindow` (`window_start`/`window_end` instants,
   measured from noon minus 12 hours like every GTFS time), where the window
   overlaps `[start, end]` -- one under way at `start` counts. Same time
   rules as `get_scheduled_departures()`: open-ended by default, an
-  open-ended query needs a `limit`; sorted by window start; `route_ids`,
+  open-ended query needs a `limit`; sorted by window start, then the
+  run's trip id (a repetition's own) and stop_sequence; the work grows
+  with the windows dated, never with how many times a call repeats;
+  `route_ids`,
   `pickup` and `drop_off` as in `get_on_demand_services()`, applied before
   `limit`. A call whose
   window is unknown, ends before it starts, or ends past year 9999 once
