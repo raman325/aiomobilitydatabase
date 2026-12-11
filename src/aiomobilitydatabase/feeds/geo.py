@@ -442,17 +442,40 @@ def _axis_sign(vertex: _Vertex, axis: int) -> int:
     return _sign(vertex.offsets()[axis])
 
 
-def _touches_origin(a: _Vertex, b: _Vertex) -> bool:
-    """Return whether the segment ab passes through the origin, exactly."""
-    return (
-        all(
-            min(_axis_sign(a, axis), _axis_sign(b, axis))
-            <= 0
-            <= max(_axis_sign(a, axis), _axis_sign(b, axis))
-            for axis in (0, 1)
-        )
-        and _cross_sign(a, b) == 0
+def _reaches(
+    a: _Vertex, b: _Vertex, scales: tuple[float, float], radius: float
+) -> bool:
+    """Return whether the segment ab comes within ``radius`` of the origin.
+
+    In the exact plane (each vertex's exact offsets times the plane's
+    scales, see :class:`_Vertex`), so a circle centred on an edge, however
+    small, reaches it, and one a rounding error off it does not. From the
+    floats when their distance is further from the radius than everything
+    it can be off by: the vertices' own errors (the distance moves no more
+    than its ends do) and :func:`_segment_distance`'s rounding, a few ulps
+    of the vertices' magnitudes. Else from the exact offsets, in rationals.
+    """
+    distance = _segment_distance(a[:2], b[:2])
+    bound = (
+        a.ex
+        + a.ey
+        + b.ex
+        + b.ey
+        + 16 * _UNIT * (abs(a.x) + abs(a.y) + abs(b.x) + abs(b.y))
     )
+    if abs(distance - radius) > 2 * bound and bound > _TINY:
+        return distance <= radius
+    sx, sy = Fraction(scales[0]), Fraction(scales[1])
+    (ax, ay), (bx, by) = a.offsets(), b.offsets()
+    ax, ay, bx, by = ax * sx, ay * sy, bx * sx, by * sy
+    dx, dy = bx - ax, by - ay
+    reach = Fraction(radius) ** 2
+    if ax * dx + ay * dy >= 0:  # the foot is at a or before it (or no length)
+        return ax * ax + ay * ay <= reach
+    if bx * dx + by * dy <= 0:  # at b or past it
+        return bx * bx + by * by <= reach
+    cross = ax * dy - ay * dx
+    return cross * cross <= reach * (dx * dx + dy * dy)
 
 
 def _encloses_origin(ring: Sequence[_Vertex]) -> bool:
@@ -480,7 +503,9 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     longitude that times the cosine of the centre's latitude). They overlap
     when the centre lies inside the polygon (inside its exterior and no
     hole) or any of its edges, holes' included, comes within the radius --
-    so a boundary touching the circle counts. The scaling is exact at the
+    so a boundary touching the circle counts, decided exactly where
+    rounding could (a circle centred on an edge reaches it at any radius).
+    The scaling is exact at the
     centre and drifts with distance from it: well under 1% within a few
     kilometres outside polar latitudes.
 
@@ -534,14 +559,12 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
             ]
 
         rings = [plane(polygon.exterior), *(plane(hole) for hole in polygon.holes)]
-        # At radius zero, touching is exact: a distance rounded to 0.0 is no
-        # touch, nor one rounded off it a miss.
-        reaches = (
-            _touches_origin
-            if radius == 0
-            else lambda a, b: _segment_distance(a[:2], b[:2]) <= radius
-        )
-        if any(reaches(a, b) for ring in rings for a, b in _edges(ring)):
+        # Exact near the boundary, at any radius: a distance rounded below
+        # the radius is no reach, nor one rounded above it a miss.
+        scales = (scale, _M_PER_DEG_LAT)
+        if any(
+            _reaches(a, b, scales, radius) for ring in rings for a, b in _edges(ring)
+        ):
             return True
         return _encloses_origin(rings[0]) and not any(
             _encloses_origin(hole) for hole in rings[1:]

@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 from aiomobilitydatabase import BoundingBox
 from aiomobilitydatabase._geo import (
     _EARTH_RADIUS_M,
+    _M_PER_DEG_LAT,
     _place,
     _wrapped_longitude,
     distance_to_box_m,
@@ -1235,6 +1236,59 @@ def test_a_boundary_point_overlaps_at_radius_zero(
     three next to an edge's end; a non-strict end test missed the
     underflowing dot product."""
     assert polygon_overlaps_circle(polygon, zone)
+
+
+@given(
+    south=st.integers(-60 * 1024, 60 * 1024),
+    west=st.integers(-170 * 1024, 170 * 1024),
+    rise=st.integers(-4000, 4000).filter(bool),
+    run=st.integers(-4000, 4000).filter(bool),
+    eighths=st.integers(1, 7),
+    side=st.sampled_from([1, -1]),
+    radius=st.sampled_from([5e-324, 1e-13, 1e-11, 1e-10, 1e-6]),
+)
+@example(
+    south=int(45.9912109375 * 1024),
+    west=int(-130.4033203125 * 1024),
+    rise=int((44.021484375 - 45.9912109375) * 1024),
+    run=int((-132.8720703125 + 130.4033203125) * 1024),
+    eighths=3,
+    side=1,
+    radius=1e-11,
+)
+@settings(max_examples=500)
+def test_a_tiny_circle_centred_on_a_diagonal_edge_overlaps(  # noqa: PLR0917
+    south: int, west: int, rise: int, run: int, eighths: int, side: int, radius: float
+) -> None:
+    """Centred exactly on an edge, a circle reaches it at any radius, on
+    either side of the polygon: a float distance off by a rounding residue
+    of about 1e-11 m once missed a smaller circle."""
+    lat_a, lon_a = south / 1024, west / 1024
+    dlat, dlon = rise / 1024, run / 1024
+    centre = (lat_a + dlat * eighths / 8, lon_a + dlon * eighths / 8)
+    third = (lat_a + dlat / 2 - side * dlon, lon_a + dlon / 2 + side * dlat)
+    triangle = FlexPolygon(
+        exterior=((lat_a, lon_a), (lat_a + dlat, lon_a + dlon), third, (lat_a, lon_a)),
+        holes=(),
+    )
+    assert polygon_overlaps_circle(triangle, Circle(*centre, radius))
+
+
+@pytest.mark.parametrize("ulps", [1, 3, 1000])
+def test_a_tiny_circle_beside_an_edge_reaches_it_only_as_far_as_its_radius(
+    ulps: int,
+) -> None:
+    """Near the boundary the answer is the exact distance's: a circle a
+    few ulps of latitude north of an edge (some 1e-11 m) reaches it at a
+    radius of that gap, and not at the double just below it."""
+    lat = 1.0 + ulps * math.ulp(1.0)
+    gap = (Fraction(lat) - 1) * Fraction(_M_PER_DEG_LAT)
+    polygon = _box(0.0, 0.0, 1.0, 1.0)
+    above = float(gap) if Fraction(float(gap)) >= gap else math.nextafter(float(gap), 1)
+    below = math.nextafter(above, 0)
+    assert Fraction(below) < gap <= Fraction(above)
+    assert not polygon_overlaps_circle(polygon, Circle(lat, 0.5, below))
+    assert polygon_overlaps_circle(polygon, Circle(lat, 0.5, above))
 
 
 @given(
