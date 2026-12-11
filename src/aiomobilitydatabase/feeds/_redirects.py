@@ -178,6 +178,22 @@ def _with_userinfo(
     return {**kept, "Authorization": _basic(*userinfo)}, bool(authorization)
 
 
+def sent_headers(url: str, headers: Mapping[str, str]) -> Mapping[str, str]:
+    """Return the headers :func:`get_withholding` sends ``url``'s first hop.
+
+    ``headers`` with the URL's credentials as the Basic auth that replaces
+    any Authorization among them (see :func:`_with_userinfo`); the cache's
+    validators aside. What a prediction of the request's fields starts
+    from (:func:`._freshness.request_fields`). (A key placed in
+    Authorization beside them refuses the request instead: nothing to
+    predict.)
+    """
+    parsed = URL(url)
+    if not has_credentials(parsed):
+        return headers  # as given: a multidict may repeat a name
+    return _with_userinfo(headers, (parsed.user, parsed.password), None, url)[0]
+
+
 def _remaining(deadline: float | None, url: str) -> float | None:
     """Seconds left before ``deadline`` (None: no bound); none left raises."""
     if deadline is None:

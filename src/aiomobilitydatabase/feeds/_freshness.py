@@ -27,6 +27,8 @@ import aiohttp
 import aiohttp.http
 from yarl import URL
 
+from ._redirects import sent_headers
+
 # RFC 9111 section 1.2.2: a cache treats any delta-seconds value it cannot
 # represent, or larger than this, as this value.
 _DELTA_SECONDS_MAX = 2_147_483_648
@@ -504,7 +506,10 @@ def request_fields(
 
     The session's default headers merged with ``headers`` as aiohttp merges
     them (a request header replaces the defaults' same-named one, whatever
-    its case; a later spelling of one name replaces an earlier one), and
+    its case; a later spelling of one name replaces an earlier one; of
+    several Host values only the last is sent), credentials in ``url`` as
+    the Authorization the request carries for them (see
+    :func:`._redirects.sent_headers`), and
     the cookies sent, canonical (see :func:`_cookie_pairs`): the explicit
     Cookie headers as given when the session jar holds none for ``url``,
     else the first of them parsed with the jar's replacing same-named ones
@@ -527,12 +532,15 @@ def request_fields(
         name: list(values) for name, values in header_fields(session.headers).items()
     }
     added: set[str] = set()
-    for key, value in headers.items():
+    for key, value in sent_headers(url, headers).items():
         if key in added:
             fields[key.lower()].append(value)
         else:
             fields[key.lower()] = [value]
             added.add(key)
+    if "host" in fields:
+        # aiohttp sets Host rather than adding it: one goes, the last.
+        fields["host"] = fields["host"][-1:]
     explicit = fields.pop("cookie", [])
     jar = session.cookie_jar.filter_cookies(URL(url))
     if not jar:

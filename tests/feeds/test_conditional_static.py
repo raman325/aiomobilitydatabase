@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -17,6 +18,9 @@ from typing import Any
 import aiohttp
 import aiohttp.http
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict, CIMultiDictProxy
 
 from aiomobilitydatabase.feeds import (
     MobilityFeedsClient,
@@ -33,6 +37,7 @@ from aiomobilitydatabase.feeds._freshness import (
     revalidates,
     validators_to_keep,
 )
+from aiomobilitydatabase.feeds._redirects import get_withholding
 from aiomobilitydatabase.feeds._static_validators import (
     DatasetValidators,
     load_validators,
@@ -1081,6 +1086,61 @@ async def test_what_a_request_is_predicted_to_carry() -> None:
     # A request class of the session's own may send anything.
     async with aiohttp.ClientSession(request_class=OwnRequest) as session:
         assert predicted_fields(session, url, {}) is None
+
+
+@pytest.mark.parametrize(
+    ("defaults", "userinfo", "headers"),
+    [
+        pytest.param({}, "", {"X-Region": "eu"}, id="plain"),
+        # aiohttp sets Host, never adds it: one is sent, the last.
+        pytest.param(
+            CIMultiDict([("Host", "a.example"), ("Host", "b.example")]),
+            "",
+            {},
+            id="repeated-host",
+        ),
+        pytest.param(
+            {"Host": "a.example"}, "", {"host": "b.example"}, id="host-replaced"
+        ),
+        # The URL's credentials go as Basic auth (get_withholding)...
+        pytest.param({}, "u:p@", {}, id="url-credentials"),
+        pytest.param({}, ":p@", {}, id="password-only"),
+        # ... in place of an Authorization header.
+        pytest.param(
+            {}, "u:p@", {"authorization": "Bearer t"}, id="credentials-replace-header"
+        ),
+    ],
+)
+async def test_the_prediction_is_every_field_the_request_carries(
+    defaults: Mapping[str, str], userinfo: str, headers: dict[str, str]
+) -> None:
+    # The oracle is the request as a server receives it: every field the
+    # prediction names, with exactly its values, and nothing else but the
+    # URL's own Host (which the URL names).
+    received: list[CIMultiDictProxy[str]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        received.append(request.headers)
+        return web.Response(body=b"")
+
+    app = web.Application()
+    app.router.add_get("/gtfs.zip", record)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/gtfs.zip")).replace("//", f"//{userinfo}", 1)
+        async with aiohttp.ClientSession(headers=defaults) as session:
+            predicted = predicted_fields(session, url, headers)
+            async with get_withholding(
+                session, url, params={}, headers=headers, total=None, secret=None
+            ):
+                pass
+    assert predicted is not None
+    (sent,) = received
+    sent_fields = {
+        name.lower(): tuple(sent.getall(name)) for name in sent if name != "Host"
+    }
+    if "host" in predicted:
+        sent_fields["host"] = tuple(sent.getall("Host"))
+    assert sent_fields == predicted
 
 
 async def test_a_refresh_with_served_validators_for_another_url_uses_the_cached_file(
