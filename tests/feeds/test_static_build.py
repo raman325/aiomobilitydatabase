@@ -876,6 +876,8 @@ def test_a_build_replaced_by_a_concurrent_one_is_labelled_by_its_file(
         "no timezone",
         "unknown timezone",
         "older schema",
+        "meta alone",
+        "damaged",
         "not a database",
         "purged",
     ],
@@ -886,8 +888,13 @@ def test_a_reopened_file_that_is_no_index_is_refused(
     """Whatever lands on the target between the rename and the reopen, a
     file that is not one of this version's built indexes -- or none at all
     -- is refused as such, never labelled with the caller's dataset, and a
-    purged target is not recreated as an empty file."""
+    purged target is not recreated as an empty file. A build returns
+    exactly what open_cached would take: a usable meta over anything less
+    than a whole, intact index is no index."""
     db_path = tmp_path / "static.db"
+    damaged = tmp_path / "damaged.db"
+    StaticIndex.build(_write_zip(tmp_path), str(damaged), "ds", TZ).close()
+    damage_page(damaged, "stops")
     real_replace = Path.replace
     meta = {
         "no keys": [],
@@ -902,6 +909,11 @@ def test_a_reopened_file_that_is_no_index_is_refused(
             ("timezone", TZ),
             ("schema_version", str(SCHEMA_VERSION - 1)),
         ],
+        "meta alone": [
+            ("dataset_id", "ds"),
+            ("timezone", TZ),
+            ("schema_version", str(SCHEMA_VERSION)),
+        ],
     }
 
     def replace_with_a_stranger(self: Path, target: Path | str) -> Path:
@@ -910,6 +922,8 @@ def test_a_reopened_file_that_is_no_index_is_refused(
             db_path.unlink()
             if stranger == "not a database":
                 db_path.write_bytes(b"not a database at all, just bytes " * 100)
+            elif stranger == "damaged":
+                db_path.write_bytes(damaged.read_bytes())
             elif stranger != "purged":
                 with sqlite3.connect(db_path) as conn:
                     conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
@@ -931,6 +945,8 @@ def test_a_reopened_file_that_is_no_index_is_refused(
         StaticIndex.build(_write_zip(tmp_path), str(db_path), DATASET, TZ)
     if stranger == "purged":
         assert not db_path.exists()
+    else:  # what the build refused, open_cached refuses too
+        assert StaticIndex.open_cached(db_path, "ds") is None
     for conn in opened:  # every connection the build opened is closed
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")

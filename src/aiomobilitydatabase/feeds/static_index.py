@@ -227,9 +227,19 @@ _CACHE_DAMAGE: tuple[type[BaseException], ...] = (
 )
 # What reopening a just-built index can raise when it is no index: those,
 # but MemoryError -- on a file the build just wrote and closed, that is the
-# machine, and propagates -- and an unusable timezone in its meta.
+# machine, and propagates (the whole-file check alone reads it as damage,
+# as it does for open_cached) -- and an unusable timezone in its meta.
 _REOPEN_ERRORS: tuple[type[BaseException], ...] = (
     *(error for error in _CACHE_DAMAGE if error is not MemoryError),
+    ZoneInfoNotFoundError,
+    ValueError,
+    TypeError,
+)
+# What opening a cached index can raise when it is none to serve: damage
+# (MemoryError too: a damaged length can ask for more than there is), and
+# an unusable timezone in its meta. Each is a cache miss.
+_CACHE_MISSES: tuple[type[BaseException], ...] = (
+    *_CACHE_DAMAGE,
     ZoneInfoNotFoundError,
     ValueError,
     TypeError,
@@ -1670,13 +1680,11 @@ class StaticIndex:
                 f"{_file_uri(db_target)}?mode=rw", uri=True, check_same_thread=False
             )
             problem = "is not a built static index"
-            meta = dict(reopened.execute("SELECT key, value FROM meta").fetchall())
-            if (
-                isinstance(meta.get("dataset_id"), str)
-                and isinstance(meta.get("timezone"), str)
-                and meta.get("schema_version") == str(SCHEMA_VERSION)
-            ):
-                return cls(reopened, meta["dataset_id"], meta["timezone"])
+            # The rule open_cached serves by: a usable meta over anything
+            # less than a whole, intact index (a meta table alone, a damaged
+            # page) is no index.
+            if (index := cls._adopted(reopened, None)) is not None:
+                return index
         except _REOPEN_ERRORS:
             pass
         except BaseException:
@@ -1718,27 +1726,41 @@ class StaticIndex:
         except _CACHE_DAMAGE:
             return None
         try:
-            meta = dict(conn.execute("SELECT key, value FROM meta"))
-        except _CACHE_DAMAGE:
-            conn.close()
-            return None
-        if (
-            meta.get("dataset_id") != dataset_id
-            or meta.get("schema_version") != str(SCHEMA_VERSION)
-            or "timezone" not in meta
-            or not cls._intact(conn)  # last: it reads the whole file
-        ):
-            conn.close()
-            return None
-        try:
-            return cls(conn, dataset_id, meta["timezone"])
-        except (ZoneInfoNotFoundError, TypeError, ValueError, OSError):
+            index = cls._adopted(conn, dataset_id)
+        except _CACHE_MISSES:
             # Unusable cached timezone metadata (unknown key, empty, or a
             # non-string the column's TEXT affinity left as a blob) is a
             # cache miss like any other corruption: ZoneInfo raises in
-            # __init__, one layer below the guards above.
+            # __init__, one layer below _adopted's checks.
+            index = None
+        if index is None:
             conn.close()
+        return index
+
+    @classmethod
+    def _adopted(
+        cls, conn: sqlite3.Connection, dataset_id: str | None
+    ) -> StaticIndex | None:
+        """Return the index ``conn``'s file holds, if it is one to serve.
+
+        The one rule both :meth:`open_cached` and a build's reopen take a
+        file by: its meta names a dataset (``dataset_id``'s, when given), a
+        zone and this schema version, and the file is a whole, intact index
+        (:meth:`_intact`, checked last: it reads every page). None when it
+        is not; what reading the file or its zone raises propagates, for
+        each caller to judge.
+        """
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        stored = meta.get("dataset_id")
+        if (
+            not isinstance(stored, str)
+            or (dataset_id is not None and stored != dataset_id)
+            or meta.get("schema_version") != str(SCHEMA_VERSION)
+            or "timezone" not in meta
+            or not cls._intact(conn)
+        ):
             return None
+        return cls(conn, stored, meta["timezone"])
 
     @staticmethod
     def stored_dataset(db_path: Path) -> str | None:
