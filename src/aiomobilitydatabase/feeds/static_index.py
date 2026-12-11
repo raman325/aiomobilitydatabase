@@ -2142,12 +2142,15 @@ class StaticIndex:
         may exceed 24:00:00 and flow through the normal service-day
         handling. A row referencing a trip with no stop_times template is
         skipped, matching the loaders' no-referential-checks policy. A
-        real trip id that equals a synthetic one (a literal ``#<secs>``
-        suffix) fails the build: the two trips' calls would share one id.
-        Malformed rows (unparseable or missing times, non-positive headway)
-        raise, mirroring stop_times.
+        trip id the feed uses -- in trips.txt, or on fixed or Flex calls
+        trips.txt doesn't list -- that equals a synthetic one (a literal
+        ``#<secs>`` suffix) fails the build: the two trips' calls would
+        share one id. Malformed rows (unparseable or missing times, a span
+        longer than a day, non-positive headway) raise, mirroring
+        stop_times.
         """
         spans = cls._parse_frequency_spans(reader)
+        cls._take_feed_trip_ids(conn)
         # The INSERT..SELECT and the template copy below must carry EVERY
         # descriptive trip/stop_time column, or repetitions would silently
         # drop wheelchair/bikes/direction and pickup/drop-off/timepoint/
@@ -2226,14 +2229,7 @@ class StaticIndex:
             )
             for rep_start, (exact_times, headway_secs) in sorted(starts.items()):
                 synthetic_id = repetition_trip_id(trip_id, rep_start)
-                if conn.execute(
-                    "SELECT 1 FROM trips WHERE id = ? AND source_trip_id = id",
-                    (synthetic_id,),
-                ).fetchone():
-                    raise _RefusedError(
-                        f"trip {synthetic_id!r} has the id of a repetition of "
-                        f"frequency trip {trip_id!r} (starting at {rep_start}s)"
-                    )
+                cls._refuse_a_taken_id(conn, trip_id, rep_start, synthetic_id)
                 shift = rep_start - anchor
                 trip_rows.append(
                     (
@@ -2289,8 +2285,43 @@ class StaticIndex:
         cls._batched_insert(conn, trips_sql, trip_rows)
         cls._batched_insert(conn, stop_times_sql, stop_time_rows)
         cls._batched_insert(conn, _FLEX_INSERT_SQL, flex_rows)
+        conn.execute("DROP TABLE feed_trip_ids")
         if report is not None:
             report()
+
+    @staticmethod
+    def _take_feed_trip_ids(conn: sqlite3.Connection) -> None:
+        """Note every trip id the feed itself uses, before any repetition.
+
+        trips.txt's, and those of calls trips.txt doesn't list (kept, as
+        every loader keeps them): a repetition's id must be none of them
+        (see :meth:`_refuse_a_taken_id`). Separate statements, not
+        executescript: that commits first, and the build must stay one
+        transaction (see build). Dropped once the repetitions are made.
+        """
+        conn.execute("CREATE TEMP TABLE feed_trip_ids (id TEXT PRIMARY KEY)")
+        conn.execute(
+            "INSERT INTO feed_trip_ids SELECT id FROM trips "
+            "UNION SELECT trip_id FROM stop_times "
+            "UNION SELECT trip_id FROM flex_stop_times"
+        )
+
+    @staticmethod
+    def _refuse_a_taken_id(
+        conn: sqlite3.Connection, trip_id: str, rep_start: int, synthetic_id: str
+    ) -> None:
+        """Refuse a repetition whose id the feed already uses for a trip.
+
+        The two trips' calls would share one id: merged into one run, or
+        crashing the build where both state one stop_sequence.
+        """
+        if conn.execute(
+            "SELECT 1 FROM feed_trip_ids WHERE id = ?", (synthetic_id,)
+        ).fetchone():
+            raise _RefusedError(
+                f"trip {synthetic_id!r} has the id of a repetition of "
+                f"frequency trip {trip_id!r} (starting at {rep_start}s)"
+            )
 
     @staticmethod
     def _parse_frequency_spans(
@@ -2302,7 +2333,8 @@ class StaticIndex:
         for an absent or blank cell ("0 or empty"), 0/1 as written, and
         None when unparseable or outside that vocabulary. Raises (via the
         ``_load_all`` wrapping into FeedParseError) on rows missing a
-        start/end time or carrying a non-positive headway.
+        start/end time, spanning more than a day from start to end, or
+        carrying a non-positive headway.
         """
         spans: dict[str, list[tuple[int, int, int, int | None]]] = {}
         for row in reader:
@@ -2312,6 +2344,15 @@ class StaticIndex:
             if start_secs is None or end_secs is None:
                 raise _RefusedError(
                     f"frequencies row for trip {trip_id!r} lacks a start/end time"
+                )
+            if end_secs - start_secs > _ONE_DAY:
+                # One row is one service day's headway: a longer span would
+                # repeat the next day's hours. Refused as written, before any
+                # repetition is made, so a row's repetitions are at most a
+                # day's worth -- not billions, built forever.
+                raise _RefusedError(
+                    f"frequencies row for trip {trip_id!r} spans more than a "
+                    f"day: {row['start_time']} to {row['end_time']}"
                 )
             headway_secs = _strict_int(row["headway_secs"], "headway_secs")
             if headway_secs <= 0:

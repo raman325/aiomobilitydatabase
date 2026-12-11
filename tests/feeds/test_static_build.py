@@ -1535,15 +1535,34 @@ def test_a_repeated_stop_sequence_fails_the_build(
     )
 
 
-def test_a_trip_named_like_a_repetition_fails_the_build(tmp_path: Path) -> None:
-    """A real trip whose id is a frequency repetition's (``F#21600``) would
-    share that id's calls with the repetition: refused, not merged."""
+_FIXED_COLLIDER = (
+    "F#21600,09:00:00,09:00:00,S1,,,,1\nF#21600,09:10:00,09:10:00,S2,,,,2\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("trip_row", "calls"),
+    [
+        pytest.param("R1,WKDY,F#21600,B\n", _FIXED_COLLIDER, id="trip-with-calls"),
+        pytest.param("R1,WKDY,F#21600,B\n", "", id="trip-without-calls"),
+        # Calls of a trip trips.txt doesn't list are kept (no referential
+        # checks), so their id is just as taken.
+        pytest.param("", _FIXED_COLLIDER, id="calls-alone"),
+        pytest.param("", "F#21600,,,,Z,08:00:00,09:00:00,1\n", id="flex-call-alone"),
+    ],
+)
+def test_a_trip_named_like_a_repetition_fails_the_build(
+    tmp_path: Path, trip_row: str, calls: str
+) -> None:
+    """A trip id the feed uses that is a frequency repetition's (``F#21600``)
+    would share that id's calls with the repetition: refused, not merged --
+    wherever the feed uses it."""
     files = {
         **_FILES,
-        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\nR1,WKDY,F#21600,B\n",
-        "stop_times.txt": _FILES["stop_times.txt"]
-        + "F,06:00:00,06:00:00,S1,1\nF,06:10:00,06:10:00,S2,2\n"
-        + "F#21600,09:00:00,09:00:00,S1,1\nF#21600,09:10:00,09:10:00,S2,2\n",
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n" + trip_row,
+        "stop_times.txt": _CALLS_HEADER
+        + "F,06:00:00,06:00:00,S1,,,,1\nF,06:10:00,06:10:00,S2,,,,2\n"
+        + calls,
         "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
         "F,06:00:00,07:00:00,1800\n",
     }
@@ -1554,6 +1573,50 @@ def test_a_trip_named_like_a_repetition_fails_the_build(tmp_path: Path) -> None:
         "Malformed frequencies.txt: trip 'F#21600' has the id of a repetition "
         "of frequency trip 'F' (starting at 21600s)",
     )
+
+
+@pytest.mark.parametrize(
+    ("end", "headway", "repetitions"),
+    [
+        pytest.param("32:00:00", 3600, 24, id="a-whole-day"),
+        pytest.param("32:00:01", 3600, None, id="a-second-more"),
+        # Ten billion repetitions: refused before any is made, not built
+        # forever with memory growing.
+        pytest.param("2777785:00:00", 1, None, id="ten-billion"),
+    ],
+)
+def test_a_frequency_row_spans_at_most_a_day(
+    tmp_path: Path, end: str, headway: int, repetitions: int | None
+) -> None:
+    """A frequencies.txt row states one service day's headway: its span runs
+    from start_time to end_time, at most a day -- a longer one would repeat
+    the next service day's hours. Refused as written, before a single
+    repetition is materialized, so the build's work is bounded by the rows
+    the file holds."""
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
+        f"F,08:00:00,{end},{headway}\n",
+    }
+    zip_path = _zip_from_files(tmp_path, files, "span.zip")
+    if repetitions is None:
+        _assert_refused(
+            tmp_path,
+            zip_path.read_bytes(),
+            "Malformed frequencies.txt: frequencies row for trip 'F' spans more "
+            f"than a day: 08:00:00 to {end}",
+        )
+        return
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        [(count,)] = index._conn.execute(
+            "SELECT COUNT(*) FROM trips WHERE source_trip_id = 'F' AND id != 'F'"
+        ).fetchall()
+    finally:
+        index.close()
+    assert count == repetitions
 
 
 @given(
