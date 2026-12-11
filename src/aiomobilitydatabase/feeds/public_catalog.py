@@ -691,8 +691,8 @@ class PublicCatalog:
         As :meth:`MobilityDatabaseClient.get_gtfs_feeds_in`, from the
         export's rows (the same test on the same boxes, so the same answer
         for the same data, except where the class's differences apply:
-        unpublished GBFS systems; boxes of zero width or height): exact,
-        nearest first, then by id; a feed with no
+        unpublished GBFS systems): exact, nearest first, then by id; a
+        feed with no
         bounding box is in no zone, and a zone that holds no point gives
         ``[]`` without reading the export.
         """
