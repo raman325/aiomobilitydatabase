@@ -6,7 +6,14 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    InvalidOperation,
+)
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -81,6 +88,18 @@ class _Fractional(float):
     __slots__ = ()
 
 
+# The decimal context _json_number reads in, whatever the thread's is: an
+# exponent past what Decimal holds raises InvalidOperation (never a NaN).
+_EXACT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    Emin=MIN_EMIN,
+    Emax=MAX_EMAX,
+    traps=[InvalidOperation],
+    flags=[],
+)
+
+
 def _json_number(text: str) -> int | float:
     """Read one JSON number with a fraction or exponent, as written.
 
@@ -90,17 +109,19 @@ def _json_number(text: str) -> int | float:
     else is its double, as ``json`` reads it. An exponent too large for
     Decimal (past about 10**18) leaves a double of 0.0 (one of inf isn't
     whole): zero digits are 0, at any exponent; other digits are a
-    fraction too small for any double, :class:`_Fractional` 0.0.
+    fraction too small for any double, :class:`_Fractional` 0.0. Read in
+    a private decimal context (:data:`_EXACT`), so the thread's own --
+    which may not trap InvalidOperation -- never changes the reading.
     """
     double = float(text)
     if not double.is_integer():  # a fraction, or past every double
         return double
     try:
-        exact = Decimal(text)
+        exact = Decimal(text, _EXACT)
     except InvalidOperation:
         digits = text.partition("e")[0].partition("E")[0]
         return 0 if not digits.strip("-0.") else _Fractional(double)
-    if exact == exact.to_integral_value():
+    if exact == exact.to_integral_value(context=_EXACT):
         return int(exact)
     return _Fractional(double)
 

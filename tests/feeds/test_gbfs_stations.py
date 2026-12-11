@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import decimal
 import json
 import pickle
 from datetime import UTC, date, datetime, timedelta
@@ -1166,14 +1167,18 @@ def test_a_count_id_or_flag_is_read_from_the_number_as_written(literal: str) -> 
         ("-25e-99999999999999999999", False),
     ],
 )
+@pytest.mark.parametrize("trapped", [True, False])
 def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
-    literal: str, whole: bool
+    literal: str, whole: bool, trapped: bool
 ) -> None:
     """An exponent past what Decimal holds raised InvalidOperation out of
     the JSON reader. Zero digits are 0 at any exponent, a count and an id;
     other digits that far below zero are a fraction too small for any
-    double: its 0.0 is no count."""
-    value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
+    double: its 0.0 is no count. The same whatever the thread's decimal
+    context traps: the reading is the library's, not the caller's."""
+    with decimal.localcontext() as context:
+        context.traps[decimal.InvalidOperation] = trapped
+        value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
     assert value == 0
     assert _count(value) == (0 if whole else None)
     assert _record_id(value) == ("0" if whole else None)
