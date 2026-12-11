@@ -21,11 +21,18 @@ from aiomobilitydatabase.feeds.models import (
     VehicleStopStatus,
     WheelchairAccess,
 )
-from aiomobilitydatabase.feeds.rt import stops_from_message, vehicles_from_message
+from aiomobilitydatabase.feeds.rt import (
+    stops_from_message,
+    vehicle_run_claims,
+    vehicles_from_message,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.test_gtfs_rt_conformance import (
+    _DIRECTED,
     _EIGHT,
+    _at,
+    _board,
     _descriptor_message,
     _run_feeds,
 )
@@ -578,3 +585,117 @@ def test_a_blank_rt_stop_id_or_parent_station_is_none() -> None:
     assert list(stops) == ["N1"]
     assert stops["N1"].parent_station is None
     assert (stops["N1"].zone_id, stops["N1"].timezone) == (None, None)
+
+
+# --- An unreadable start names no run ------------------------------------------
+
+_THURSDAY = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+
+
+def _positions(trip_id: str, **starts: str) -> gtfs_realtime_pb2.FeedMessage:
+    """One positioned vehicle BUS naming ``trip_id`` and the given starts,
+    in a feed stamped Thursday 07:45."""
+    message, vehicle = _vehicle_message(header_timestamp=int(_THURSDAY.timestamp()))
+    vehicle.vehicle.id = "BUS"
+    vehicle.trip.trip_id = trip_id
+    for field, value in starts.items():
+        setattr(vehicle.trip, field, value)
+    vehicle.position.latitude = 0.0
+    vehicle.position.longitude = 0.0
+    return message
+
+
+_STARTS = [
+    ({}, "BUS"),
+    ({"start_date": "20260730"}, "BUS"),
+    ({"start_date": "  "}, "BUS"),
+    ({"start_time": "\t"}, "BUS"),
+    ({"start_date": "20261332"}, None),
+    ({"start_date": "2026073"}, None),
+    ({"start_time": "8:00"}, None),
+    ({"start_time": "24000000000:00:00"}, None),
+]
+
+
+@pytest.mark.parametrize(("starts", "expected"), _STARTS)
+def test_a_vehicle_whose_start_is_unreadable_rides_no_run(
+    starts: dict[str, str], expected: str | None
+) -> None:
+    """A TripDescriptor that resolves to no trip instance "is considered an
+    error and the entity ... may be discarded": a vehicle whose start_date
+    or start_time is stated but can't be read rides no run -- never the
+    run an absent start would have named. A blank start is an absent one.
+    The vehicle is still a vehicle: it is on the map."""
+
+    async def body(handle: TransitFeedHandle) -> tuple[str | None, int]:
+        [row] = [
+            row
+            for row in await _board(_THURSDAY, with_vehicles=True)(handle)
+            if row.trip_id == "T"
+        ]
+        vehicles = await handle.get_vehicles()
+        return (row.vehicle.vehicle_id if row.vehicle else None), len(vehicles)
+
+    assert _run_feeds(
+        _DIRECTED,
+        body,
+        [_descriptor_message(timestamp=_THURSDAY)],
+        [_positions("T", **starts)],
+    ) == (expected, 1)
+
+
+@pytest.mark.parametrize(("starts", "expected"), _STARTS)
+def test_a_new_trips_vehicle_with_an_unreadable_start_is_not_its_vehicle(
+    starts: dict[str, str], expected: str | None
+) -> None:
+    """The same for a trip the schedule doesn't know: a NEW trip's vehicle
+    is the one naming its trip_id, unless that vehicle names no run."""
+    trip_updates = _descriptor_message(
+        {
+            "trip_id": "N",
+            "start_date": "20260730",
+            "relationship": gtfs_realtime_pb2.TripDescriptor.NEW,
+            "calls": [("S0", None, _at(30), False)],
+        },
+        timestamp=_THURSDAY,
+    )
+    board = _run_feeds(
+        _DIRECTED,
+        _board(_THURSDAY, with_vehicles=True),
+        [trip_updates],
+        [_positions("N", **starts)],
+    )
+    [row] = [r for r in board if r.trip_id == "N"]
+    assert (row.vehicle.vehicle_id if row.vehicle else None) == expected
+
+
+def test_vehicle_run_claims_follow_the_vehicle_entities() -> None:
+    """One answer per vehicle entity, in order: a vehicle claims a run when
+    it names a trip_id and every start it states can be read."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    message.entity.add(id="alert").alert.SetInParent()
+    for n, (trip_id, starts) in enumerate(
+        [
+            ("T", {}),
+            ("T", {"start_date": " ", "start_time": " "}),
+            ("T", {"start_date": "20260730", "start_time": "08:00:00"}),
+            ("T", {"start_date": "20261332"}),
+            ("T", {"start_time": "8:00"}),
+            ("", {}),
+            ("  ", {"start_date": "20260730"}),
+        ]
+    ):
+        trip = message.entity.add(id=f"v{n}").vehicle.trip
+        trip.trip_id = trip_id
+        for field, value in starts.items():
+            setattr(trip, field, value)
+    assert vehicle_run_claims(message) == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]

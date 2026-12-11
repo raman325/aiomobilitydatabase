@@ -133,6 +133,7 @@ from .rt import (
     stops_from_message,
     trip_modifications_from_message,
     trip_update_records,
+    vehicle_run_claims,
     vehicles_from_message,
     whole_seconds,
 )
@@ -1294,7 +1295,9 @@ def _vehicle_index(
     :func:`_dated`), as for TripUpdates. An instance entry holds None where
     two of those vehicles claim the same run: that is a genuinely ambiguous
     feed, not a resolvable one, and guessing would put the wrong vehicle on
-    the map. One vehicle reported twice (two feeds, or one url listed
+    the map. ``claims`` are the vehicles that claim a run (see
+    :func:`~.rt.vehicle_run_claims`); ``positions`` every vehicle, found by
+    its id. One vehicle reported twice (two feeds, or one url listed
     twice) is one claimant, not two (see :func:`_reported_again`). The
     vehicle itself keeps what it reported.
     """
@@ -1312,9 +1315,10 @@ def _vehicle_index(
         elif precedence == held[0] and not _reported_again(vehicle, held[1]):
             held[1].append(vehicle)
     # Only ids the schedule does not know: a vehicle on a scheduled trip
-    # rides that trip's run, never an extra trip reusing its id.
+    # rides that trip's run, never an extra trip reusing its id. Only
+    # claimants: a vehicle whose start can't be read names no trip's run.
     by_trip: dict[str, list[VehiclePosition]] = {}
-    for vehicle in positions:
+    for _reference, _precedence, vehicle in claims:
         if vehicle.trip_id and vehicle.trip_id not in scheduled_trip_ids:
             named = by_trip.setdefault(vehicle.trip_id, [])
             if not _reported_again(vehicle, named):
@@ -4209,6 +4213,18 @@ class TransitFeedHandle:
             ]
             for records, _ in tu_feeds
         ]
+        # The vehicles of each feed that claim a run: a trip_id, and a start
+        # that can be read where one is stated (vehicle_run_claims).
+        claimants = [
+            [
+                vehicle
+                for vehicle, claims in zip(
+                    vehicles, vehicle_run_claims(message), strict=True
+                )
+                if claims
+            ]
+            for (vehicles, _), message in zip(vp_feeds, vp_messages, strict=True)
+        ]
         vp_refs = [
             [
                 (
@@ -4221,7 +4237,7 @@ class TransitFeedHandle:
                 for vehicle in vehicles
                 if vehicle.trip_id
             ]
-            for vehicles, _ in vp_feeds
+            for vehicles in claimants
         ]
         plain_starts = await self._index_read(
             self._index.plain_trip_starts,
@@ -4258,7 +4274,9 @@ class TransitFeedHandle:
         # later feed, then the later entity) wins.
         ranked.sort(key=lambda item: item[0])
         claims: list[tuple[_Reference, _Precedence, VehiclePosition]] = []
-        for (vehicles, feed_time), refs in zip(vp_feeds, vp_refs, strict=True):
+        for vehicles, (_, feed_time), refs in zip(
+            claimants, vp_feeds, vp_refs, strict=True
+        ):
             dated = await self._dated_references(refs, feed_time, plain_starts, start)
             claims.extend(
                 (reference, precedence, vehicle)

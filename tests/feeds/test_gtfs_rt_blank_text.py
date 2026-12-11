@@ -53,15 +53,13 @@ def test_blank_trip_update_fields_are_absent() -> None:
     [
         ("  ", None),
         ("08:00:00", 8 * 3600),
-        ("24000000000:00:00", None),
-        ("99999999999999:00:00", None),
     ],
 )
-def test_a_trip_update_start_a_time_cannot_hold_is_unusable(
+def test_a_trip_update_start_is_read_or_absent(
     start_time: str, secs: int | None
 ) -> None:
-    """A start_time past what a timedelta holds is read as any other that
-    doesn't parse, for the descriptor and a duplicate's TripProperties."""
+    """A blank start_time is an absent one, for the descriptor and a
+    duplicate's TripProperties."""
     message = _message()
     update = message.entity.add(id="u").trip_update
     update.trip.trip_id = "T"
@@ -69,6 +67,28 @@ def test_a_trip_update_start_a_time_cannot_hold_is_unusable(
     update.trip_properties.start_time = start_time
     [record] = trip_update_records(message)
     assert (record.start_secs, record.copy_start_secs) == (secs, secs)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("start_time", "24000000000:00:00"),  # past what a time holds
+        ("start_time", "99999999999999:00:00"),
+        ("start_time", "8:00"),
+        ("start_date", "2026-07-30"),
+        ("start_date", "20261332"),
+    ],
+)
+def test_a_trip_update_whose_start_is_unreadable_names_no_run(
+    field: str, value: str
+) -> None:
+    """A start that is stated but can't be read names no run: the update
+    is left out, never applied to every run or the scheduled one."""
+    message = _message()
+    update = message.entity.add(id="u").trip_update
+    update.trip.trip_id = "T"
+    setattr(update.trip, field, value)
+    assert trip_update_records(message) == []
 
 
 def test_blank_modification_ids_are_absent() -> None:
@@ -95,6 +115,32 @@ def test_blank_modification_ids_are_absent() -> None:
     assert modification.start_stop_id is None
     assert modification.end_stop_id is None
     assert [r.stop_id for r in modification.replacements] == ["R1"]
+
+
+@pytest.mark.parametrize(
+    ("start_times", "expected"),
+    [
+        ([], None),
+        (["  "], None),
+        (["  ", "08:00:00"], frozenset({28_800})),
+        (["  ", "8:00"], frozenset()),
+        (["08:00:00", "8:00"], frozenset({28_800})),
+    ],
+)
+def test_a_modifications_blank_start_is_none_and_an_unreadable_one_no_run(
+    start_times: list[str], expected: frozenset[int] | None
+) -> None:
+    """A blank start_times entry is no entry, so a list of only blanks
+    restricts to no start (every run). An entry that can't be read names no
+    run: it adds nothing, and is never widened to every run."""
+    message = _message()
+    modifications = message.entity.add(id="m").trip_modifications
+    modifications.service_dates.append("20260730")
+    modifications.start_times.extend(start_times)
+    modifications.selected_trips.add(trip_ids=["T1"])
+    modifications.modifications.add().start_stop_selector.stop_id = "S1"
+    [found] = trip_modifications_from_message(message)
+    assert found.start_secs == expected
 
 
 def test_blank_carriage_and_image_fields_are_absent() -> None:

@@ -1225,25 +1225,31 @@ def _maybe_fill_vehicle_entity(
 
 
 # Sampled TripDescriptor.start_time values with their expected parsed
-# start_secs component: absent and garbage both key as None.
+# start_secs component: absent (or blank) keys as None; garbage names no
+# run (_UNREADABLE_STARTS), so its entity contributes no key at all.
 _START_TIME_SAMPLES: dict[str, int | None] = {
     "": None,
+    " ": None,
     "06:10:00": 22200,
     "25:00:00": 90000,
     "not-a-time": None,
 }
 
 # Sampled TripDescriptor.start_date values with their expected parsed
-# start_date component: absent, wrong-length, non-digit, and
-# calendar-invalid cells all key as None (garbage behaves as absent).
+# start_date component: absent (or blank) keys as None; wrong-length,
+# non-digit and calendar-invalid cells name no run.
 _START_DATE_SAMPLES: dict[str, date | None] = {
     "": None,
+    " ": None,
     "20260730": date(2026, 7, 30),
     "20261332": None,
     "2026073": None,
     "garbage!": None,
     "00000101": None,
 }
+_UNREADABLE_STARTS = frozenset(
+    {"not-a-time", "20261332", "2026073", "garbage!", "00000101"}
+)
 
 
 def _maybe_fill_trip_update_entity(
@@ -1257,9 +1263,10 @@ def _maybe_fill_trip_update_entity(
     """Fill a trip_update entity; return ``(eligible, canceled, deleted,
     replaced)``: the (trip_id, start_date, start_secs) key it contributes as
     a trip entry, a cancellation, a deletion or a replacement (NEW, ADDED and
-    DUPLICATED entities, and any without a trip_id, contribute none). Tracking every
-    set lets the property assert the parsed trips index EXACTLY (a subset
-    check would pass on an empty parse). Draws exercise the full
+    DUPLICATED entities, any without a trip_id, and any whose start can't
+    be read, contribute none). Tracking every set lets the property assert
+    the parsed trips index EXACTLY (a subset check would pass on an empty
+    parse). Draws exercise the full
     StopTimeUpdate surface: per-stop schedule_relationship (all valid
     values), stop_id and/or stop_sequence presence, delays, explicit times,
     the trip-level TripUpdate.delay, and start_date/start_time cells across
@@ -1308,7 +1315,8 @@ def _maybe_fill_trip_update_entity(
     # NEW, ADDED and DUPLICATED trips (a copy is its own trip), and any
     # without a trip_id, name no scheduled run.
     extras = (descriptor.ADDED, descriptor.NEW, descriptor.DUPLICATED)
-    if trip_id and relationship not in extras:
+    names_no_run = bool({start_time, start_date_cell} & _UNREADABLE_STARTS)
+    if trip_id and relationship not in extras and not names_no_run:
         keys[by_relationship.get(relationship, 0)].add(key)
     return keys  # type: ignore[return-value]
 
@@ -5442,7 +5450,7 @@ def test_two_instance_start_date_disambiguation_oracle(
     day B affects that day's instance; an absent date affects the
     run nearest the feed's time -- day A -- for a plain trip, and nothing
     for a frequency repetition (the spec requires its start_date); a
-    garbage date parses to None and behaves exactly as absent. Every other trip
+    garbage date names no run, so it affects nothing. Every other trip
     instance -- the sibling day AND the sibling repetition/plain trip --
     stays schedule-only, in both the arrivals merge and the
     origin->destination overlay.
@@ -5455,10 +5463,13 @@ def test_two_instance_start_date_disambiguation_oracle(
     }[date_mode]
     target_id = "TP" if variant == "plain" else f"FQ#{rep}"
     affected_day = _TWO_DAY_B if date_mode == "day_b" else _TWO_DAY_A
-    undated = date_mode in ("absent", "garbage")
-    # A frequency trip's update needs its start_date to name any run.
+    undated = date_mode == "absent"
+    # A frequency trip's update needs its start_date to name any run; a
+    # garbage date names none, whatever the trip.
     affected = (
-        set() if variant == "frequency" and undated else {(target_id, affected_day)}
+        set()
+        if date_mode == "garbage" or (variant == "frequency" and undated)
+        else {(target_id, affected_day)}
     )
     msg = _two_instance_message(
         variant=variant,
@@ -5579,46 +5590,47 @@ def test_short_window_start_date_invariance(
 ) -> None:
     """With a <24h window (single instance per identity, the pre-start_date
     regime), a matching date (2026-07-30, the propagation fixture's only
-    service day) and an absent date -- or a garbage one, which parses to
-    None -- behave IDENTICALLY, pinning that single-instance behavior did
-    not change; a different day's date attaches nowhere: no prediction, no
-    cancellation.
+    service day) and an absent one behave IDENTICALLY, pinning that
+    single-instance behavior did not change. A different day's date and an
+    unreadable one both attach nowhere: no prediction, no cancellation. An
+    unreadable date names no run; it never falls back to the scheduled one.
     """
     zip_bytes = _propagation_zip(3, 1)
     stop_ids = ["S0", "S1", "S2"]
-    absent_cell = "" if absent_form == "absent" else garbage
     matching, matching_trips = _run_propagation_scenario(
         zip_bytes,
         _short_window_message(kind, "20260730", delay),
         stop_ids,
         [("S0", "S2")],
     )
-    absent, absent_trips = _run_propagation_scenario(
-        zip_bytes,
-        _short_window_message(kind, absent_cell, delay),
-        stop_ids,
-        [("S0", "S2")],
-    )
-    assert matching == absent
-    assert matching_trips == absent_trips
     # Guard against vacuous equality: the matching-date run really attached.
     tp_rows = [a for a in matching if a.trip_id == "TP"]
     if kind == "cancellation":
         assert tp_rows and all(a.canceled for a in tp_rows)
     else:
         assert tp_rows and all(a.realtime is True for a in tp_rows)
-    wrong_day, wrong_day_trips = _run_propagation_scenario(
-        zip_bytes,
-        _short_window_message(kind, "20260731", delay),
-        stop_ids,
-        [("S0", "S2")],
-    )
-    assert {(a.trip_id, a.stop_id) for a in wrong_day} == {
-        (trip_id, stop) for trip_id in ("TP", "OTHER") for stop in stop_ids
-    }
-    assert all(a.realtime is False for a in wrong_day)
-    assert {t.trip_id for t in wrong_day_trips[("S0", "S2")]} == {"TP", "OTHER"}
-    assert all(t.realtime is False for t in wrong_day_trips[("S0", "S2")])
+    if absent_form == "absent":
+        absent, absent_trips = _run_propagation_scenario(
+            zip_bytes,
+            _short_window_message(kind, "", delay),
+            stop_ids,
+            [("S0", "S2")],
+        )
+        assert matching == absent
+        assert matching_trips == absent_trips
+    for start_date in ("20260731", garbage):
+        nowhere, nowhere_trips = _run_propagation_scenario(
+            zip_bytes,
+            _short_window_message(kind, start_date, delay),
+            stop_ids,
+            [("S0", "S2")],
+        )
+        assert {(a.trip_id, a.stop_id) for a in nowhere} == {
+            (trip_id, stop) for trip_id in ("TP", "OTHER") for stop in stop_ids
+        }
+        assert all(a.realtime is False and not a.canceled for a in nowhere)
+        assert {t.trip_id for t in nowhere_trips[("S0", "S2")]} == {"TP", "OTHER"}
+        assert all(t.realtime is False for t in nowhere_trips[("S0", "S2")])
 
 
 # done_bytes is drawn non-negative deliberately. Both producers in
