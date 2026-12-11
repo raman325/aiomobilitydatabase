@@ -2219,10 +2219,11 @@ _TEXT_CELL = st.one_of(
 # them to recover the value verbatim.
 _FRAMED_TEXT_CELL = st.one_of(
     _TEXT_CELL,
-    # No bare \r: the loader's TextIOWrapper applies universal-newline
-    # translation inside quoted fields too, which is a reader artifact
-    # rather than a parsing rule worth pinning.
-    st.sampled_from(["a,b", ",", 'x"y', '"q"', "a\nb", "a\tb"]),
+    # Line breaks inside a quoted field are its own, CR and CRLF included
+    # (RFC 4180); whitespace around a value is not part of it.
+    st.sampled_from(
+        ["a,b", ",", 'x"y', '"q"', "a\nb", "a\rb", "a\r\nb", "a\tb", " a ", " "]
+    ),
 )
 
 
@@ -2273,13 +2274,14 @@ def _expected_defaulted_enum(
 
 def _expected_defaulted_text(cell: str, default: str) -> str:
     """Oracle for route colours: "defaults to ... when omitted or left empty"
-    (whitespace-only included); anything else verbatim."""
-    return cell if cell.strip() else default
+    (whitespace-only included); anything else as written, trimmed."""
+    return cell.strip() or default
 
 
 def _expected_text(cell: str) -> str | None:
-    """Oracle for text cells: verbatim pass-through, empty -> None."""
-    return cell or None
+    """Oracle for text cells: as written less the whitespace around it
+    (GTFS: extra spaces "should be removed"); blank -> None."""
+    return cell.strip() or None
 
 
 def _expected_timepoint(cell: str | None) -> bool | None:
@@ -2343,8 +2345,8 @@ def test_descriptive_cells_parse_total_and_map_per_rules(cells: dict[str, str]) 
     the spec defines one (route colours too), everything else
     (out-of-vocabulary, negative, huge, decimal, garbage) is None,
     open-vocabulary direction_id keeps any parseable int verbatim, and text
-    columns pass through verbatim with empty -> None (whitespace-only text
-    is kept, not blanked).
+    columns pass through as written, less the whitespace around them, with
+    blank (empty or whitespace only) -> None.
     """
     files = {
         "agency.txt": _UTC_AGENCY,
@@ -2600,7 +2602,7 @@ _FEED_INFO_CELLS = st.fixed_dictionaries(
 @given(cells=_FEED_INFO_CELLS)
 def test_feed_info_cells_parse_total_and_map_per_rules(cells: dict[str, str]) -> None:
     """Arbitrary producer cells across EVERY feed_info column at once: the
-    build never raises, text columns pass through verbatim (empty -> None),
+    build never raises, text columns pass through trimmed (blank -> None),
     and the date columns map per the lenient-date oracle (valid YYYYMMDD ->
     the exact date, every malformed shape -> None).
     """

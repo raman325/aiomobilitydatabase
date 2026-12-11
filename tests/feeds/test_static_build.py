@@ -676,7 +676,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_trips_source",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        13,
+        14,
         {
             "agencies": [
                 "email",
@@ -876,6 +876,8 @@ def test_a_build_replaced_by_a_concurrent_one_is_labelled_by_its_file(
         "no timezone",
         "unknown timezone",
         "older schema",
+        "meta alone",
+        "damaged",
         "not a database",
         "purged",
     ],
@@ -886,8 +888,13 @@ def test_a_reopened_file_that_is_no_index_is_refused(
     """Whatever lands on the target between the rename and the reopen, a
     file that is not one of this version's built indexes -- or none at all
     -- is refused as such, never labelled with the caller's dataset, and a
-    purged target is not recreated as an empty file."""
+    purged target is not recreated as an empty file. A build returns
+    exactly what open_cached would take: a usable meta over anything less
+    than a whole, intact index is no index."""
     db_path = tmp_path / "static.db"
+    damaged = tmp_path / "damaged.db"
+    StaticIndex.build(_write_zip(tmp_path), str(damaged), "ds", TZ).close()
+    damage_page(damaged, "stops")
     real_replace = Path.replace
     meta = {
         "no keys": [],
@@ -902,6 +909,11 @@ def test_a_reopened_file_that_is_no_index_is_refused(
             ("timezone", TZ),
             ("schema_version", str(SCHEMA_VERSION - 1)),
         ],
+        "meta alone": [
+            ("dataset_id", "ds"),
+            ("timezone", TZ),
+            ("schema_version", str(SCHEMA_VERSION)),
+        ],
     }
 
     def replace_with_a_stranger(self: Path, target: Path | str) -> Path:
@@ -910,6 +922,8 @@ def test_a_reopened_file_that_is_no_index_is_refused(
             db_path.unlink()
             if stranger == "not a database":
                 db_path.write_bytes(b"not a database at all, just bytes " * 100)
+            elif stranger == "damaged":
+                db_path.write_bytes(damaged.read_bytes())
             elif stranger != "purged":
                 with sqlite3.connect(db_path) as conn:
                     conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
@@ -931,6 +945,8 @@ def test_a_reopened_file_that_is_no_index_is_refused(
         StaticIndex.build(_write_zip(tmp_path), str(db_path), DATASET, TZ)
     if stranger == "purged":
         assert not db_path.exists()
+    else:  # what the build refused, open_cached refuses too
+        assert StaticIndex.open_cached(db_path, "ds") is None
     for conn in opened:  # every connection the build opened is closed
         with pytest.raises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1")
@@ -1535,15 +1551,34 @@ def test_a_repeated_stop_sequence_fails_the_build(
     )
 
 
-def test_a_trip_named_like_a_repetition_fails_the_build(tmp_path: Path) -> None:
-    """A real trip whose id is a frequency repetition's (``F#21600``) would
-    share that id's calls with the repetition: refused, not merged."""
+_FIXED_COLLIDER = (
+    "F#21600,09:00:00,09:00:00,S1,,,,1\nF#21600,09:10:00,09:10:00,S2,,,,2\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("trip_row", "calls"),
+    [
+        pytest.param("R1,WKDY,F#21600,B\n", _FIXED_COLLIDER, id="trip-with-calls"),
+        pytest.param("R1,WKDY,F#21600,B\n", "", id="trip-without-calls"),
+        # Calls of a trip trips.txt doesn't list are kept (no referential
+        # checks), so their id is just as taken.
+        pytest.param("", _FIXED_COLLIDER, id="calls-alone"),
+        pytest.param("", "F#21600,,,,Z,08:00:00,09:00:00,1\n", id="flex-call-alone"),
+    ],
+)
+def test_a_trip_named_like_a_repetition_fails_the_build(
+    tmp_path: Path, trip_row: str, calls: str
+) -> None:
+    """A trip id the feed uses that is a frequency repetition's (``F#21600``)
+    would share that id's calls with the repetition: refused, not merged --
+    wherever the feed uses it."""
     files = {
         **_FILES,
-        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\nR1,WKDY,F#21600,B\n",
-        "stop_times.txt": _FILES["stop_times.txt"]
-        + "F,06:00:00,06:00:00,S1,1\nF,06:10:00,06:10:00,S2,2\n"
-        + "F#21600,09:00:00,09:00:00,S1,1\nF#21600,09:10:00,09:10:00,S2,2\n",
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n" + trip_row,
+        "stop_times.txt": _CALLS_HEADER
+        + "F,06:00:00,06:00:00,S1,,,,1\nF,06:10:00,06:10:00,S2,,,,2\n"
+        + calls,
         "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
         "F,06:00:00,07:00:00,1800\n",
     }
@@ -1554,6 +1589,109 @@ def test_a_trip_named_like_a_repetition_fails_the_build(tmp_path: Path) -> None:
         "Malformed frequencies.txt: trip 'F#21600' has the id of a repetition "
         "of frequency trip 'F' (starting at 21600s)",
     )
+
+
+@pytest.mark.parametrize(
+    ("end", "headway"),
+    [
+        pytest.param("28:00:00", 1800, id="a-whole-day"),
+        pytest.param("28:30:00", 1800, id="past-a-day"),
+        pytest.param("80:00:00", 3600, id="three-days"),
+    ],
+)
+def test_a_frequency_span_of_any_length_is_repeated_in_full(
+    tmp_path: Path, end: str, headway: int
+) -> None:
+    """GTFS bounds neither a frequencies.txt time (past 24:00:00 is the
+    service day continuing) nor its span: every start before end_time is a
+    repetition, however long the span, none dropped or refused."""
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
+        f"F,04:00:00,{end},{headway}\n",
+    }
+    zip_path = _zip_from_files(tmp_path, files, "span.zip")
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        starts = [
+            secs
+            for (secs,) in index._conn.execute(
+                "SELECT start_secs FROM trips WHERE source_trip_id = 'F' "
+                "AND id != 'F' ORDER BY start_secs"
+            )
+        ]
+    finally:
+        index.close()
+    end_secs = parse_gtfs_time(end)
+    assert end_secs is not None
+    assert starts == list(range(4 * 3600, end_secs, headway))
+
+
+@pytest.mark.parametrize("first", ["exact", "headway"])
+def test_a_start_two_rows_share_is_repeated_once_by_the_first(
+    tmp_path: Path, first: str
+) -> None:
+    """Overlapping frequencies.txt rows of one trip make each start once,
+    in start order, and a start both rows reach takes the row listed first:
+    its exact_times and, for headway service, its headway as the slot."""
+    rows = {
+        "exact": "F,06:00:00,07:00:00,1800,1\n",
+        "headway": "F,06:00:00,06:30:00,600,0\n",
+    }
+    second = "headway" if first == "exact" else "exact"
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs,exact_times\n"
+        + rows[first]
+        + rows[second],
+    }
+    zip_path = _zip_from_files(tmp_path, files, "overlap.zip")
+    index = StaticIndex.build(zip_path, ":memory:", DATASET, TZ)
+    try:
+        got = index._conn.execute(
+            "SELECT start_secs, exact_times, slot_secs FROM trips "
+            "WHERE source_trip_id = 'F' AND id != 'F' ORDER BY rowid"
+        ).fetchall()
+    finally:
+        index.close()
+    shared = (21600, 1, None) if first == "exact" else (21600, 0, 600)
+    assert got == [shared, (22200, 0, 600), (22800, 0, 600), (23400, 1, None)]
+
+
+def test_a_span_of_billions_of_repetitions_is_built_batch_by_batch(
+    tmp_path: Path,
+) -> None:
+    """One line asking for ten billion repetitions (a span of centuries at
+    a 1 s headway) is materialized lazily: the build stores them a batch at
+    a time, reporting progress as it goes, so a caller can stop it -- not
+    first making every repetition in memory, unstoppable and growing."""
+    files = {
+        **_FILES,
+        "trips.txt": _FILES["trips.txt"] + "R1,WKDY,F,A\n",
+        "stop_times.txt": _FILES["stop_times.txt"] + "F,08:00:00,08:00:00,S1,1\n",
+        "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
+        "F,08:00:00,2777785:00:00,1\n",
+    }
+    zip_path = _zip_from_files(tmp_path, files, "billions.zip")
+    reports: list[int] = []
+
+    def progress(done: int, _total: int | None) -> None:
+        reports.append(done)
+
+    with pytest.raises(static_index.BuildCancelledError):
+        StaticIndex.build(
+            zip_path,
+            str(tmp_path / "static.db"),
+            DATASET,
+            TZ,
+            progress,
+            cancelled=lambda: len(reports) >= 20,
+        )
+    assert not (tmp_path / "static.db").exists()
 
 
 @given(

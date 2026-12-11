@@ -59,12 +59,15 @@ from .models import (
 # v5: calendar and calendar_dates dates stored canonical (YYYYMMDD, or NULL
 #     when unparseable) -- same columns, different contents, so old caches
 #     must not be reused.
+# v14: every cell read trimmed and CR kept in quoted cells, so text and
+#     blank cells store differently; agency.txt's first VALID zone in meta.
+#     Same columns, different contents.
 # BUMP THIS whenever _SCHEMA changes. A cache stamped with an older
 # version is discarded and rebuilt; leaving the number alone makes a
 # stale cache pass validation and then fail on the first query for a
 # column it does not have. test_schema_fingerprint_matches_version
 # fails if the two drift apart.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _BATCH_SIZE = 5000
 _SECONDS_OR_MINUTES_PER_UNIT = 60
 
@@ -227,9 +230,19 @@ _CACHE_DAMAGE: tuple[type[BaseException], ...] = (
 )
 # What reopening a just-built index can raise when it is no index: those,
 # but MemoryError -- on a file the build just wrote and closed, that is the
-# machine, and propagates -- and an unusable timezone in its meta.
+# machine, and propagates (the whole-file check alone reads it as damage,
+# as it does for open_cached) -- and an unusable timezone in its meta.
 _REOPEN_ERRORS: tuple[type[BaseException], ...] = (
     *(error for error in _CACHE_DAMAGE if error is not MemoryError),
+    ZoneInfoNotFoundError,
+    ValueError,
+    TypeError,
+)
+# What opening a cached index can raise when it is none to serve: damage
+# (MemoryError too: a damaged length can ask for more than there is), and
+# an unusable timezone in its meta. Each is a cache miss.
+_CACHE_MISSES: tuple[type[BaseException], ...] = (
+    *_CACHE_DAMAGE,
     ZoneInfoNotFoundError,
     ValueError,
     TypeError,
@@ -696,9 +709,35 @@ _READ_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+class _TrimmedCells:
+    """A csv reader whose every cell, the header's too, is read trimmed.
+
+    GTFS: "Extra spaces between fields or field names should be removed.
+    Many parsers consider the spaces to be part of the value, which may
+    cause errors." Whitespace around a cell is not part of its value, nor
+    of a field name: `` stop_id`` names the stop_id column, and a cell of
+    spaces is an empty one (as MobilityData's validator reads them). One
+    rule for every file and every cell, so no loader trims, or forgets
+    to, on its own. Whitespace inside a value is the value's.
+    """
+
+    def __init__(self, reader: Iterator[list[str]], line_num: Callable[[], int]):
+        self._reader = reader
+        self._line_num = line_num
+
+    def __next__(self) -> list[str]:
+        return [cell.strip() for cell in next(self._reader)]
+
+    @property
+    def line_num(self) -> int:
+        """The source line reached, as csv's own reader counts it."""
+        return self._line_num()
+
+
 class _FullRowReader(csv.DictReader[str]):
     """A DictReader that refuses a row whose cells don't fit the header.
 
+    Its cells and field names are read trimmed (see :class:`_TrimmedCells`).
     RFC 4180 has each record carry the header's field count (maintainer's
     choices, in every file):
 
@@ -711,6 +750,11 @@ class _FullRowReader(csv.DictReader[str]):
       Extra cells that are all blank (``a,b,c,,``) are harmless and dropped.
     """
 
+    def __init__(self, f: Iterable[str]) -> None:
+        super().__init__(f)
+        raw = self.reader
+        self.reader = _TrimmedCells(raw, lambda: raw.line_num)  # type: ignore[assignment]
+
     def __next__(self) -> dict[str, str]:
         row = super().__next__()
         if None in row.values():
@@ -719,7 +763,7 @@ class _FullRowReader(csv.DictReader[str]):
             )
         # DictReader keeps a long row's extra cells as a list under restkey.
         extras: list[str] = row.pop(self.restkey, [])  # type: ignore[assignment]
-        if any(cell.strip() for cell in extras):
+        if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
         return row
 
@@ -748,11 +792,16 @@ def _read_csv[T](
     error being handled would become the new one's ``__context__``, and
     contextlib's frame, kept on the traceback, would still hold it as a
     local (a codec error carries the file's bytes).
+
+    The text is read with ``newline=""``, as the csv module requires: line
+    endings reach csv untranslated, so a quoted field keeps a CR or CRLF it
+    holds (RFC 4180) instead of reading back as LF.
     """
     fp = _open_member(archive, filename)
     with fp:
         try:
-            return read(fp, _FullRowReader(io.TextIOWrapper(fp, encoding="utf-8-sig")))
+            text = io.TextIOWrapper(fp, encoding="utf-8-sig", newline="")
+            return read(fp, _FullRowReader(text))
         except _READ_ERRORS as err:
             reason = _reason(err)
     raise FeedParseError(f"Malformed {filename}: {reason}")
@@ -1050,37 +1099,82 @@ def _stored_polygons(value: object) -> tuple[FlexPolygon, ...]:
 type _StopRow = tuple[Any, ...]
 
 
-def _ancestor(
-    by_id: Mapping[str, _StopRow],
-    row: _StopRow,
-    climb: Callable[[_StopRow], bool],
-) -> _StopRow:
-    """Walk ``parent_station`` up from ``row`` while ``climb(row)`` holds.
+def _chain_tops(by_id: Mapping[str, _StopRow]) -> dict[str, str]:
+    """Map each stop to the top of its ``parent_station`` chain.
 
-    Stops at the first row with no (known) parent, or before revisiting a
-    stop: a ``parent_station`` cycle ends the chain instead of looping.
+    The stop a walk up from it ends at: the first with no (known) parent,
+    or -- the walk stopping before it revisits a stop -- on a cycle, the
+    cycle member just before where the walk entered it. Each chain is
+    followed once, iteratively, and its answer kept for every stop on it,
+    so the work is linear in the stops however long their chains (a walk
+    per stop was quadratic).
     """
-    seen = {row[0]}
-    while climb(row) and (parent := by_id.get(row[4])) is not None:
-        if parent[0] in seen:
-            break
-        seen.add(parent[0])
-        row = parent
-    return row
+    tops: dict[str, str] = {}
+    for first in by_id:
+        path: list[str] = []
+        on_path: dict[str, int] = {}
+        stop_id = first
+        while stop_id not in tops:
+            on_path[stop_id] = len(path)
+            path.append(stop_id)
+            parent = by_id[stop_id][4]
+            if parent not in by_id:
+                top = stop_id  # no (known) parent: the chain's top
+                break
+            if parent in on_path:
+                # A cycle path[entry:]: a walk from any member goes round
+                # and stops at the member before it; one from below stops
+                # at the member before the entry, the cycle's last.
+                entry = on_path[parent]
+                cycle = path[entry:]
+                for index, member in enumerate(cycle):
+                    tops[member] = cycle[index - 1]
+                top = cycle[-1]
+                path = path[:entry]
+                break
+            stop_id = parent
+        else:
+            top = tops[stop_id]
+        for stop_id in path:
+            tops[stop_id] = top
+    return tops
 
 
-def _resolved_boarding(by_id: Mapping[str, _StopRow], row: _StopRow) -> int | None:
-    """Resolve a stop's wheelchair_boarding through GTFS's parent inheritance.
+def _resolved_boardings(by_id: Mapping[str, _StopRow]) -> dict[str, int | None]:
+    """Resolve each stop's wheelchair_boarding through GTFS's parent inheritance.
 
     0 or empty (stored 0) "will inherit ... from the parent station, if
     specified in the parent": the nearest ancestor saying 1 or 2 decides;
-    none doing so (a 0, an unusable cell, a cycle) leaves 0.
+    none doing so (a 0, an unusable cell, a cycle) leaves 0. Another value
+    is the stop's own. Each chain is followed once, as in
+    :func:`_chain_tops`: a cycle reached through 0s alone is all 0s, so it
+    resolves to 0.
     """
-    own: int | None = row[8]
-    if own != 0:
-        return own
-    source: int | None = _ancestor(by_id, row, lambda r: r[8] == 0)[8]
-    return source if source in (1, 2) else 0
+    resolved: dict[str, int | None] = {}
+    for first, row in by_id.items():
+        if row[8] != 0:
+            resolved[first] = row[8]
+            continue
+        path: list[str] = []
+        on_path: set[str] = set()
+        stop_id = first
+        while True:
+            path.append(stop_id)
+            on_path.add(stop_id)
+            parent = by_id.get(by_id[stop_id][4])
+            if parent is None or parent[0] in on_path:
+                value: int | None = 0  # no parent, or a cycle of 0s
+                break
+            if parent[8] != 0:
+                value = parent[8] if parent[8] in (1, 2) else 0
+                break
+            if parent[0] in resolved:
+                value = resolved[parent[0]]
+                break
+            stop_id = parent[0]
+        for stop_id in path:
+            resolved[stop_id] = value
+    return resolved
 
 
 def _valid_zone(name: str) -> bool:
@@ -1145,21 +1239,22 @@ def _require_storable_repetitions(
     trip_id: str,
     template: Sequence[Sequence[Any]],
     flex_template: Sequence[Sequence[Any]],
-    starts: Iterable[int],
+    last_start: int | None,
     anchor: int,
 ) -> None:
     """Refuse a frequency trip whose repetitions shift a time past storage.
 
     Every time was storable as read, but a repetition adds its shift: one
     past what SQLite stores fails the build here, in words, as an
-    unstorable cell does -- not as an OverflowError at INSERT.
+    unstorable cell does -- not as an OverflowError at INSERT. Checked
+    against the last repetition's start (see :func:`_last_repetition_start`)
+    before any repetition is made.
     """
     times = [
         *(secs for row in template for secs in row[1:3]),
         *(secs for flex in flex_template for secs in flex[5:7]),
     ]
     latest = max((secs for secs in times if secs is not None), default=None)
-    last_start = max(starts, default=None)
     if latest is None or last_start is None:
         return
     if latest + last_start - anchor > _SQLITE_INT_MAX:
@@ -1167,6 +1262,52 @@ def _require_storable_repetitions(
             f"frequency trip {trip_id!r}'s repetition starting at "
             f"{last_start}s has times past what can be stored"
         )
+
+
+type _FrequencySpan = tuple[int, int, int, int | None]
+
+
+def _repetition_starts(
+    spans: Sequence[_FrequencySpan],
+) -> Iterator[tuple[int, int | None, int]]:
+    """Yield a frequency trip's repetitions as (start, exact_times, headway).
+
+    Each span (start, end, headway, exact_times) repeats ``start + n *
+    headway`` while STRICTLY less than ``end``; together in ascending start
+    order, a start two rows share made once, by the row listed first.
+    Lazily, one start per row held at a time (a heap merging the rows'
+    progressions): however many repetitions a span holds, none is made
+    before the build stores the ones before it, batch by batch, reporting
+    progress (and so asking ``cancelled``) as it goes.
+    """
+    heap = [
+        (start, order, end, headway, exact_times)
+        for order, (start, end, headway, exact_times) in enumerate(spans)
+        if start < end
+    ]
+    heapq.heapify(heap)
+    previous: int | None = None
+    while heap:
+        start, order, end, headway, exact_times = heap[0]
+        if start != previous:
+            yield start, exact_times, headway
+            previous = start
+        if start + headway < end:
+            heapq.heapreplace(heap, (start + headway, order, end, headway, exact_times))
+        else:
+            heapq.heappop(heap)
+
+
+def _last_repetition_start(spans: Sequence[_FrequencySpan]) -> int | None:
+    """Return the latest start :func:`_repetition_starts` yields, by arithmetic."""
+    return max(
+        (
+            start + (end - 1 - start) // headway * headway
+            for start, end, headway, _exact_times in spans
+            if start < end
+        ),
+        default=None,
+    )
 
 
 def _shifted(secs: int | None, shift: int) -> int | None:
@@ -1466,16 +1607,6 @@ class ScheduledTrip:
     block_id: str | None
 
 
-def _days(first: date, last: date, *, backward: bool = False) -> Iterator[date]:
-    """Yield the dates from ``first`` through ``last``, lazily; or last to first."""
-    for offset in range(max((last - first).days + 1, 0)):
-        yield (
-            last - timedelta(days=offset)
-            if backward
-            else first + timedelta(days=offset)
-        )
-
-
 class _RunQuery(NamedTuple):
     """One trip's runs to choose among: its service, span, and the instant."""
 
@@ -1570,7 +1701,8 @@ class StaticIndex:
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
         catalog's ``timezone_name`` is used only when agency.txt names no
-        valid zone (absent file, blank cell, unknown name).
+        valid zone in any row (absent file, blank cells, unknown names): the
+        first row's unknown name doesn't hide a later row's valid one.
         """
         _stop_if_cancelled(cancelled)
         step = _checkpointed(progress, cancelled)
@@ -1640,13 +1772,11 @@ class StaticIndex:
                 f"{_file_uri(db_target)}?mode=rw", uri=True, check_same_thread=False
             )
             problem = "is not a built static index"
-            meta = dict(reopened.execute("SELECT key, value FROM meta").fetchall())
-            if (
-                isinstance(meta.get("dataset_id"), str)
-                and isinstance(meta.get("timezone"), str)
-                and meta.get("schema_version") == str(SCHEMA_VERSION)
-            ):
-                return cls(reopened, meta["dataset_id"], meta["timezone"])
+            # The rule open_cached serves by: a usable meta over anything
+            # less than a whole, intact index (a meta table alone, a damaged
+            # page) is no index.
+            if (index := cls._adopted(reopened, None)) is not None:
+                return index
         except _REOPEN_ERRORS:
             pass
         except BaseException:
@@ -1688,27 +1818,41 @@ class StaticIndex:
         except _CACHE_DAMAGE:
             return None
         try:
-            meta = dict(conn.execute("SELECT key, value FROM meta"))
-        except _CACHE_DAMAGE:
-            conn.close()
-            return None
-        if (
-            meta.get("dataset_id") != dataset_id
-            or meta.get("schema_version") != str(SCHEMA_VERSION)
-            or "timezone" not in meta
-            or not cls._intact(conn)  # last: it reads the whole file
-        ):
-            conn.close()
-            return None
-        try:
-            return cls(conn, dataset_id, meta["timezone"])
-        except (ZoneInfoNotFoundError, TypeError, ValueError, OSError):
+            index = cls._adopted(conn, dataset_id)
+        except _CACHE_MISSES:
             # Unusable cached timezone metadata (unknown key, empty, or a
             # non-string the column's TEXT affinity left as a blob) is a
             # cache miss like any other corruption: ZoneInfo raises in
-            # __init__, one layer below the guards above.
+            # __init__, one layer below _adopted's checks.
+            index = None
+        if index is None:
             conn.close()
+        return index
+
+    @classmethod
+    def _adopted(
+        cls, conn: sqlite3.Connection, dataset_id: str | None
+    ) -> StaticIndex | None:
+        """Return the index ``conn``'s file holds, if it is one to serve.
+
+        The one rule both :meth:`open_cached` and a build's reopen take a
+        file by: its meta names a dataset (``dataset_id``'s, when given), a
+        zone and this schema version, and the file is a whole, intact index
+        (:meth:`_intact`, checked last: it reads every page). None when it
+        is not; what reading the file or its zone raises propagates, for
+        each caller to judge.
+        """
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        stored = meta.get("dataset_id")
+        if (
+            not isinstance(stored, str)
+            or (dataset_id is not None and stored != dataset_id)
+            or meta.get("schema_version") != str(SCHEMA_VERSION)
+            or "timezone" not in meta
+            or not cls._intact(conn)
+        ):
             return None
+        return cls(conn, stored, meta["timezone"])
 
     @staticmethod
     def stored_dataset(db_path: Path) -> str | None:
@@ -1758,18 +1902,22 @@ class StaticIndex:
 
     @staticmethod
     def _timezone_from_agency(archive: zipfile.ZipFile, names: set[str]) -> str | None:
-        """Return the first non-blank agency_timezone in agency.txt, if any.
+        """Return the first valid agency_timezone in agency.txt, if any.
 
-        Read before the loaders run, so an unreadable file (not UTF-8, a
-        ragged row) fails here as the loaders would: FeedParseError.
+        GTFS requires every agency to name the same zone, so the first one
+        that is a zone at all is the feed's: a blank cell or an unknown name
+        on an earlier row is passed over, not taken as agency.txt naming
+        none. Read before the loaders run, so an unreadable file (not
+        UTF-8, a ragged row) fails here as the loaders would:
+        FeedParseError.
         """
         if "agency.txt" not in names:
             return None
 
         def first_zone(_fp: IO[bytes], reader: csv.DictReader[str]) -> str | None:
             for row in reader:
-                tz_name = (row.get("agency_timezone") or "").strip()
-                if tz_name:
+                tz_name = row.get("agency_timezone") or ""
+                if tz_name and _valid_zone(tz_name):
                     return tz_name
             return None
 
@@ -2023,7 +2171,21 @@ class StaticIndex:
         stop_sequence values "MUST increase along the trip": a trip
         repeating one among its calls, fixed or Flex, fails the build (see
         :meth:`_refuse_repeated_sequences`).
+
+        A call names its place by ``stop_id``, ``location_id`` or
+        ``location_group_id`` (stop_id is required where neither of the
+        others is defined): a header with none of these columns -- field
+        names are case-sensitive -- states no call's place and fails the
+        build, rather than every row being skipped into an empty schedule.
         """
+        if reader.fieldnames is not None and not {
+            "stop_id",
+            *_FLEX_PLACE_COLUMNS,
+        } & set(reader.fieldnames):
+            raise _RefusedError(
+                "no stop_id, location_id or location_group_id column names a "
+                "call's place"
+            )
         rows: list[tuple[object, ...]] = []
         flex_rows: list[tuple[object, ...]] = []
         sql = "INSERT INTO stop_times VALUES (?,?,?,?,?,?,?,?,?)"
@@ -2152,12 +2314,18 @@ class StaticIndex:
         may exceed 24:00:00 and flow through the normal service-day
         handling. A row referencing a trip with no stop_times template is
         skipped, matching the loaders' no-referential-checks policy. A
-        real trip id that equals a synthetic one (a literal ``#<secs>``
-        suffix) fails the build: the two trips' calls would share one id.
-        Malformed rows (unparseable or missing times, non-positive headway)
-        raise, mirroring stop_times.
+        trip id the feed uses -- in trips.txt, or on fixed or Flex calls
+        trips.txt doesn't list -- that equals a synthetic one (a literal
+        ``#<secs>`` suffix) fails the build: the two trips' calls would
+        share one id. Malformed rows (unparseable or missing times,
+        non-positive headway) raise, mirroring stop_times. Repetitions are
+        made lazily, in start order (see :func:`_repetition_starts`), and
+        stored batch by batch: a span of any length is materialized in
+        full, holding no more than a batch at a time, and a build asked to
+        stop (``cancelled``) stops at the next batch.
         """
         spans = cls._parse_frequency_spans(reader)
+        cls._take_feed_trip_ids(conn)
         # The INSERT..SELECT and the template copy below must carry EVERY
         # descriptive trip/stop_time column, or repetitions would silently
         # drop wheelchair/bikes/direction and pickup/drop-off/timepoint/
@@ -2225,25 +2393,16 @@ class StaticIndex:
                 )
             conn.execute("DELETE FROM stop_times WHERE trip_id = ?", (trip_id,))
             conn.execute("DELETE FROM flex_stop_times WHERE trip_id = ?", (trip_id,))
-            starts: dict[int, tuple[int | None, int]] = {}
-            for start_secs, end_secs, headway_secs, exact_times in trip_spans:
-                rep_start = start_secs
-                while rep_start < end_secs:
-                    starts.setdefault(rep_start, (exact_times, headway_secs))
-                    rep_start += headway_secs
             _require_storable_repetitions(
-                trip_id, template, flex_template, starts, anchor
+                trip_id,
+                template,
+                flex_template,
+                _last_repetition_start(trip_spans),
+                anchor,
             )
-            for rep_start, (exact_times, headway_secs) in sorted(starts.items()):
+            for rep_start, exact_times, headway_secs in _repetition_starts(trip_spans):
                 synthetic_id = repetition_trip_id(trip_id, rep_start)
-                if conn.execute(
-                    "SELECT 1 FROM trips WHERE id = ? AND source_trip_id = id",
-                    (synthetic_id,),
-                ).fetchone():
-                    raise _RefusedError(
-                        f"trip {synthetic_id!r} has the id of a repetition of "
-                        f"frequency trip {trip_id!r} (starting at {rep_start}s)"
-                    )
+                cls._refuse_a_taken_id(conn, trip_id, rep_start, synthetic_id)
                 shift = rep_start - anchor
                 trip_rows.append(
                     (
@@ -2299,13 +2458,48 @@ class StaticIndex:
         cls._batched_insert(conn, trips_sql, trip_rows)
         cls._batched_insert(conn, stop_times_sql, stop_time_rows)
         cls._batched_insert(conn, _FLEX_INSERT_SQL, flex_rows)
+        conn.execute("DROP TABLE feed_trip_ids")
         if report is not None:
             report()
 
     @staticmethod
+    def _take_feed_trip_ids(conn: sqlite3.Connection) -> None:
+        """Note every trip id the feed itself uses, before any repetition.
+
+        trips.txt's, and those of calls trips.txt doesn't list (kept, as
+        every loader keeps them): a repetition's id must be none of them
+        (see :meth:`_refuse_a_taken_id`). Separate statements, not
+        executescript: that commits first, and the build must stay one
+        transaction (see build). Dropped once the repetitions are made.
+        """
+        conn.execute("CREATE TEMP TABLE feed_trip_ids (id TEXT PRIMARY KEY)")
+        conn.execute(
+            "INSERT INTO feed_trip_ids SELECT id FROM trips "
+            "UNION SELECT trip_id FROM stop_times "
+            "UNION SELECT trip_id FROM flex_stop_times"
+        )
+
+    @staticmethod
+    def _refuse_a_taken_id(
+        conn: sqlite3.Connection, trip_id: str, rep_start: int, synthetic_id: str
+    ) -> None:
+        """Refuse a repetition whose id the feed already uses for a trip.
+
+        The two trips' calls would share one id: merged into one run, or
+        crashing the build where both state one stop_sequence.
+        """
+        if conn.execute(
+            "SELECT 1 FROM feed_trip_ids WHERE id = ?", (synthetic_id,)
+        ).fetchone():
+            raise _RefusedError(
+                f"trip {synthetic_id!r} has the id of a repetition of "
+                f"frequency trip {trip_id!r} (starting at {rep_start}s)"
+            )
+
+    @staticmethod
     def _parse_frequency_spans(
         reader: csv.DictReader[str],
-    ) -> dict[str, list[tuple[int, int, int, int | None]]]:
+    ) -> dict[str, list[_FrequencySpan]]:
         """Parse frequencies rows into per-trip spans.
 
         Each span is (start, end, headway, exact_times): exact_times is 0
@@ -2314,7 +2508,7 @@ class StaticIndex:
         ``_load_all`` wrapping into FeedParseError) on rows missing a
         start/end time or carrying a non-positive headway.
         """
-        spans: dict[str, list[tuple[int, int, int, int | None]]] = {}
+        spans: dict[str, list[_FrequencySpan]] = {}
         for row in reader:
             trip_id = row["trip_id"]
             start_secs = parse_gtfs_time(row.get("start_time", ""))
@@ -2697,6 +2891,9 @@ class StaticIndex:
         resolve through the parent's own resolved value, so a boarding area
         under a platform under a station reads the station's. A parent id
         naming no stop, or a ``parent_station`` cycle, ends the chain there.
+        Every chain is resolved once, its answers kept for the stops below
+        (see :func:`_chain_tops`): linear in the stops, however long their
+        chains.
         """
         rows = self._query(
             "SELECT id, name, lat, lon, parent_station, location_type, "
@@ -2705,6 +2902,8 @@ class StaticIndex:
             "FROM stops ORDER BY name, id"
         )
         by_id = {row[0]: row for row in rows}
+        tops = _chain_tops(by_id)
+        boardings = _resolved_boardings(by_id)
         return [
             Stop(
                 id=row[0],
@@ -2715,14 +2914,11 @@ class StaticIndex:
                 location_type=_enum_or_none(StopLocationType, row[5]),
                 stop_code=row[6],
                 platform_code=row[7],
-                wheelchair_boarding=_enum_or_none(
-                    WheelchairAccess, _resolved_boarding(by_id, row)
-                ),
+                wheelchair_boarding=_enum_or_none(WheelchairAccess, boardings[row[0]]),
                 description=row[9],
                 url=row[10],
                 zone_id=row[11],
-                timezone=_ancestor(by_id, row, lambda _: True)[12]
-                or self.timezone_name,
+                timezone=by_id[tops[row[0]]][12] or self.timezone_name,
             )
             for row in rows
         ]
@@ -3459,43 +3655,66 @@ class StaticIndex:
                     pattern.added.sort()
             self._patterns.update(patterns)
 
-    def _next_service_day(self, service_id: str, day: date) -> date | None:
-        """Return the first day on or after ``day`` the service can run.
+    def _next_service_day(
+        self, service_id: str, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the first day on or after ``day`` the service runs; or before.
 
         The nearer of its calendar.txt weekdays within range (a week at
         most to look through) and its next ADDED date, skipping REMOVED
-        dates; None if neither is left.
+        dates; None if neither is left. ``backward``: the last day on or
+        before ``day``. Either way a gap between runs is jumped, never
+        walked day by day: the work is a week of weekdays plus one step
+        per REMOVED date the feed lists.
         """
         self._load_patterns([service_id])
         pattern = self._patterns[service_id]
         if pattern is None:
             return None
-        candidate = self._next_possible_day(pattern, day)
+        step = timedelta(days=-1 if backward else 1)
+        end = date.min if backward else date.max
+        candidate = self._next_possible_day(pattern, day, backward=backward)
         while candidate is not None and candidate in pattern.removed:
-            if candidate == date.max:
+            if candidate == end:
                 return None
-            candidate = self._next_possible_day(pattern, candidate + timedelta(days=1))
+            candidate = self._next_possible_day(
+                pattern, candidate + step, backward=backward
+            )
         return candidate
 
     @staticmethod
-    def _next_possible_day(pattern: _ServicePattern, day: date) -> date | None:
-        """Return the nearer of the next weekday in range and next ADDED date."""
+    def _next_possible_day(
+        pattern: _ServicePattern, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the nearer of the next weekday in range and next ADDED date.
+
+        ``backward``: the nearer of the previous ones, on or before ``day``.
+        """
         best: date | None = None
         if pattern.weekly is not None:
             weekdays, lo, hi = pattern.weekly
-            candidate = max(day, lo)
+            step = timedelta(days=-1 if backward else 1)
+            end = date.min if backward else date.max
+            candidate = min(day, hi) if backward else max(day, lo)
             for _ in range(7):
-                if candidate > hi:
+                if not lo <= candidate <= hi:
                     break
                 if weekdays[candidate.weekday()]:
                     best = candidate
                     break
-                if candidate == date.max:
+                if candidate == end:
                     break
-                candidate += timedelta(days=1)
-        index = bisect.bisect_left(pattern.added, day)
-        if index < len(pattern.added) and (best is None or pattern.added[index] < best):
-            best = pattern.added[index]
+                candidate += step
+        if backward:
+            index = bisect.bisect_right(pattern.added, day) - 1
+            if index >= 0 and (best is None or pattern.added[index] > best):
+                best = pattern.added[index]
+        else:
+            index = bisect.bisect_left(pattern.added, day)
+            if index < len(pattern.added) and (
+                best is None or pattern.added[index] < best
+            ):
+                best = pattern.added[index]
         return best
 
     def _first_day_reaching(self, at: datetime, secs: int) -> date | None:
@@ -4056,7 +4275,6 @@ class StaticIndex:
         today = self._service_day_of(now)
         first_dates = self._service_first_dates()
         last_dates = self._service_last_dates()
-        active_by_day: dict[date, set[str]] = {}
         current: dict[str, date] = {}
         for trip_id, service_id, repetition, start_secs, end_secs in trips:
             if start_secs is None or end_secs is None or repetition is not None:
@@ -4065,8 +4283,8 @@ class StaticIndex:
                 continue  # longer than a day: start_date required
             if end_secs < start_secs:
                 continue  # arriving before it departs: times that name no run
-            # Only the days its own service can run: a walk never crosses
-            # years of a calendar the trip has no part in.
+            # Only the days its own service runs: the search jumps between
+            # them (see _nearest_run), never across a gap day by day.
             lower, upper = first_dates.get(service_id), last_dates.get(service_id)
             if lower is None or upper is None:
                 continue
@@ -4074,7 +4292,6 @@ class StaticIndex:
                 _RunQuery(service_id, start_secs, end_secs, now),
                 lower,
                 min(upper, today),
-                active_by_day,
             )
             if day is not None:
                 current[trip_id] = day
@@ -4140,13 +4357,7 @@ class StaticIndex:
             spans.append((trip_id, service_id, repetition, start, end))
         return spans
 
-    def _nearest_run(
-        self,
-        query: _RunQuery,
-        lower: date,
-        upper: date,
-        active_by_day: dict[date, set[str]],
-    ) -> date | None:
+    def _nearest_run(self, query: _RunQuery, lower: date, upper: date) -> date | None:
         """Return the day of the run nearest ``query.now`` in [lower, upper].
 
         Under way is distance zero; otherwise the gap to a run's first
@@ -4155,16 +4366,25 @@ class StaticIndex:
         """
         service_id, start_secs, end_secs, now = query
 
-        def running(days: Iterable[date], most: int) -> list[date]:
+        def running(
+            first: date, last: date, most: int, *, backward: bool = False
+        ) -> list[date]:
+            """Up to ``most`` days in [first, last] the service runs on.
+
+            From ``first`` on, or from ``last`` back: jumping between the
+            service's own days (see :meth:`_next_service_day`), so a gap of
+            millennia between two runs costs nothing.
+            """
             found: list[date] = []
-            for day in days:
-                active = active_by_day.get(day)
-                if active is None:
-                    active = active_by_day[day] = self.active_service_ids(day)
-                if service_id in active:
-                    found.append(day)
-                    if len(found) == most:
-                        break
+            step = timedelta(days=-1 if backward else 1)
+            day = self._next_service_day(
+                service_id, last if backward else first, backward=backward
+            )
+            while day is not None and first <= day <= last and len(found) < most:
+                found.append(day)
+                if day == (first if backward else last):
+                    break  # the range's end; date.min or date.max too
+                day = self._next_service_day(service_id, day + step, backward=backward)
             return found
 
         if lower > upper:
@@ -4180,7 +4400,7 @@ class StaticIndex:
             last_started = upper if to_come is None else to_come - timedelta(days=1)
             # The latest started run is the nearest of those (later runs end
             # later).
-            started = running(_days(lower, last_started, backward=True), 1)
+            started = running(lower, last_started, 1, backward=True)
             latest = started[0] if started else None
             run = self._run_span(latest, start_secs, end_secs) if latest else None
             if latest is not None and run is not None and latest > lower:
@@ -4193,9 +4413,9 @@ class StaticIndex:
                     lower, before, end_secs, min(now, run[1])
                 )
                 if tie_from is not None:
-                    started += running(_days(tie_from, before, backward=True), 1)
+                    started += running(tie_from, before, 1, backward=True)
         # Two runs to come can tie too: two dates sharing one start.
-        coming = running(_days(to_come, upper), 2) if to_come is not None else []
+        coming = running(to_come, upper, 2) if to_come is not None else []
         distances: list[tuple[timedelta, date]] = []
         for day in started:
             if (span := self._run_span(day, start_secs, end_secs)) is not None:
