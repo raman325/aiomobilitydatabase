@@ -1819,10 +1819,13 @@ def _message_with_text(raw: bytes) -> gtfs_realtime_pb2.FeedMessage:
 @given(raw=st.binary(min_size=1, max_size=8))
 def test_translated_text_is_the_text_its_octets_spell_or_none(raw: bytes) -> None:
     """A translation whose octets aren't UTF-8 is no text: the bytes' repr
-    ("b'\\x80'") was returned as a stop's name and an alert's header."""
+    ("b'\\x80'") was returned as a stop's name and an alert's header.
+    Blank text (whitespace only) is no text either."""
     try:
         expected: str | None = raw.decode("utf-8")
     except UnicodeDecodeError:
+        expected = None
+    if expected is not None and not expected.strip():
         expected = None
     message = _message_with_text(raw)
     assert stops_from_message(message)["S1"].name == expected

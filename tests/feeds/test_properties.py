@@ -1215,9 +1215,12 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        "stop_id": stop_id,
+        # A blank id or plate (whitespace only) is none.
+        "stop_id": stop_id if stop_id and stop_id.strip() else None,
         "current_stop_sequence": stop_sequence,
-        "license_plate": license_plate,
+        "license_plate": (
+            license_plate if license_plate and license_plate.strip() else None
+        ),
     }
 
 
@@ -1287,6 +1290,8 @@ def _maybe_fill_trip_update_entity(
             stu.arrival.time = data.draw(st.integers(0, 2_000_000_000))
         if data.draw(st.booleans()):
             stu.departure.delay = data.draw(st.integers(-3600, 3600))
+    # A blank trip_id (whitespace only) is the absent one, "".
+    trip_id = trip_id if trip_id.strip() else ""
     key = (trip_id, start_date, start_secs)
     descriptor = gtfs_realtime_pb2.TripDescriptor
     by_relationship = {
@@ -1312,7 +1317,7 @@ def _maybe_fill_alert_entity(
     entity: gtfs_realtime_pb2.FeedEntity, data: st.DataObject
 ) -> list[str]:
     """Fill an alert entity; return the EXACT trip_ids the parsed alert
-    must carry (sorted, deduplicated, empty trip ids excluded)."""
+    must carry (sorted, deduplicated, blank trip ids excluded)."""
     # Force the alert submessage to exist even when every draw below
     # declines, so the entity ALWAYS surfaces and the expected list zips
     # 1:1 with the parsed alerts.
@@ -1328,7 +1333,7 @@ def _maybe_fill_alert_entity(
         informed_trip = entity.alert.informed_entity.add()
         trip_id = data.draw(st.text(max_size=6))
         informed_trip.trip.trip_id = trip_id
-        if trip_id:
+        if trip_id.strip():  # a blank one is none: the selector names no run
             trip_ids.add(trip_id)
     if data.draw(st.booleans()):
         entity.alert.cause = data.draw(
