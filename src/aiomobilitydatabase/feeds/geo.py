@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import itertools
 import math
 from collections import defaultdict
@@ -850,7 +851,7 @@ def _swept_pairs(
 ) -> Iterator[tuple[int, int]]:
     """Yield the pairs of ``members`` meeting at a point ``accept`` takes.
 
-    Swept by box, as _holes_overlap: sorted by left side, each edge is
+    Swept by box: sorted by left side, each edge is
     compared with those not yet ended to its left. Edges that meet share a
     point, so their boxes overlap. O(m log m) plus the comparisons, at most
     one per pair: near-linear for long thin edges side by side (a fine
@@ -1062,50 +1063,6 @@ def _candidate_pairs(edges: list[_Edge]) -> Iterator[tuple[int, int]]:
         )
 
 
-def _position(p: _IntPoint, ring: Sequence[_IntPoint]) -> int:
-    """Return 1 if ``p`` is inside ``ring`` (closed), 0 on it, -1 outside."""
-    return _positions([p], ring)[0]
-
-
-def _positions(points: Sequence[_IntPoint], ring: Sequence[_IntPoint]) -> list[int]:
-    """Place each point against ``ring`` (closed): 1 inside, 0 on it, -1 out.
-
-    One pass over the ring for all the points: each edge visits only the
-    points whose y lies in its own y-range (found by bisection), toggling
-    their parity where a ray to +x crosses it.
-    """
-    order = sorted(range(len(points)), key=lambda k: points[k][1])
-    ys = [points[k][1] for k in order]
-    inside = [False] * len(points)
-    on = [False] * len(points)
-    for a, b in itertools.pairwise(ring):
-        low, high = min(a[1], b[1]), max(a[1], b[1])
-        for k in order[bisect.bisect_left(ys, low) : bisect.bisect_right(ys, high)]:
-            p = points[k]
-            orientation = _orientation(a, b, p)
-            if orientation == 0 and _within_box(p, a, b):
-                on[k] = True
-            elif (a[1] > p[1]) != (b[1] > p[1]) and (orientation > 0) == (b[1] > a[1]):
-                inside[k] = not inside[k]
-    return [0 if on[k] else 1 if inside[k] else -1 for k in range(len(points))]
-
-
-def _arc_points(ring: Sequence[_IntPoint], shared: set[_IntPoint]) -> list[_IntPoint]:
-    """Return one point on each arc ``ring`` splits into at ``shared`` points.
-
-    The midpoint of the edge leaving each shared vertex (of the first edge
-    if none is shared) -- exact, every coordinate being even. With no edge
-    touching the other ring except at shared vertices, an edge's interior,
-    and so each arc, lies wholly on one side of it: these points place the
-    whole ring.
-    """
-    starts = [i for i, point in enumerate(ring[:-1]) if point in shared] or [0]
-    return [
-        ((ring[i][0] + ring[i + 1][0]) // 2, (ring[i][1] + ring[i + 1][1]) // 2)
-        for i in starts
-    ]
-
-
 def _box(ring: Sequence[_IntPoint]) -> tuple[int, int, int, int]:
     return (
         min(p[0] for p in ring),
@@ -1115,50 +1072,181 @@ def _box(ring: Sequence[_IntPoint]) -> tuple[int, int, int, int]:
     )
 
 
-def _holes_overlap(holes: list[list[_IntPoint]]) -> bool:
-    """Return whether any two holes overlap (rings meeting only at vertices).
+class _SweepEdge(NamedTuple):
+    """A ring's edge that isn't horizontal, its ends ordered by y."""
 
-    Two such holes overlap exactly when a point of one, on an arc between
-    vertices it shares with another hole, lies inside the other: each arc
-    lies wholly on one side of every other ring (see :func:`_arc_points`;
-    split at every vertex shared with any hole, each arc is within one
-    split at the vertices shared with any one). Only holes whose boxes
-    overlap are paired, by a sweep; each pair hands each hole the other's
-    points inside its box (a bisection by x), and each hole then places
-    all the points it was handed in one pass over its edges
-    (:func:`_positions`). So a hole is read once, not once per hole near
-    it: many small holes in a detailed hole's box cost its edges once.
+    low: _IntPoint
+    high: _IntPoint
+    weight: int  # what crossing it adds to the weighted winding number
+    key: int  # its index in the sweep's winding tables
+
+
+def _left_of(e: _SweepEdge, f: _SweepEdge) -> bool:
+    """Return whether ``e`` lies left of ``f`` along the sweep line.
+
+    Both are active at a common height, and no two edges cross (the sweep
+    runs once the rings are known not to), so their order is the same at
+    every height both span: read at the later of their lower ends, which
+    lies in the other's span. The later lower end, if not shared, is not
+    on the other edge either (they would touch), so its side decides;
+    sharing it, the upper ends part (they would overlap otherwise).
     """
-    boxes = [_box(hole) for hole in holes]
-    rings_at: defaultdict[_IntPoint, int] = defaultdict(int)
-    for hole in holes:
-        for point in set(hole):
-            rings_at[point] += 1
-    shared = {point for point, count in rings_at.items() if count > 1}
-    points = [sorted(_arc_points(hole, shared)) for hole in holes]
-    xs = [[point[0] for point in found] for found in points]
-    handed: defaultdict[int, list[_IntPoint]] = defaultdict(list)
+    if e.low[1] >= f.low[1]:
+        side = _orientation(f.low, f.high, e.low) or _orientation(f.low, f.high, e.high)
+        return side > 0
+    return _orientation(e.low, e.high, f.low) < 0
 
-    def hand(source: int, target: int) -> None:
-        """Hand ``target`` the points of ``source`` inside its box."""
-        x0, y0, x1, y1 = boxes[target]
-        low = bisect.bisect_left(xs[source], x0)
-        high = bisect.bisect_right(xs[source], x1)
-        handed[target].extend(
-            point for point in points[source][low:high] if y0 <= point[1] <= y1
-        )
 
-    active: list[int] = []
-    for h in sorted(range(len(holes)), key=lambda k: boxes[k][0]):
-        active = [g for g in active if boxes[g][2] >= boxes[h][0]]
-        for g in active:
-            if boxes[g][3] < boxes[h][1] or boxes[h][3] < boxes[g][1]:
+def _sweep_order(e: _SweepEdge, f: _SweepEdge) -> int:
+    """Order two edges starting at one height, as :func:`_left_of` does."""
+    return -1 if _left_of(e, f) else 1
+
+
+def _right_of(point: _IntPoint) -> Callable[[_SweepEdge], bool]:
+    """Return a test of whether an edge passes right of ``point``."""
+    return lambda edge: _orientation(edge.low, edge.high, point) > 0
+
+
+_BLOCK = 256
+
+
+class _SweepLine:
+    """The edges a horizontal line crosses, left to right.
+
+    Held in blocks of at most ``2 * _BLOCK``, found by bisection over the
+    blocks' last edges, then within one block: a search costs O(log n)
+    comparisons, and an insertion or removal moves at most a block.
+    """
+
+    def __init__(self) -> None:
+        self._blocks: list[list[_SweepEdge]] = []
+
+    def _first(self, right: Callable[[_SweepEdge], bool]) -> tuple[int, int]:
+        """Return where the first edge ``right`` holds for is (monotone)."""
+        blocks = self._blocks
+        low, high = 0, len(blocks)
+        while low < high:
+            middle = (low + high) // 2
+            if right(blocks[middle][-1]):
+                high = middle
+            else:
+                low = middle + 1
+        if low == len(blocks):
+            return low, 0
+        block = blocks[low]
+        first, last = 0, len(block) - 1
+        while first < last:
+            middle = (first + last) // 2
+            if right(block[middle]):
+                last = middle
+            else:
+                first = middle + 1
+        return low, first
+
+    def _previous(self, block: int, index: int) -> _SweepEdge | None:
+        """Return the edge before a position, if any."""
+        if index:
+            return self._blocks[block][index - 1]
+        return self._blocks[block - 1][-1] if block else None
+
+    def before(self, right: Callable[[_SweepEdge], bool]) -> _SweepEdge | None:
+        """Return the last edge ``right`` doesn't hold for, if any."""
+        return self._previous(*self._first(right))
+
+    def insert(self, edge: _SweepEdge) -> _SweepEdge | None:
+        """Insert ``edge`` in its place; return the edge left of it, if any."""
+        blocks = self._blocks
+        block, index = self._first(lambda other: _left_of(edge, other))
+        left = self._previous(block, index)
+        if block == len(blocks):  # rightmost: at the end of the last block
+            if not blocks:
+                blocks.append([])
+            block = len(blocks) - 1
+            index = len(blocks[block])
+        blocks[block].insert(index, edge)
+        if len(blocks[block]) > 2 * _BLOCK:
+            whole = blocks[block]
+            blocks[block : block + 1] = [whole[:_BLOCK], whole[_BLOCK:]]
+        return left
+
+    def remove(self, edge: _SweepEdge) -> None:
+        """Remove ``edge``, which is on the line."""
+        block, index = self._first(lambda other: not _left_of(other, edge))
+        del self._blocks[block][index]
+        if not self._blocks[block]:
+            del self._blocks[block]
+
+
+def _ring_orientation(ring: Sequence[_IntPoint]) -> int:
+    """Return 1 for a closed simple ring wound anticlockwise, -1 clockwise."""
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in itertools.pairwise(ring))
+    return 1 if area > 0 else -1
+
+
+def _holes_misplaced(rings: list[list[_IntPoint]]) -> bool:
+    """Return whether a hole lies outside the exterior or inside another hole.
+
+    For rings that meet only at vertices both have. Each ring is weighted
+    so that the weighted winding number about a point (the rings about it,
+    each counted with its weight) is 1 inside the exterior, less 1 for
+    each hole it is inside: the polygon's interior is exactly where it is
+    1. A hole is in place exactly when, beside every one of its edges, on
+    the side away from its own inside, the number is 1: inside the
+    exterior and no other hole. (No ring touches an edge between its ends,
+    so that side is in one region of the other rings, and the hole's own
+    weight there is 0.)
+
+    One sweep upward finds the number beside every edge. The rings don't
+    cross, so the edges a horizontal line meets keep their order as it
+    moves; the number just left of an edge is the number just right of
+    the edge before it (0 with none), and crossing an edge rightward takes
+    its weight off. A horizontal edge reads the number just above its
+    middle from the edge before that point. O(n log n) for n edges: each
+    edge is placed among the others once, by bisection.
+    """
+    starts: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
+    ends: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
+    # A horizontal hole edge: its middle, and whether its hole is above it.
+    flats: defaultdict[int, list[tuple[_IntPoint, bool]]] = defaultdict(list)
+    # A hole's other edge, and whether its side away from the hole is -x.
+    beside: list[tuple[_SweepEdge, bool]] = []
+    count = 0  # edges keyed so far
+    for r, ring in enumerate(rings):
+        anticlockwise = _ring_orientation(ring) > 0  # inside left of each edge
+        weight = (1 if anticlockwise else -1) * (1 if r == 0 else -1)
+        for a, b in itertools.pairwise(ring):
+            if a[1] == b[1]:
+                if r:  # the left of an edge heading +x is above it
+                    middle = ((a[0] + b[0]) // 2, a[1])
+                    flats[a[1]].append((middle, (b[0] > a[0]) == anticlockwise))
                 continue
-            hand(h, g)
-            hand(g, h)
-        active.append(h)
+            up = b[1] > a[1]
+            low, high = (a, b) if up else (b, a)
+            edge = _SweepEdge(low, high, weight if up else -weight, count)
+            count += 1
+            starts[low[1]].append(edge)
+            ends[high[1]].append(edge)
+            if r:  # away from the hole is left exactly when its inside is
+                # right; the left of an edge heading up is -x
+                beside.append((edge, anticlockwise != up))
+    left_number = [0] * count  # the number just -x of each edge
+    line = _SweepLine()
+    for y in sorted(starts.keys() | ends.keys() | flats.keys()):
+        for edge in ends.get(y, ()):
+            line.remove(edge)
+        for edge in sorted(starts.get(y, ()), key=functools.cmp_to_key(_sweep_order)):
+            before = line.insert(edge)
+            if before is not None:
+                left_number[edge.key] = left_number[before.key] - before.weight
+        for middle, hole_above in flats.get(y, ()):
+            # No edge passes through the middle of another: it is off them.
+            before = line.before(_right_of(middle))
+            above = 0 if before is None else left_number[before.key] - before.weight
+            if above + hole_above != 1:  # less the hole's own -1 above
+                return True
     return any(
-        1 in _positions(found, holes[target]) for target, found in handed.items()
+        (left_number[edge.key] if minus_x else left_number[edge.key] - edge.weight) != 1
+        for edge, minus_x in beside
     )
 
 
@@ -1238,9 +1326,4 @@ def polygon_is_valid(rings: Sequence[Sequence[Point]]) -> bool:
             ok = not _touch(a, b, c, d)
         if not ok:
             return False
-    exterior, holes = cleaned[0], cleaned[1:]
-    corners = set(exterior)
-    arcs = [p for hole in holes for p in _arc_points(hole, corners)]
-    if any(position != 1 for position in _positions(arcs, exterior)):
-        return False
-    return not _holes_overlap(holes) and not _interior_disconnected(cleaned)
+    return not _holes_misplaced(cleaned) and not _interior_disconnected(cleaned)
