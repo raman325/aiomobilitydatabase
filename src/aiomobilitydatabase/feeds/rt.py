@@ -13,7 +13,7 @@ from typing import Any
 import aiohttp
 from google.transit import gtfs_realtime_pb2
 
-from .._geo import _place
+from .._geo import _place, _position
 from ._freshness import Response, Validators, header_fields, request_fields
 from ._freshness import hops as _hops
 from ._language import is_preferred_language
@@ -540,13 +540,19 @@ def _stop_from_rt(stop: Any) -> Stop:
     has no location_type, so it is a stop -- GTFS's reading of an empty
     one. Its own cells only: parent-station inheritance needs the static
     stops, and the handle applies it. Its TranslatedString fields read as
-    every alert text does (:func:`_first_translation`).
+    every alert text does (:func:`_first_translation`). Its coordinates
+    are read as every point is (``_geo._position``): a pair that is
+    no place, or half a pair, is no position, both None.
     """
+    latitude, longitude = _position(
+        stop.stop_lat if stop.HasField("stop_lat") else None,
+        stop.stop_lon if stop.HasField("stop_lon") else None,
+    ) or (None, None)
     return Stop(
         id=stop.stop_id,
         name=_first_translation(stop.stop_name),
-        latitude=stop.stop_lat if stop.HasField("stop_lat") else None,
-        longitude=stop.stop_lon if stop.HasField("stop_lon") else None,
+        latitude=latitude,
+        longitude=longitude,
         parent_station=plain_text(stop.parent_station),
         location_type=StopLocationType.STOP,
         stop_code=_first_translation(stop.stop_code),

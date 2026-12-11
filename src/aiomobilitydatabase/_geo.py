@@ -155,6 +155,23 @@ def _place(latitude: float, longitude: float) -> tuple[float, float] | None:
     return latitude, _wrapped_longitude(longitude)
 
 
+def _position(
+    latitude: float | None, longitude: float | None
+) -> tuple[float, float] | None:
+    """Return a published position as given, or None when it is none.
+
+    Each source's coordinate pair is read through this, so a model never
+    holds a position that :func:`_place` says is no place. None when a
+    coordinate is missing (half a position is no position) or the pair is
+    no place: a coordinate that isn't finite, a latitude past a pole.
+    Otherwise the pair as published, not wrapped: a longitude far past 180
+    is still the meridian it names wherever it is measured.
+    """
+    if latitude is None or longitude is None or _place(latitude, longitude) is None:
+        return None
+    return latitude, longitude
+
+
 def great_circle_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in meters.
 
