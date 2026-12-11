@@ -1562,6 +1562,24 @@ def test_radius_zero_on_a_convex_polygon_is_the_half_plane_test(
     )
 
 
+@pytest.mark.parametrize(
+    "polygon",
+    [
+        # A repeated vertex at the centre: an edge of no length, no error.
+        FlexPolygon(((0.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)), ()),
+        FlexPolygon(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)), ()),
+        FlexPolygon(
+            ((-50.0, 120.0), (-49.0, 120.0), (-50.0, 121.0), (-50.0, 120.0)), ()
+        ),
+    ],
+)
+def test_an_infinite_radius_overlaps_every_polygon(polygon: FlexPolygon) -> None:
+    """A circle of infinite radius holds the whole globe, so it overlaps
+    every polygon -- answered, not an OverflowError from measuring an edge
+    against an infinite reach."""
+    assert polygon_overlaps_circle(polygon, Circle(0.0, 0.0, math.inf))
+
+
 @given(
     lat0=_LATS, lon0=_LONS, point=st.tuples(st.floats(-190, 190), st.floats(-190, 190))
 )

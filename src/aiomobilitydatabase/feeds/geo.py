@@ -522,12 +522,15 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     :func:`_place`): far past 180, its meridian, wrapped exactly. A zone
     whose values describe no circle (a centre that is no place, a radius
     NaN or negative) overlaps nothing, as it holds no point (see
-    :func:`in_circle`).
+    :func:`in_circle`); one of infinite radius holds the whole globe, and
+    overlaps every polygon.
     """
     placed = _centre(zone)
     if placed is None:
         return False
     radius = zone.radius_m
+    if radius == math.inf:
+        return True  # no reach to measure an edge against
     # Far past 180, the shift and the plane's differences would round away
     # the meridian the centre names.
     centre_lat, centre = placed
