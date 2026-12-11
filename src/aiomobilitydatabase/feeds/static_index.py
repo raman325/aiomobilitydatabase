@@ -1381,6 +1381,44 @@ class _Repetitions(NamedTuple):
             default=None,
         )
 
+    def slot_end(self, start: int) -> int:
+        """Return where the starts naming the repetition at ``start`` end.
+
+        A realtime start names an exact_times=0 repetition anywhere in its
+        headway slot -- from its start for one headway, never past the
+        trip's next repetition (see :meth:`StaticIndex.slot_runs`) -- and
+        any other repetition only at its own start. Excluded.
+        """
+        row = self.row_of(start)
+        assert row is not None
+        if row.exact_times != 0:
+            return start + 1
+        following = self.earliest_from(start + 1)
+        end = start + row.headway
+        return end if following is None else min(end, following)
+
+    def named_by(self, starts: Sequence[int]) -> Iterator[int]:
+        """Yield each repetition one of ``starts`` (ascending) names, ascending.
+
+        Searched, never walked: each step finds the next listed start by
+        bisection and either names the repetition whose slot holds it
+        (:meth:`slot_end`) or moves on to the next repetition, so the work
+        is O(log S) per repetition visited, however many starts lie
+        between.
+        """
+        n = 0
+        while n < len(starts):
+            secs = starts[n]
+            start = self.latest_by(secs)
+            if start is not None and secs < (end := self.slot_end(start)):
+                yield start
+                n = bisect.bisect_left(starts, end, n)
+                continue
+            following = self.earliest_from(secs + 1)
+            if following is None:
+                return
+            n = bisect.bisect_left(starts, following, n)
+
 
 # The most digits a stored start can have: SQLite's largest integer has 19.
 _START_DIGITS = 19
@@ -1761,11 +1799,14 @@ class SlotRun(NamedTuple):
 
     ``run`` is the trip at the run's own start: its slot repetition's calls
     moved there, under the run's own synthetic id. ``slot_start`` is that
-    repetition's start, the scheduled run it stands in for.
+    repetition's start, the scheduled run it stands in for, and
+    ``slot_end`` where the starts naming it end (excluded; see
+    :meth:`_Repetitions.slot_end`).
     """
 
     slot_start: int
     run: TripInstanceCalls
+    slot_end: int
 
 
 class FrequencyTemplate(NamedTuple):
@@ -3603,24 +3644,30 @@ class StaticIndex:
         nothing here.
         """
         keys = [key for key in keys if key[1] is not None and key[2] is not None]
-        slots = self.slot_starts(
-            (source, secs) for source, _day, secs in keys if secs is not None
-        )
-        taken: dict[K, tuple[int, str, date]] = {}
+        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        taken: dict[K, tuple[int, int, str, date]] = {}
         for key in keys:
             source, day, secs = key
             assert day is not None and secs is not None
-            start = slots.get((source, secs))
-            if start is not None:
-                taken[key] = (start, repetition_trip_id(source, start), day)
+            repetitions = trips.get(source)
+            # The slot holding a start is the latest repetition's at or
+            # before it: the next repetition starts after it.
+            start = None if repetitions is None else repetitions.latest_by(secs)
+            if repetitions is None or start is None:
+                continue
+            row = repetitions.row_of(start)
+            assert row is not None
+            # Exact times: a run of its own, no slot.
+            if row.exact_times == 0 and secs < (end := repetitions.slot_end(start)):
+                taken[key] = (start, end, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
             for run in self.instance_trip_calls(
-                {(trip_id, day) for _start, trip_id, day in taken.values()}
+                {(trip_id, day) for _start, _end, trip_id, day in taken.values()}
             )
         }
         found: dict[K, SlotRun] = {}
-        for key, (start, trip_id, day) in taken.items():
+        for key, (start, end, trip_id, day) in taken.items():
             source, _day, secs = key
             assert secs is not None
             run = runs.get((trip_id, day))
@@ -3642,33 +3689,8 @@ class StaticIndex:
                         for call in run.calls
                     ],
                 ),
+                end,
             )
-        return found
-
-    def slot_starts(
-        self, starts: Iterable[tuple[str, int]]
-    ) -> dict[tuple[str, int], int]:
-        """Return the headway slot holding each (trip id, start), where one does.
-
-        The slot of an exact_times=0 trip's start is the latest repetition
-        at or before it (the next one starts after it), for one headway:
-        the start of the repetition a realtime run at that start takes the
-        place of (see :meth:`slot_runs`). A start of any other trip, or in
-        no such slot, has none.
-        """
-        pairs = set(starts)
-        trips = self._frequency_trips_of(source for source, _secs in pairs)
-        found: dict[tuple[str, int], int] = {}
-        for source, secs in pairs:
-            repetitions = trips.get(source)
-            start = None if repetitions is None else repetitions.latest_by(secs)
-            if repetitions is None or start is None:
-                continue
-            row = repetitions.row_of(start)
-            assert row is not None
-            # Exact times: a run of its own, no slot.
-            if row.exact_times == 0 and secs < start + row.headway:
-                found[source, secs] = start
         return found
 
     def instance_trip_calls(

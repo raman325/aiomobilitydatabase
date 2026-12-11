@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import copy
 import hashlib
 import heapq
@@ -1562,8 +1563,8 @@ def _modified_calls(
 
 def _detour_selection(
     modifications: Sequence[TripModifications],
-    frequency: Collection[str],
-    wanted: Collection[str],
+    frequency: Mapping[str, FrequencyTemplate],
+    wanted: frozenset[str],
 ) -> tuple[
     set[tuple[str, date]],
     dict[tuple[str, date], list[Modification]],
@@ -1572,91 +1573,78 @@ def _detour_selection(
     """Return what detours select of the ``wanted`` trips, as built.
 
     The (trip id, day) runs named one by one: a plain trip on each day an
-    entity names, a repetition of a ``frequency`` trip an entity names by
-    start. Then, per frequency trip and day, the modifications selecting
-    every repetition (those of the entities with no start_times, in entity
-    order, as :func:`_applicable` reads them), and the starts entities
-    list.
+    entity names, a repetition of a ``frequency`` trip one of an entity's
+    start_times names (:meth:`_Repetitions.named_by`). Then, per frequency
+    trip and day, the modifications selecting every repetition (those of
+    the entities with no start_times, in entity order, as
+    :func:`_applicable` reads them), and the starts of the repetitions
+    named. An entity's start_times are searched per repetition, never
+    walked per trip: the work is the message's size plus O(log S) per
+    repetition visited, however many trips share the starts.
     """
     named: set[tuple[str, date]] = set()
     every: dict[tuple[str, date], list[Modification]] = {}
     listed: dict[tuple[str, date], set[int]] = {}
     for entity in modifications:
-        for source in sorted(set(entity.trip_ids) & set(wanted)):
-            for service_date in sorted(set(entity.service_dates)):
-                if source not in frequency:
+        starts = entity.start_secs
+        for source in sorted(entity.trip_ids & wanted):
+            template = frequency.get(source)
+            runs = (
+                []
+                if template is None or starts is None
+                else list(template.repetitions.named_by(starts))
+            )
+            for service_date in sorted(entity.service_dates):
+                if template is None:
                     named.add((source, service_date))
-                elif entity.start_secs is None:
+                elif starts is None:
                     every.setdefault((source, service_date), []).extend(
                         entity.modifications
                     )
-                else:
-                    listed.setdefault((source, service_date), set()).update(
-                        entity.start_secs
-                    )
+                elif runs:
+                    listed.setdefault((source, service_date), set()).update(runs)
                     named.update(
                         (repetition_trip_id(source, start), service_date)
-                        for start in entity.start_secs
+                        for start in runs
                     )
     return named, every, listed
-
-
-def _slotted(
-    entities: Sequence[TripModifications], slots: Mapping[tuple[str, int], int]
-) -> list[TripModifications]:
-    """Return ``entities`` with each start they list read by the slot rule.
-
-    An exact_times=0 trip's start "may be arbitrary": as for a TripUpdate,
-    a cancellation or a vehicle, a detour's start_times name the run in
-    the headway slot holding them (``slots``, see
-    :meth:`StaticIndex.slot_starts`), so each becomes that slot's start.
-    An entity whose trips read a start differently is split into one per
-    trip, in its place: a run's modifications keep their entity order.
-    """
-    found: list[TripModifications] = []
-    for entity in entities:
-        starts = entity.start_secs
-        trips = dict.fromkeys(entity.trip_ids)
-        if starts is None or not any(
-            (trip, secs) in slots for trip in trips for secs in starts
-        ):
-            found.append(entity)
-            continue
-        found.extend(
-            replace(
-                entity,
-                trip_ids=[trip],
-                start_secs=frozenset(slots.get((trip, secs), secs) for secs in starts),
-            )
-            for trip in trips
-        )
-    return found
 
 
 def _applicable(
     entities: Sequence[TripModifications],
     source_trip_id: str,
     service_date: date,
-    start_secs: int | None,
+    slot: tuple[int, int] | None,
 ) -> list[Modification]:
     """Return the modifications of every entity selecting one run.
 
     An entity selects a run of a trip it names on one of its service dates
     ("A trip_id will only be modified if it runs on a given service date",
     which the caller's run does), and of those listing ``start_times``
-    only the run whose own start -- "the start times in the real-time trip
-    descriptor": a repetition's, a headway-based run's, a plain trip's
-    first departure -- is listed. An exact_times=0 run's start is its
-    slot's, as the entities' starts are (see :func:`_slotted`).
+    only the run one of them names -- "the start times in the real-time
+    trip descriptor". ``slot`` is the starts naming the run, ``[lo, hi)``
+    (None: none): a plain trip's first departure, an exact-times
+    repetition's start, and for an exact_times=0 one, as for any
+    descriptor, its headway slot (:meth:`_Repetitions.slot_end`). Each
+    entity's starts are searched, never walked: O(log S) per run.
     """
     return [
         modification
         for entity in entities
         if source_trip_id in entity.trip_ids
         and service_date in entity.service_dates
-        and (entity.start_secs is None or start_secs in entity.start_secs)
+        and (
+            entity.start_secs is None
+            or (slot is not None and _names(entity.start_secs, *slot))
+        )
         for modification in entity.modifications
     ]
+
+
+def _names(starts: Sequence[int], lo: int, hi: int) -> bool:
+    """Whether one of ``starts`` (ascending) lies in ``[lo, hi)``."""
+    n = bisect.bisect_left(starts, lo)
+    return n < len(starts) and starts[n] < hi
 
 
 def _run_reaches(
@@ -4852,7 +4840,7 @@ class TransitFeedHandle:
         schedule, and replaces nothing. A run of an exact_times=0 trip, at
         whatever start, stands in for the repetition whose headway slot
         holds it (see :meth:`StaticIndex.slot_runs`), and the start_times
-        of ``modifications`` name runs the same way (:func:`_slotted`). A
+        of ``modifications`` name runs the same way (:func:`_applicable`). A
         run the detours of
         ``modifications`` select is rebuilt (see :meth:`_detoured_runs`;
         ``rt_stops`` define any stop only realtime does, and only runs that
@@ -4866,18 +4854,6 @@ class TransitFeedHandle:
         ``vp_messages``, indexed by the run each claims. Caller holds the
         reader guard.
         """
-        modifications = _slotted(
-            modifications,
-            await self._index_read(
-                self._index.slot_starts,
-                {
-                    (trip, secs)
-                    for entity in modifications
-                    for trip in entity.trip_ids
-                    for secs in entity.start_secs or ()
-                },
-            ),
-        )
         descriptor = gtfs_realtime_pb2.TripDescriptor
         removals = (descriptor.CANCELED, descriptor.DELETED)
         # Not in the schedule (a DUPLICATED copy's original is found below):
@@ -5025,7 +5001,10 @@ class TransitFeedHandle:
             """Return the run as the detours selecting it rebuild it, if any do."""
             run = slot.run
             applicable = _applicable(
-                modifications, run.source_trip_id, run.service_date, slot.slot_start
+                modifications,
+                run.source_trip_id,
+                run.service_date,
+                (slot.slot_start, slot.slot_end),
             )
             calls = (
                 _modified_calls(run, applicable, realtime_stops, stops_by_id)
@@ -6322,7 +6301,7 @@ class TransitFeedHandle:
         frequency = await self._index_read(self._index.frequency_templates, source_ids)
         plain_starts = await self._index_read(self._index.plain_trip_starts, source_ids)
         named, every, listed = _detour_selection(
-            modifications, frequency, set(source_ids)
+            modifications, frequency, frozenset(source_ids)
         )
         # A repetition TripUpdates address carries its predictions onto its
         # rebuild: built here too.
@@ -6345,13 +6324,23 @@ class TransitFeedHandle:
         ):
             source = instance.source_trip_id
             key = _run_key((source, instance.start_secs), instance.service_date)
+            start = (
+                instance.start_secs
+                if instance.start_secs is not None
+                else plain_starts.get(source)
+            )
             applicable = _applicable(
                 modifications,
                 source,
                 instance.service_date,
-                instance.start_secs
-                if instance.start_secs is not None
-                else plain_starts.get(source),
+                None
+                if start is None
+                else (
+                    start,
+                    frequency[source].repetitions.slot_end(start)
+                    if instance.start_secs is not None
+                    else start + 1,
+                ),
             )
             if not applicable or key in removed:
                 continue

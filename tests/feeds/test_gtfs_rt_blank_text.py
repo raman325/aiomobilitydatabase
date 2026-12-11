@@ -109,8 +109,8 @@ def test_blank_modification_ids_are_absent() -> None:
     blank_end = modifications.modifications.add()
     blank_end.end_stop_selector.stop_id = "  "  # an empty end: no span
     [found] = trip_modifications_from_message(message)
-    assert found.trip_ids == ["T1"]
-    assert found.start_secs == frozenset()
+    assert found.trip_ids == {"T1"}
+    assert found.start_secs == ()
     [modification] = found.modifications
     assert modification.start_stop_id is None
     assert modification.end_stop_id is None
@@ -122,13 +122,13 @@ def test_blank_modification_ids_are_absent() -> None:
     [
         ([], None),
         (["  "], None),
-        (["  ", "08:00:00"], frozenset({28_800})),
-        (["  ", "8:00"], frozenset()),
-        (["08:00:00", "8:00"], frozenset({28_800})),
+        (["  ", "08:00:00"], (28_800,)),
+        (["  ", "8:00"], ()),
+        (["08:00:00", "8:00"], (28_800,)),
     ],
 )
 def test_a_modifications_blank_start_is_none_and_an_unreadable_one_no_run(
-    start_times: list[str], expected: frozenset[int] | None
+    start_times: list[str], expected: tuple[int, ...] | None
 ) -> None:
     """A blank start_times entry is no entry, so a list of only blanks
     restricts to no start (every run). An entry that can't be read names no

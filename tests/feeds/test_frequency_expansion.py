@@ -711,7 +711,7 @@ def _slot_runs(
                             for call in calls[0].calls
                         ],
                     )
-                    found[key] = SlotRun(run.start, moved)
+                    found[key] = SlotRun(run.start, moved, end)
                 break
     return found
 

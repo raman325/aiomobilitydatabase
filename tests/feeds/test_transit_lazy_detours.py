@@ -11,6 +11,7 @@ billion times checks that no query pays for every repetition.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -31,7 +32,7 @@ from aiomobilitydatabase.feeds.models import (
 from aiomobilitydatabase.feeds.rt import TripUpdateEntry
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
-from tests.feeds.repetitions import concrete_trip_ids
+from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
 from tests.feeds.test_time_window_properties import _run
@@ -221,6 +222,7 @@ def _up_front(handle: TransitFeedHandle) -> None:
         source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
         concrete = concrete_trip_ids(index, source_ids)
         plain_starts = index.plain_trip_starts(source_ids)
+        slots = start_slots(index, source_ids)
         runs = {
             (trip_id, service_date)
             for mod in modifications
@@ -238,9 +240,7 @@ def _up_front(handle: TransitFeedHandle) -> None:
                 modifications,
                 source,
                 instance.service_date,
-                instance.start_secs
-                if instance.start_secs is not None
-                else plain_starts.get(source),
+                run_slot(slots, plain_starts, source, instance.start_secs),
             )
             run = (source, instance.service_date, instance.start_secs)
             if not applicable or run in removed:
@@ -1134,5 +1134,84 @@ def test_a_detour_selects_an_exact_times_0_run_by_its_slot(
         ]
         _up_front(handle)
         assert await boards(handle) == [at_s1, at_s2]
+
+    _run(index, body, message)
+
+
+class _CountedStarts(tuple[int, ...]):
+    """An entity's start_times that count each start read."""
+
+    reads = 0
+
+    def __getitem__(self, n: Any) -> Any:
+        _CountedStarts.reads += 1
+        return super().__getitem__(n)
+
+    def __iter__(self) -> Any:
+        _CountedStarts.reads += len(self)
+        return super().__iter__()
+
+
+def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity naming a thousand trips (two in the feed) and a thousand
+    start_times: each run examined searches the starts, so a few dozen
+    reads answer -- never a walk of every start for every trip.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "".join(
+            f"{trip},{_clock(at)},{_clock(at)},S{n},{n + 1}\n"
+            for trip, first in (("F", 0), ("P", 340 * 86))
+            for n, at in enumerate((first, first + 600, first + 1200))
+        ),
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,08:30:00,600,0\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(
+        ["F", "P", *(f"X{n}" for n in range(998))]
+    )
+    selection.service_dates.append("20260730")
+    # Every 86 seconds of the day: each of F's slots, and P's start
+    # (08:07:20, the 341st), among them.
+    selection.start_times.extend(_clock(n * 86) for n in range(1000))
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    parse = transit_module.trip_modifications_from_message
+
+    def counted(found: Any) -> list[Any]:
+        return [
+            dataclasses.replace(
+                entity,
+                start_secs=None
+                if entity.start_secs is None
+                else _CountedStarts(entity.start_secs),
+            )
+            for entity in parse(found)
+        ]
+
+    monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
+    _CountedStarts.reads = 0
+    start = _MIDNIGHT + timedelta(hours=8)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0", "S1", "S2"], limit=None)],
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+        # S1 dropped from every run of F and from P's.
+        assert "S1" not in {row.stop_id for row in rows}
+        assert {row.trip_id for row in rows} == {"F#28800", "F#29400", "F#30000", "P"}
+        assert _CountedStarts.reads < 200  # a walk per trip reads 2,001,000
 
     _run(index, body, message)
