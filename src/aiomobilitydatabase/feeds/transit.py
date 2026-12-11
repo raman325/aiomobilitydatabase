@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from collections import Counter
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -973,6 +974,28 @@ def _effective_departure(arrival: StopArrival, fallback: datetime) -> datetime:
     return arrival.effective_departure or fallback
 
 
+def _board_order(
+    arrival: StopArrival, start: datetime
+) -> tuple[datetime, str, str, datetime, datetime]:
+    """Return the one sort key of every board, realtime or schedule only.
+
+    Effective departure, then trip and stop, then the scheduled departure
+    and arrival (the same trip at the same stop on two service days, or
+    twice in one run). Rows tied on all of them keep the order they come
+    in, which each board makes canonical (run, then stop sequence) before
+    sorting -- so :meth:`TransitFeedHandle.get_arrivals` with no realtime
+    and :meth:`TransitFeedHandle.get_scheduled_departures` order, and so
+    cut, every board alike.
+    """
+    return (
+        _effective_departure(arrival, start),
+        arrival.trip_id or "",
+        arrival.stop_id,
+        arrival.scheduled_departure or start,
+        arrival.scheduled_arrival or start,
+    )
+
+
 @dataclass(frozen=True)
 class _Vehicles:
     """Live vehicles indexed for matching onto runs.
@@ -1245,6 +1268,21 @@ def _record_trip_id(
     return alternative.get(ref, "") if ref is not None else ""
 
 
+def _reported_again(
+    vehicle: VehiclePosition, claimants: Sequence[VehiclePosition]
+) -> bool:
+    """Whether ``vehicle`` is one of ``claimants`` reported a second time.
+
+    A vehicle id names its vehicle, so the same id is the same vehicle. A
+    vehicle reporting no id is named by its report alone: an identical one
+    (two feeds, or one url listed twice) is that vehicle again, while two
+    different id-less reports are two vehicles.
+    """
+    if vehicle.vehicle_id:
+        return any(other.vehicle_id == vehicle.vehicle_id for other in claimants)
+    return any(not other.vehicle_id and other == vehicle for other in claimants)
+
+
 def _vehicle_index(
     claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
     positions: Sequence[VehiclePosition],
@@ -1257,8 +1295,8 @@ def _vehicle_index(
     two of those vehicles claim the same run: that is a genuinely ambiguous
     feed, not a resolvable one, and guessing would put the wrong vehicle on
     the map. One vehicle reported twice (two feeds, or one url listed
-    twice) is one claimant, not two. The vehicle itself keeps what it
-    reported.
+    twice) is one claimant, not two (see :func:`_reported_again`). The
+    vehicle itself keeps what it reported.
     """
     by_vehicle_id = {
         vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
@@ -1271,10 +1309,7 @@ def _vehicle_index(
         held = best.get(key)
         if held is None or precedence > held[0]:
             best[key] = (precedence, [vehicle])
-        elif precedence == held[0] and not (
-            vehicle.vehicle_id
-            and any(other.vehicle_id == vehicle.vehicle_id for other in held[1])
-        ):
+        elif precedence == held[0] and not _reported_again(vehicle, held[1]):
             held[1].append(vehicle)
     # Only ids the schedule does not know: a vehicle on a scheduled trip
     # rides that trip's run, never an extra trip reusing its id.
@@ -1282,10 +1317,7 @@ def _vehicle_index(
     for vehicle in positions:
         if vehicle.trip_id and vehicle.trip_id not in scheduled_trip_ids:
             named = by_trip.setdefault(vehicle.trip_id, [])
-            if not (
-                vehicle.vehicle_id
-                and any(other.vehicle_id == vehicle.vehicle_id for other in named)
-            ):
+            if not _reported_again(vehicle, named):
                 named.append(vehicle)
     return _Vehicles(
         by_vehicle_id,
@@ -1343,19 +1375,20 @@ def _selector_index(
     carries both they must agree -- a selector naming stop_sequence 5 and
     stop_id "X" where call 5 is stop "Y" describes no call of this trip,
     and guessing which half the producer meant would silently detour the
-    wrong span.
+    wrong span. A bare ``stop_id`` names its call only on a trip visiting
+    that stop once: "stop_sequence is required for trips that visit the
+    same stop_id more than once (e.g., a loop) to disambiguate", and a
+    selector without it is not guessed onto a visit -- the rule a
+    StopTimeUpdate is placed by, for the start and the end alike.
     """
-    if stop_sequence is None and stop_id is None:
+    own = [(index, call) for index, call in enumerate(calls) if not call.replacement]
+    if stop_sequence is not None:
+        for index, call in own:
+            if call.stop_sequence == stop_sequence:
+                return index if stop_id in (None, call.stop_id) else None
         return None
-    for index, call in enumerate(calls):
-        if call.replacement:
-            continue
-        if stop_sequence is not None and call.stop_sequence != stop_sequence:
-            continue
-        if stop_id is not None and call.stop_id != stop_id:
-            continue
-        return index
-    return None
+    visits = [index for index, call in own if call.stop_id == stop_id]
+    return visits[0] if stop_id is not None and len(visits) == 1 else None
 
 
 def _apply_modification(
@@ -1459,19 +1492,53 @@ def _modified_calls(
 ) -> list[TripCall]:
     """Apply every modification of one entity to one trip instance.
 
-    Applied latest-span-first so an earlier modification's indices are not
-    invalidated by a later one rewriting the tail -- and so its propagated
-    delay moves the later one's calls too: "If multiple modifications
-    apply to the same trip, the delays accumulate as the trip advances".
+    Every selector is resolved against the trip's own calls -- "the static
+    GTFS before any TripModifications applied" -- to the stop_sequence of
+    the call it names (see :func:`_selector_index`), so whether a selector
+    names a call never depends on what another modification removed. A
+    modification whose span names no call, or ends before it starts, is
+    dropped. The rest are applied latest-span-first so an earlier
+    modification's indices are not invalidated by a later one rewriting
+    the tail -- and so its propagated delay moves the later one's calls
+    too: "If multiple modifications apply to the same trip, the delays
+    accumulate as the trip advances".
     """
     calls = list(instance.calls)
-    ordered = sorted(
-        modifications,
-        key=lambda m: (
-            _selector_index(calls, m.start_stop_sequence, m.start_stop_id) or 0
-        ),
-        reverse=True,
-    )
+    resolved: list[tuple[int, Modification]] = []
+    for modification in modifications:
+        start = _selector_index(
+            calls, modification.start_stop_sequence, modification.start_stop_id
+        )
+        if start is None:
+            continue
+        end: int | None = None
+        if (
+            modification.end_stop_sequence is not None
+            or modification.end_stop_id is not None
+        ):
+            end = _selector_index(
+                calls, modification.end_stop_sequence, modification.end_stop_id
+            )
+            if end is None or end < start:
+                continue
+        resolved.append(
+            (
+                start,
+                replace(
+                    modification,
+                    start_stop_sequence=calls[start].stop_sequence,
+                    start_stop_id=None,
+                    end_stop_sequence=None if end is None else calls[end].stop_sequence,
+                    end_stop_id=None,
+                ),
+            )
+        )
+    ordered = [
+        modification
+        for _start, modification in sorted(
+            resolved, key=lambda item: item[0], reverse=True
+        )
+    ]
     for modification in ordered:
         if (
             applied := _apply_modification(calls, modification, rt_stops, static_stops)
@@ -1634,9 +1701,13 @@ def _run_calls(
     available to the common stops"), and its delay where the detour left
     its times alone (elsewhere the delay is against a schedule no longer
     shown); a replacement stop takes none ("no ETA would be available at
-    the replacement stops"). A skipped call, one with no time at all, and
-    a GTFS-Flex call (it marks its place for the updates, but is no timed
-    stop to show) are left out.
+    the replacement stops"). A skipped call, a GTFS-Flex call (it marks
+    its place for the updates, but is no timed stop to show), and a call
+    with no scheduled time are left out -- the last even where an update
+    gives it a time: the run is shown as its schedule would be, and the
+    schedule's own board never shows an untimed call, so neither a detour
+    nor a run's realtime rebuild can add a row the same board without it
+    lacks.
     """
     resolved = resolve_trip_predictions(entry, calls)
     own = {call.stop_sequence: call for call in calls}
@@ -1652,9 +1723,7 @@ def _run_calls(
         )
         arrival = predicted.arrival if predicted else None
         departure = predicted.departure if predicted else None
-        if all(
-            when is None for when in (call.arrival, call.departure, arrival, departure)
-        ):
+        if call.arrival is None and call.departure is None:
             continue
         unmoved = kept is not None and (kept.arrival, kept.departure) == (
             call.arrival,
@@ -2078,22 +2147,24 @@ def _merged_pairs(
 
     Nearest effective departure first, then earliest arrival (an unknown
     arrival last), then the stops' ids; each boarding (see
-    :func:`_boarding`) kept once, at its first journey in that order --
-    one boarding reaching two destination stops is one row, its earliest
-    arrival; cut to ``limit``. Two boardings of one run (a loop trip
-    calling at the origins twice) are two journeys, as in a one-pair
-    query. An undated row (a NEW trip realtime names no day for) is one
-    run with its trip's other undated rows, never with a dated row of its
+    :func:`_boarding`) kept as many times as one pair has it, at its first
+    journeys in that order -- one boarding reaching two destination stops
+    is one row, its earliest arrival; cut to ``limit``. Two boardings of
+    one run (a loop trip calling at the origins twice) are two journeys,
+    as in a one-pair query -- calls at one stop at one time included,
+    which ``UpcomingTrip`` can't tell apart but a pair holds both of. An
+    undated row (a NEW trip realtime names no day for) is one run with
+    its trip's other undated rows, never with a dated row of its
     trip_id, so neither hides the other. A row without a trip_id has no
     identity to merge on (as in ``_extra_trips``): each is kept.
 
     Each pair's rows were already cut to ``limit``, keeping every row tied
     with the ``limit``-th's effective departure (see :func:`_pair_cut`),
-    which loses nothing: a pair has one row per boarding (a scheduled
-    trip's first call at the destination after the origin call, a
-    realtime-only trip's next one), so a boarding past one pair's cut
-    departs strictly after ``limit`` other boardings of that pair alone,
-    which come before it here too.
+    which loses nothing: a pair has one row per origin call (a scheduled
+    trip's first call at the destination after it, a realtime-only trip's
+    next one), so a row past one pair's cut departs strictly after
+    ``limit`` other rows of that pair alone -- each kept here, as the merge
+    keeps every journey one pair has -- which come before it here too.
     """
 
     def order(trip: UpcomingTrip) -> tuple[datetime, bool, datetime, str, str]:
@@ -2106,12 +2177,16 @@ def _merged_pairs(
             trip.destination_stop_id,
         )
 
+    # How many journeys each boarding is: the most any one pair has.
+    wanted: Counter[_Boarding] = Counter()
+    for rows in found:
+        wanted |= Counter(_boarding(trip) for trip in rows if trip.trip_id)
     kept: list[UpcomingTrip] = []
-    seen: set[_Boarding] = set()
+    taken: Counter[_Boarding] = Counter()
     for trip in sorted((trip for rows in found for trip in rows), key=order):
         boarding = _boarding(trip)
-        if not trip.trip_id or boarding not in seen:
-            seen.add(boarding)
+        if not trip.trip_id or taken[boarding] < wanted[boarding]:
+            taken[boarding] += 1
             kept.append(trip)
     return kept[:limit]
 
@@ -2426,6 +2501,50 @@ def _select_arrivals(
     return selected[: query.limit]
 
 
+def _cycle_reads(
+    rt_stops: Mapping[str, Stop],
+) -> tuple[dict[str, WheelchairAccess | None], dict[str, str | None]]:
+    """Return what each realtime stop on a ``parent_station`` cycle reads.
+
+    For :func:`_inherited_rt_stops`: per cycle stop, the first boarding
+    other than UNKNOWN from it round the cycle (UNKNOWN for none), and the
+    timezone of its cycle predecessor, where its chain ends -- the same a
+    chain entering the cycle there reads. Each stop has at most one
+    realtime parent, so every walk ends at a stop seen before, or off the
+    realtime stops; linear in the stops, cycles of any length included.
+    """
+    unknown = WheelchairAccess.UNKNOWN
+    first: dict[str, WheelchairAccess | None] = {}
+    end_zone: dict[str, str | None] = {}
+    state: dict[str, bool] = {}  # False: on the walk under way; True: done
+    for root in rt_stops:
+        walk: list[str] = []
+        node = root
+        while node in rt_stops and node not in state:
+            state[node] = False
+            walk.append(node)
+            node = rt_stops[node].parent_station or ""
+        if node in rt_stops and state[node] is False:
+            cycle = walk[walk.index(node) :]
+            size = len(cycle)
+            boards = [
+                rt_stops[cycle[i % size]].wheelchair_boarding for i in range(2 * size)
+            ]
+            # next_known[i]: the first position from i on whose boarding
+            # isn't UNKNOWN, over the cycle laid out twice.
+            next_known = [2 * size] * (2 * size + 1)
+            for i in range(2 * size - 1, -1, -1):
+                next_known[i] = i if boards[i] is not unknown else next_known[i + 1]
+            for i, stop_id in enumerate(cycle):
+                # Its chain: cycle[i], ..., cycle[i - 1], which has no parent.
+                found = next_known[i]
+                first[stop_id] = boards[found] if found < i + size else unknown
+                end_zone[stop_id] = rt_stops[cycle[i - 1]].timezone
+        for stop_id in walk:
+            state[stop_id] = True
+    return first, end_zone
+
+
 def _inherited_rt_stops(
     rt_stops: Mapping[str, Stop], static_stops: Mapping[str, Stop], agency_zone: str
 ) -> dict[str, Stop]:
@@ -2437,31 +2556,52 @@ def _inherited_rt_stops(
     stop_timezone, or the agency's. The parent is whichever stop the board
     would show under that id -- a realtime one first, resolved the same
     way, else the static one (already resolved). A ``parent_station`` cycle
-    among realtime stops ends the chain, as it does for static stops.
+    among realtime stops ends the chain, as it does for static stops: each
+    stop's chain stops before it would revisit one of its stops.
+
+    So a stop reads, up its chain, the first wheelchair_boarding that isn't
+    UNKNOWN (only POSSIBLE or NOT_POSSIBLE is inherited) and the timezone
+    the chain ends with. Each is worked out once per stop, without
+    recursion, so the time is linear in the stops however long a chain or
+    a cycle is: a stop on no cycle shares its answer with the stops below
+    it; a stop on a cycle ends its own chain at its cycle predecessor.
     """
-
-    def resolve(stop_id: str, seen: frozenset[str]) -> Stop:
-        stop = rt_stops[stop_id]
-        parent_id = stop.parent_station or ""
-        parent: Stop | None
-        if parent_id in rt_stops and parent_id not in seen:
-            parent = resolve(parent_id, seen | {parent_id})
-        elif parent_id in rt_stops:
-            parent = None  # a cycle: no parent to inherit from
+    unknown = WheelchairAccess.UNKNOWN
+    inherited = (WheelchairAccess.POSSIBLE, WheelchairAccess.NOT_POSSIBLE)
+    # Per stop: the first boarding other than UNKNOWN on its chain, it
+    # included (UNKNOWN for none) -- the one it inherits when its own is
+    # UNKNOWN -- and the timezone its chain ends with.
+    first, end_zone = _cycle_reads(rt_stops)
+    # Every stop on no cycle, from the top of its chain down.
+    for root in rt_stops:
+        chain: list[str] = []
+        node = root
+        while node in rt_stops and node not in first:
+            chain.append(node)
+            node = rt_stops[node].parent_station or ""
+        if node in rt_stops:
+            above, zone = first[node], end_zone[node]
+        elif (parent := static_stops.get(node)) is not None:
+            above, zone = parent.wheelchair_boarding, parent.timezone
         else:
-            parent = static_stops.get(parent_id)
-        boarding = stop.wheelchair_boarding
-        if (
-            parent is not None
-            and boarding is WheelchairAccess.UNKNOWN
-            and parent.wheelchair_boarding
-            in (WheelchairAccess.POSSIBLE, WheelchairAccess.NOT_POSSIBLE)
-        ):
-            boarding = parent.wheelchair_boarding
-        zone = parent.timezone if parent is not None else stop.timezone
-        return replace(stop, wheelchair_boarding=boarding, timezone=zone or agency_zone)
+            # No known parent: the top uses its own timezone.
+            above, zone = unknown, rt_stops[chain[-1]].timezone if chain else None
+        for stop_id in reversed(chain):
+            own = rt_stops[stop_id].wheelchair_boarding
+            first[stop_id] = above = own if own is not unknown else above
+            end_zone[stop_id] = zone
 
-    return {stop_id: resolve(stop_id, frozenset({stop_id})) for stop_id in rt_stops}
+    resolved: dict[str, Stop] = {}
+    for stop_id, stop in rt_stops.items():
+        boarding = stop.wheelchair_boarding
+        if boarding is unknown and first[stop_id] in inherited:
+            boarding = first[stop_id]
+        resolved[stop_id] = replace(
+            stop,
+            wheelchair_boarding=boarding,
+            timezone=end_zone[stop_id] or agency_zone,
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -3797,21 +3937,26 @@ class TransitFeedHandle:
         Once ``closing`` is set (:meth:`refresh_realtime` passes the
         handle's), the call stops: no further request goes out, and no
         source outcome is recorded or raised, a fetch that ends after the
-        close included. The layer's :attr:`realtime_errors` entry is then
+        close included. If this call recorded any of the layer's sources
+        before the close, the layer's :attr:`realtime_errors` entry is then
         rebuilt from its sources' :attr:`realtime_source_errors` as they
         stand -- this call's outcomes before the close, earlier records for
         the rest -- so the two agree: the last of them that failed, or
-        None.
+        None. A call stopped before it recorded any changes nothing.
         """
         messages: list[gtfs_realtime_pb2.FeedMessage] = []
         error: MobilityFeedsError | None = None
+        # Whether this call recorded any of the layer's sources: a call the
+        # close stopped before that changed nothing, so it rebuilds nothing.
+        recorded_any = False
 
         def stopped() -> list[gtfs_realtime_pb2.FeedMessage]:
             # The layer's record is rebuilt from its sources' as they stand
             # -- this call's outcomes before the close, earlier records for
             # the rest -- so the two agree: an error an earlier call left
-            # for the layer doesn't outlive its source's recovery.
-            if entity_type in self._realtime_errors:
+            # for the layer doesn't outlive its source's recovery. A layer
+            # this call never recorded a source of is left as it stood.
+            if recorded_any and entity_type in self._realtime_errors:
                 failed = [
                     recorded
                     for feed in self._rt_feeds_for(entity_type)
@@ -3837,6 +3982,7 @@ class TransitFeedHandle:
             # nothing.
             if memo is not None and (memoed := memo.messages.get(url)) is not None:
                 self._record_source(feed, None)
+                recorded_any = True
                 messages.append(memoed)
                 continue
             outcome = await self._fetch_source(source, url, memo, closing)
@@ -3845,6 +3991,7 @@ class TransitFeedHandle:
                 # (a failure because the client closed after the handle,
                 # say) is no longer the caller's concern.
                 return stopped()
+            recorded_any = True
             if not isinstance(outcome, MobilityFeedsError):
                 self._record_source(feed, None)
                 messages.append(outcome)
@@ -4762,15 +4909,7 @@ class TransitFeedHandle:
         # headway-based runs, detoured runs in run order, and copies). Every
         # part of that is fixed before the scan, so no tie depends on what
         # it read.
-        arrivals.sort(
-            key=lambda a: (
-                _effective_departure(a, start),
-                a.trip_id or "",
-                a.stop_id,
-                a.scheduled_departure or start,
-                a.scheduled_arrival or start,
-            )
-        )
+        arrivals.sort(key=lambda arrival: _board_order(arrival, start))
         return arrivals
 
     async def get_upcoming_trips(
@@ -5336,9 +5475,11 @@ class TransitFeedHandle:
         replaces is not rebuilt: it does not operate as scheduled, and its
         removal or replacement stands. A detour can route a trip through a
         stop it never served, so with ``wanted_stops`` the trips rebuilt are
-        those calling at one or naming one as a replacement stop, and with
-        ``window`` only the runs with a scheduled time in it
-        (:func:`_run_reaches`). Each trip is rebuilt once per set of
+        those calling at one or naming one as a replacement stop. With
+        ``window``, a rebuilt run with no scheduled time in it
+        (:func:`_run_reaches`) shows no call -- but it still stands in
+        place of its schedule, so a call the detour removed never shows
+        either, wherever the window ends. Each trip is rebuilt once per set of
         modifications and moved to every day it runs (GTFS times are
         offsets from the day's start, and a detour only adds offsets).
         Caller holds the reader guard.
@@ -5420,7 +5561,9 @@ class TransitFeedHandle:
             shift = day_start - template.day_start_utc
             today = _shifted_calls(detoured, shift)
             if not _run_reaches(today, window):
-                continue
+                # Outside the window: none of its calls show, but the
+                # detour still replaces its schedule (see above).
+                today = []
             run = replace(
                 template,
                 service_date=service_date,
@@ -5451,7 +5594,9 @@ class TransitFeedHandle:
         departure in a date range", pass ``end`` and ``limit=None``.
 
         Rows come back ``realtime=False`` with no predictions and no
-        vehicle, sorted by scheduled departure. Without predictions the
+        vehicle, sorted by scheduled departure -- in exactly the order, and
+        cut by exactly the limit, :meth:`get_arrivals` would give them with
+        no realtime. Without predictions the
         schedule order is final, so an open-ended board settles as soon as
         it is full inside the slice read so far.
         """
@@ -5483,8 +5628,7 @@ class TransitFeedHandle:
             ]
             ceiling = max((c for c in ceilings if c is not None), default=None)
             boards: list[list[StopArrival] | None] = [None] * len(queries)
-            seen: set[_RowKey] = set()
-            rows: list[StopArrival] = []
+            scheduled: dict[_RowKey, StopArrival] = {}
             read_from = start
             for horizon, final in _horizons(start, end, ceiling):
                 pending = [i for i, board in enumerate(boards) if board is None]
@@ -5499,18 +5643,15 @@ class TransitFeedHandle:
                     headsigns=headsigns,
                 ):
                     key = _departure_key(dep)
-                    if key not in seen:
-                        seen.add(key)
-                        rows.append(_scheduled_row(dep, stops_by_id, routes_by_id))
+                    if key not in scheduled:
+                        scheduled[key] = _scheduled_row(dep, stops_by_id, routes_by_id)
                 read_from = horizon
-                # The index's own total order, so slice boundaries never
-                # change which rows a limit keeps.
-                rows.sort(
-                    key=lambda row: (
-                        row.scheduled_departure or start,
-                        row.trip_id or "",
-                        row.stop_id,
-                    )
+                # get_arrivals' order exactly (see _board_order), from the
+                # same canonical order, so slice boundaries never change
+                # which rows a limit keeps, nor do the twins ever differ.
+                rows = sorted(
+                    (scheduled[key] for key in sorted(scheduled)),
+                    key=lambda row: _board_order(row, start),
                 )
                 for i in pending:
                     board = _select_arrivals(rows, queries[i])
@@ -5872,10 +6013,12 @@ class TransitFeedHandle:
         closed, a request already out ends with its answer or the client's
         timeout (it is not aborted) and is then neither recorded nor
         raised. :attr:`realtime_source_errors` stays as it stood at the
-        close, and the interrupted layer's :attr:`realtime_errors` entry is
-        rebuilt from its sources' records so the two agree; that mapping is
-        returned. Like :meth:`refresh_static`, no library error after the
-        close reaches the caller.
+        close, and the interrupted layer's :attr:`realtime_errors` entry --
+        one this refresh had recorded a source of -- is rebuilt from its
+        sources' records so the two agree; every layer it never fetched is
+        left as it stood, so a refresh of a closed handle changes nothing.
+        That mapping is returned. Like :meth:`refresh_static`, no library
+        error after the close reaches the caller.
         """
         memo = _RtMemo()
         for entity_type in list(self._realtime_errors):
@@ -5903,11 +6046,16 @@ class TransitFeedHandle:
         """
         fresh = await self._client.catalog.get_gtfs_feed(self.static_feed_id)
         dataset = fresh.latest_dataset
-        if check_listing and (
-            dataset is None or not dataset.id or not dataset.hosted_url
-        ):
-            raise StaticDataUnavailableError("The feed has no hosted static dataset")
-        if dataset is None or not dataset.id or dataset.id == self._index.dataset_id:
+        if dataset is None or not dataset.id or not dataset.hosted_url:
+            # No hosted dataset to move to: a lasting answer only when the
+            # listing is checked, else no change -- whatever dataset id the
+            # record names.
+            if check_listing:
+                raise StaticDataUnavailableError(
+                    "The feed has no hosted static dataset"
+                )
+            return False
+        if dataset.id == self._index.dataset_id:
             return False
         loaded = await self._ensure_index(self._client, fresh, closing=self._closing)
         return await self._swap_index(loaded, fresh)
@@ -6000,7 +6148,9 @@ class TransitFeedHandle:
         longer the one being served.
 
         Returns False, closing the new index, when the handle was closed
-        meanwhile; a cancel while waiting for the swap closes it too.
+        before the publish, and True once it is published, a close landing
+        later included (that close releases the new index); a cancel while
+        waiting for the swap closes it too.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
         published = False
@@ -6032,7 +6182,12 @@ class TransitFeedHandle:
                     snapshot.flex,
                 )
                 published = True
-                if self._closing.is_set():
+                # The refresh's result is fixed here, at the publish: a
+                # close before it published nothing (False), one after it
+                # leaves the new index standing (True), released by the
+                # close as any served index is.
+                closed_first = self._closing.is_set()
+                if closed_first:
                     # An off-loop close() (which sets this before reading
                     # the index) read the old index between the check
                     # above and the publish, and closed that one: the new
@@ -6042,7 +6197,7 @@ class TransitFeedHandle:
                     # here on reads, and closes, the new index itself.
                     self._close_on_read_lock(new_index)
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
-                if self._closing.is_set():
+                if closed_first:
                     return False
         except asyncio.CancelledError:
             if not published:

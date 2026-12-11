@@ -231,10 +231,12 @@ async def _uncapped[T](
             calls = transit_module._modified_calls(
                 instance, applicable, rt_stops, stops_by_id
             )
-            if calls == instance.calls or not transit_module._run_reaches(
-                calls, window
-            ):
+            if calls == instance.calls:
                 continue
+            if not transit_module._run_reaches(calls, window):
+                # Outside the window it shows no call, but it still stands
+                # in place of its schedule.
+                calls = []
             trips.append(
                 transit_module._detoured_run(
                     instance, calls, updates.trips.pop(run, no_update)
