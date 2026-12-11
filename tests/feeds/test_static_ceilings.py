@@ -439,3 +439,31 @@ def test_a_gap_in_service_is_jumped_not_walked(
         )
     assert found == {"T1": expected}
     assert reads < 10
+
+
+@pytest.mark.parametrize("backward", [False, True])
+def test_the_next_service_day_stops_at_the_ends_of_the_calendar(
+    tmp_path: Path, backward: bool
+) -> None:
+    """Either way, the day search ends at date.min and date.max -- a
+    REMOVED edge date, or a weekday the calendar doesn't run, leaves no day
+    before or after it -- and a service with no calendar has no day."""
+    index = _index(
+        tmp_path,
+        calendar="TUE,0,1,0,0,0,0,0,00010101,00010107\n"
+        "LO,1,1,1,1,1,1,1,00010101,00010131\n"
+        "HI,1,1,1,1,1,1,1,99991201,99991231\n",
+        calendar_dates="LO,00010101,2\nHI,99991231,2\n",
+        stop_times=_TWO_STOPS,
+    )
+    edge = date.min if backward else date.max
+    assert index._next_service_day("NONE", date(2026, 7, 30), backward=backward) is None
+    assert (
+        index._next_service_day("LO" if backward else "HI", edge, backward=backward)
+        is None
+    )
+    # 0001-01-01 is a Monday: the Tuesday-only calendar runs after it, never
+    # before.
+    assert index._next_service_day("TUE", date.min, backward=backward) == (
+        None if backward else date(1, 1, 2)
+    )

@@ -722,9 +722,6 @@ class _TrimmedCells:
         self._reader = reader
         self._line_num = line_num
 
-    def __iter__(self) -> _TrimmedCells:
-        return self
-
     def __next__(self) -> list[str]:
         return [cell.strip() for cell in next(self._reader)]
 
