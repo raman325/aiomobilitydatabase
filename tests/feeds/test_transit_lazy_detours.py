@@ -155,9 +155,13 @@ _REPLACEMENT = st.tuples(
     st.sampled_from(["POPUP", "POPUP", "S1", "S3"]),
     st.one_of(st.none(), st.sampled_from([0, 600, 1800]), st.integers(-1800, 3600)),
 )
+# A modification's start and end stop_sequence: one of the trip's calls,
+# or 9, naming none -- so the modification, and an entity of only such,
+# changes nothing.
+_SELECTOR = st.sampled_from([1, 2, 3, 4, 1, 2, 3, 4, 9])
 _MODIFICATION = st.tuples(
-    st.integers(1, 4),
-    st.one_of(st.none(), st.integers(1, 4)),
+    _SELECTOR,
+    st.one_of(st.none(), _SELECTOR),
     st.lists(_REPLACEMENT, max_size=2),
     st.sampled_from([0, 0, 60, -120, 900]),
 )
@@ -505,6 +509,8 @@ _COVERAGE = (
     "prediction for a lazily detoured exact run",
     "window edged on a named run's call",
     "window edged on a named run's call, before its dwell ends",
+    "a later entity changing nothing",
+    "entities naming one run by different starts",
 )
 # One more entity, naming one of F's first runs by its start (the last,
 # so the run is its): it adds POPUP, timed from S0 (from its own call, or
@@ -527,6 +533,63 @@ _EDGE = st.one_of(
         st.sampled_from([None, None, None, 0, 1]),
     ),
 )
+
+
+# One more entity, naming a start a second or 299 seconds after the
+# first an earlier entity names of F's (or two more, the first naming F's
+# first start): in that run's slot where F runs by headway, so two
+# entities name one run by different starts.
+_ECHO = st.one_of(
+    st.none(),
+    st.tuples(
+        st.sampled_from([1, 299]), st.lists(_MODIFICATION, min_size=1, max_size=2)
+    ),
+)
+
+
+def _echoed(
+    entities: Sequence[tuple[Any, ...]],
+    later: int,
+    modifications: list[tuple[Any, ...]],
+) -> list[tuple[Any, ...]]:
+    """The entities ``_ECHO`` draws."""
+    for trip, days, listed, _modifications in entities:
+        for start in listed or () if trip == "F" else ():
+            if isinstance(start, tuple):
+                index, into = start
+                return [("F", days, [(index, into + later)], modifications)]
+    return [
+        ("F", [0], [(0, 0)], modifications),
+        ("F", [0], [(0, later)], modifications),
+    ]
+
+
+def _overlaps(
+    entities: Sequence[tuple[Any, ...]], runs: _Runs, template: Any
+) -> list[str]:
+    """Name the overlaps of entities an example draws, for the guard."""
+    seen = []
+    if any(
+        all(
+            first == 9 or (last is not None and (last == 9 or last < first))
+            for first, last, _replacements, _delay in modifications
+        )
+        for _trip, _days, _listed, modifications in entities[1:]
+    ):
+        seen.append("a later entity changing nothing")
+    by_slot: dict[int, set[tuple[int, int]]] = {}
+    for n, (trip, _days, listed, _modifications) in enumerate(entities):
+        for start in listed or () if trip == "F" else ():
+            secs = None if start == "plain" else _start_secs(start, runs)
+            slot = None if secs is None else template.repetitions.slot_of(secs)
+            if slot is not None:
+                by_slot.setdefault(slot, set()).add((n, secs))
+    if any(
+        len({n for n, _secs in named}) > 1 and len({secs for _n, secs in named}) > 1
+        for named in by_slot.values()
+    ):
+        seen.append("entities naming one run by different starts")
+    return seen
 
 
 def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
@@ -555,6 +618,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         limit=st.sampled_from([1, 3, 8, _NEVER_FILLS]),
         grace=st.sampled_from([0, 60]),
         edge=_EDGE,
+        echo=_ECHO,
     )
     def check(
         *,
@@ -567,6 +631,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         limit: int,
         grace: int,
         edge: tuple[int | str, int, bool, int, int, int | None] | None,
+        echo: tuple[int, list[tuple[Any, ...]]] | None,
     ) -> None:
         regime, files = feed
         if aimed is not None:
@@ -593,6 +658,8 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         # that arrival: its departure stands in.
         dwell = template.repetitions.anchor - template.times[0]
         edged = []
+        if echo is not None:
+            entities = [*entities, *_echoed(entities, *echo)]
         if edge is not None:
             which, first, replaced, travel, nudge, doublings = edge
             if which == "in the dwell":
@@ -611,6 +678,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         drawn = [
             *_drawn(regime, entities, updates, start, runs=runs, exact=exact),
             *edged,
+            *_overlaps(entities, runs, template),
         ]
 
         async def body(handle: TransitFeedHandle) -> None:
@@ -884,6 +952,62 @@ def test_a_detour_on_a_day_its_trip_does_not_run_hides_nothing() -> None:
     _run(_build_index_from_files(files), body, message)
 
 
+def test_a_later_entity_changing_nothing_leaves_the_run_it_names_scheduled() -> None:
+    """One entity holds every run of F a minute from S0 on; a later one
+    names the 08:30 run by start, with a modification naming no call of
+    F. That run is the later entity's, which changes nothing: it shows
+    its schedule, S2 at 08:50, not the first entity's minute -- built up
+    front or as the board reaches it.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,09:00:00,600,1\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for entity_id, start_time, stop_sequence in (
+        ("every", None, 1),
+        ("one", "08:30:00", 99),
+    ):
+        selection = message.entity.add(id=entity_id).trip_modifications
+        selection.selected_trips.add().trip_ids.append("F")
+        selection.service_dates.append("20260730")
+        if start_time is not None:
+            selection.start_times.append(start_time)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = stop_sequence
+        modification.propagated_modification_delay = 60
+
+    async def board(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=_MIDNIGHT + timedelta(hours=8),
+            end=_MIDNIGHT + timedelta(hours=10),
+        )
+        return [(row[0], row[4] - _MIDNIGHT, row[6]) for row in map(_arrival, rows)]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await board(handle)
+        assert lazy == [
+            (
+                f"F#{start}",
+                timedelta(seconds=start + 1200 + (0 if start == 30600 else 60)),
+                start != 30600,
+            )
+            for start in range(28800, 32400, 600)
+        ]
+        _up_front(handle)
+        assert await board(handle) == lazy
+
+    _run(_build_index_from_files(files), body, message)
+
+
 def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
     """One entity whose two SelectedTrips groups both name P delays it a
     minute from S0 on, once: P reaches S2 at 00:21, not 00:22.
@@ -917,6 +1041,59 @@ def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
         ] == [("P", _MIDNIGHT + timedelta(minutes=21), True)]
 
     _run(_build_index_from_files(files), body, message)
+
+
+# -- which entity a run takes -------------------------------------------------
+
+_OWNER_DAYS = [date(2026, 1, 1) + timedelta(days=n) for n in range(3)]
+# An entity: its trips, its days, and its starts -- none (every run), some
+# that parse to none (no run), or a few in 0..99, where runs' slots are
+# each ten seconds wide.
+_OWNER_ENTITY = st.tuples(
+    st.sets(st.sampled_from(["a", "b"]), min_size=1),
+    st.sets(st.sampled_from(_OWNER_DAYS), min_size=1),
+    st.one_of(
+        st.none(),
+        st.just(()),
+        st.lists(st.integers(0, 99), min_size=1, max_size=6).map(
+            lambda starts: tuple(sorted(set(starts)))
+        ),
+    ),
+)
+
+
+@settings(max_examples=1000, deadline=None)
+@given(st.lists(_OWNER_ENTITY, min_size=1, max_size=8), st.randoms())
+def test_a_run_takes_the_last_entity_naming_it_however_asked(
+    entities: list[tuple[set[str], set[date], tuple[int, ...] | None]],
+    rng: Any,
+) -> None:
+    """Whichever order its runs ask in, and however often -- so both before
+    and after a day's entities' starts are indexed -- each run takes the
+    last entity in feed order that names its trip, its day and, by start
+    in its slot, the run: as found by asking every entity in turn.
+    """
+    owners = transit_module._Owners(
+        [
+            transit_module.TripModifications(
+                frozenset(trips), frozenset(days), starts, []
+            )
+            for trips, days, starts in entities
+        ]
+    )
+    asked: list[tuple[str, date, tuple[int, int] | None]] = [
+        (trip, day, slot)
+        for trip in ("a", "b")
+        for day in _OWNER_DAYS
+        for slot in [None, *((lo, lo + 10) for lo in range(0, 100, 10))]
+    ] * 2
+    rng.shuffle(asked)
+    for trip, day, slot in asked:
+        last = None
+        for claim in owners.claims:
+            if trip in claim.trip_ids and day in claim.days and claim.names(slot):
+                last = claim
+        assert owners.owner(trip, day, slot) is last, (trip, day, slot)
 
 
 # -- a dwell a run starts in ---------------------------------------------------

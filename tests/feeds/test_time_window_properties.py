@@ -212,7 +212,6 @@ async def _uncapped[T](
         transit_module._horizons = _horizons
         del handle._addressed_runs
         del handle._detoured_runs
-        del handle._detours
         del index._scan_start
         del index._scan_end
         del index._long_reach_days
@@ -226,18 +225,17 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
     dates, walked, every repetition of a trip listed, and each run's
     entity found by scanning them all for the last naming it. Nothing is
     left to rebuild as a query goes, so a lazy rebuild must answer the
-    same. Alert scopes read where those runs call, every one built, and
-    none of the families (:meth:`_Detours.every_run` answers nothing), so
-    they are the lazy scopes' reference too. The families still come
-    from the real method, which must then find no detoured run
-    TripUpdates address that this one missed; and a query may rebuild no
-    detoured run this one missed either (each lazily rebuilt run must
-    change nothing), so the lazy path adds nothing to the answer.
-    Undone by deleting ``handle._detoured_runs`` and ``handle._detours``.
+    same. It hands the query no families, so none of the lazy machinery
+    runs at all: no read leaves a run's schedule out (``skips``), no
+    query rebuilds one (``cover``), no detour bounds a scan (``ceiling``)
+    and no scope reads one (``every_run``). Each scheduled row a detour
+    hides is hidden as any realtime trip hides the run it ``replaces``,
+    and alert scopes read where the built runs call. The real method
+    still runs, and must find no detoured run TripUpdates address that
+    this one missed. Undone by deleting ``handle._detoured_runs``.
     """
     index = handle._index
     original = TransitFeedHandle._detoured_runs.__get__(handle)
-    original_detours = TransitFeedHandle._detours.__get__(handle)
 
     async def every_run(
         updates: Any,
@@ -290,7 +288,7 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
             built[run] = transit_module._detoured_run(
                 instance, calls, updates.trips.pop(run, no_update)
             )
-        found, families = await original(
+        found, _families = await original(
             updates,
             owners,
             rt_stops=rt_stops,
@@ -300,31 +298,9 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
         )
         missed = {key for key, trip in found.items() if trip is not None}
         assert not missed, missed
-        return built, families
-
-    async def detours(*args: Any, **kwargs: Any) -> Any:
-        found = await original_detours(*args, **kwargs)
-        lazy_build = found._build
-
-        async def build(todo: Any) -> None:
-            before = set(found.built)
-            await lazy_build(todo)
-            missed = {
-                key
-                for key in found.built.keys() - before
-                if found.built[key] is not None
-            }
-            assert not missed, missed
-
-        async def every_run() -> list[Any]:
-            return []  # every run is built: scopes read those alone
-
-        found._build = build
-        found.every_run = every_run
-        return found
+        return built, []  # nothing left to rebuild lazily, nor to hide
 
     handle._detoured_runs = every_run  # type: ignore[method-assign]
-    handle._detours = detours  # type: ignore[method-assign]
 
 
 def _trip_ids(index: StaticIndex) -> list[str]:
