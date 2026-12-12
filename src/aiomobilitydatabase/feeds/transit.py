@@ -2163,14 +2163,6 @@ class _Repeating:
             for start, _row in repetitions.starts(lo, hi)
         } - self.exceptions
 
-    def first_lazy(self, lo: int, hi: int) -> int | None:
-        """Return the first start in ``[lo, hi]`` no other path handles."""
-        repetitions = self.template.repetitions
-        start = repetitions.earliest_from(lo)
-        while start is not None and start <= hi and start in self.exceptions:
-            start = repetitions.earliest_from(start + 1)
-        return start if start is not None and start <= hi else None
-
     def latest_in(self, lo: int, hi: int) -> int | None:
         """Return the last start in ``[lo, hi]``, if any."""
         start = self.template.repetitions.latest_by(hi)
@@ -6798,10 +6790,11 @@ class TransitFeedHandle:
                 }
             ),
         ):
+            # Exactly the runs asked for, each the one its key names: an
+            # exact_times=0 run's update, which names a start in a slot, is
+            # already its slot's run (see _matched_realtime).
             key = (instance.source_trip_id, instance.service_date, instance.start_secs)
-            claim = addressed.get(key)
-            if claim is None:
-                continue
+            claim = addressed[key]
             calls = _modified_calls(
                 instance, claim.modifications, rt_stops, stops_by_id
             )

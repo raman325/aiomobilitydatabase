@@ -1325,6 +1325,40 @@ def test_detour_times_past_the_end_of_datetime_are_untimed() -> None:
     _run(_index_from_zip_bytes(_forever_feed()), body, message)
 
 
+def test_a_detour_placing_nothing_on_its_day_leaves_the_run_scheduled() -> None:
+    """A stop X inserted before B, 33 days after A, is placed on the
+    ordinary day the detour is learned on, but on the 9999-11-30 run it
+    lands in year 10000 and is not: that run, rebuilt as the window reaches
+    it, is unchanged, so it stays on its schedule -- no realtime row.
+    """
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "mod"
+    entity.trip_modifications.selected_trips.add().trip_ids.append("T")
+    entity.trip_modifications.service_dates.append("99991130")
+    modification = entity.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    replacement = modification.replacement_stops.add()
+    replacement.stop_id = "X"
+    replacement.travel_time_to_stop = 33 * 86_400
+    start = datetime(9999, 11, 30, tzinfo=UTC)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["A", "B", "X"], limit=None)],
+            start=start,
+            end=start + timedelta(hours=2),
+        )
+        assert [(row.stop_id, row.realtime) for row in board] == [
+            ("A", False),
+            ("B", False),
+        ]
+        assert _times(board) == [start, start + timedelta(hours=1)]
+
+    _run(_index_from_zip_bytes(_forever_feed()), body, message)
+
+
 def test_a_year_one_calendar_west_of_utc_crashes_nothing() -> None:
     """UTC, a calendar from 0001-01-01, and a trip whose only stop time is
     garbage (30,000,000 hours): every run is still to come, the earliest
