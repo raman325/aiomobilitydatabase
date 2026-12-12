@@ -3129,6 +3129,48 @@ def _family(
     )
 
 
+class _Named(NamedTuple):
+    """The runs of a repeating trip's day an entity's start times name.
+
+    Their starts, ascending, and the same held for lookups.
+    """
+
+    starts: tuple[int, ...]
+    held: frozenset[int]
+
+
+@dataclass(eq=False)
+class _LeftRuns:
+    """Runs an entity names that some later entities leave it, ascending.
+
+    Found as asked, and kept: ``rest`` the entity's named runs not yet
+    read, earliest first, and ``taken`` whether a later entity names one
+    (see :meth:`_Detours._left_runs`). Each run is read once, kept or
+    passed over, however many ask after.
+    """
+
+    rest: Iterator[int | None] | None
+    taken: Callable[[int | None], bool]
+    found: list[int | None] = field(default_factory=list)
+
+    def each(self) -> Iterator[int | None]:
+        """Yield them, earliest first, reading on only as far as asked."""
+        n = 0
+        while True:
+            if n < len(self.found):
+                yield self.found[n]
+                n += 1
+                continue
+            if self.rest is None:
+                return
+            for start in self.rest:
+                if not self.taken(start):
+                    self.found.append(start)
+                    break
+            else:
+                self.rest = None
+
+
 @dataclass
 class _Detours:
     """Every run realtime's detours rebuild, as a query's window reaches it.
@@ -3173,13 +3215,20 @@ class _Detours:
     _of_trip: dict[str, _Family] = field(default_factory=dict)
     _removed: frozenset[TripUpdateKey] = frozenset()
     _handled: dict[tuple[str, date], set[int]] = field(default_factory=dict)
-    _named: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
-    # Whether an entity takes no run of a trip (by its runs, see
-    # _Family.runs) on a day the later entities of a listing (see _Rivals)
-    # name it: see _none_left.
-    _left: dict[tuple[int, tuple[object, ...], tuple[int, ...]], bool] = field(
+    # The runs of a repeating trip's day an entity listing start times
+    # names (see _named_by); of the later entities naming a trip on a day
+    # (a listing, see _Rivals), those naming one of the runs an entity
+    # names, None where one names every run (see _naming), and the runs
+    # they name (see _taken); whether a later entity names one of them
+    # (see _names_one); and the runs an entity names, from a start on,
+    # that such a list leaves it (see _left_runs).
+    _named: dict[tuple[str, int], _Named] = field(default_factory=dict)
+    _naming_of: dict[tuple[object, ...], tuple[int, ...] | None] = field(
         default_factory=dict
     )
+    _taken_of: dict[tuple[object, ...], frozenset[int]] = field(default_factory=dict)
+    _names_one_of: dict[tuple[object, ...], bool] = field(default_factory=dict)
+    _left_of: dict[tuple[object, ...], _LeftRuns] = field(default_factory=dict)
     # The days an entity's rivals leave it a run of a trip, ascending, and
     # their index -- whatever the trip's service; and where among them, from
     # a position on, one service first runs: see _taken_runs.
@@ -3258,7 +3307,7 @@ class _Detours:
             if owner is not None:
                 exceptions = set(self._handled.get(key, ()))
                 for later in claims.later:
-                    exceptions |= self._named_by(family, later)
+                    exceptions |= self._named_by(family, later).held
                 found = (
                     owner,
                     _Repeating(
@@ -3274,15 +3323,18 @@ class _Detours:
         found = self.repeating[key]
         return found[1] if found is not None and found[0] is family.claim else None
 
-    def _named_by(self, family: _Family, claim: _Claim) -> frozenset[int]:
-        """Return the repetitions of ``family``'s trip ``claim`` names by start."""
+    def _named_by(self, family: _Family, claim: _Claim) -> _Named:
+        """Return the repetitions of ``family``'s trip ``claim`` names by start.
+
+        Read once per trip and entity, by bisection: as many as it lists
+        start times, at most.
+        """
         key = (family.source, claim.order)
         if key not in self._named:
             assert family.template is not None
             assert claim.start_secs is not None
-            self._named[key] = frozenset(
-                family.template.repetitions.named_by(claim.start_secs)
-            )
+            starts = tuple(family.template.repetitions.named_by(claim.start_secs))
+            self._named[key] = _Named(starts, frozenset(starts))
         return self._named[key]
 
     async def _pieces(self, entry: _Repeating) -> list[_Piece]:
@@ -3597,19 +3649,102 @@ class _Detours:
         """Whether ``family``'s entity takes none of its trip's runs on a day.
 
         A day the later entities ``listing`` (by place in the feed) name the
-        trip on, and no other later one: none it names is left it where one
-        of them names every run, or each it names by start. Asked once per
-        entity, the runs of its trip's day (:meth:`_Family.runs`), and
-        listing; each run passed over is one of theirs.
+        trip on, and no other later one (see :meth:`_left_runs`).
+        """
+        naming = self._naming(family, listing)
+        return naming is None or not any(
+            True for _start in self._left_runs(family, naming, None).each()
+        )
+
+    def _naming(
+        self, family: _Family, listing: tuple[int, ...]
+    ) -> tuple[int, ...] | None:
+        """Return those of ``listing`` naming a run ``family``'s entity names.
+
+        None where one of them names every run: it leaves the entity none.
+        The rest name none of its runs, and leave it every run -- so a day's
+        later entities ask no more than those that take one of its runs.
+        Found once per entity, the runs of its trip's day
+        (:meth:`_Family.runs`) and listing; each later entity asked once
+        per entity and runs (:meth:`_names_one`).
         """
         key = (family.claim.order, family.runs(), listing)
-        if key not in self._left:
-            later = [self.owners.claims[order] for order in listing]
-            self._left[key] = any(rival.start_secs is None for rival in later) or all(
-                any(rival.names(family.slot(start)[1]) for rival in later)
-                for start in self._runs_named(family)
+        if key not in self._naming_of:
+            naming: list[int] = []
+            for order in listing:
+                rival = self.owners.claims[order]
+                if rival.start_secs is None:
+                    self._naming_of[key] = None
+                    break
+                if self._names_one(family, rival):
+                    naming.append(order)
+            else:
+                self._naming_of[key] = tuple(naming)
+        return self._naming_of[key]
+
+    def _names_one(self, family: _Family, rival: _Claim) -> bool:
+        """Whether ``rival``, listing start times, names a run ``family``'s does.
+
+        Read once per entity, runs and rival, from the runs each names (see
+        :meth:`_named_by`): the fewer of them looked up in the other's.
+        """
+        key = (family.claim.order, family.runs(), rival.order)
+        if key not in self._names_one_of:
+            claim = family.claim
+            if family.template is None:
+                # The family's entity names the plain trip's run (see _family).
+                named = rival.names(family.slot(None)[1])
+            else:
+                theirs = self._named_by(family, rival)
+                if claim.start_secs is None:
+                    named = bool(theirs.starts)
+                else:
+                    own = self._named_by(family, claim)
+                    fewer, more = sorted((own, theirs), key=lambda n: len(n.starts))
+                    named = not more.held.isdisjoint(fewer.starts)
+            self._names_one_of[key] = named
+        return self._names_one_of[key]
+
+    def _taken(self, family: _Family, naming: tuple[int, ...]) -> frozenset[int]:
+        """Return the runs of ``family``'s repeating trip ``naming`` names.
+
+        Those of :meth:`_named_by` of each, joined once per entity, runs and
+        list: as many as they list start times, at most.
+        """
+        key = (family.claim.order, family.runs(), naming)
+        if key not in self._taken_of:
+            self._taken_of[key] = frozenset().union(
+                *(
+                    self._named_by(family, self.owners.claims[order]).held
+                    for order in naming
+                )
             )
-        return self._left[key]
+        return self._taken_of[key]
+
+    def _left_runs(
+        self, family: _Family, naming: tuple[int, ...], since: int | None
+    ) -> _LeftRuns:
+        """Return the runs ``family``'s entity names from ``since`` on, left it.
+
+        Those no entity of ``naming`` names (see :meth:`_naming`), whichever
+        day they list: which runs they leave it does not depend on the day.
+        Kept once per entity, runs, list and start -- a day then asks only
+        whether realtime removes one (see :meth:`_first_taken`) -- and read
+        only as far as asked, each run once: those passed over are named
+        by one of ``naming`` (see :meth:`_taken`), so the work is theirs,
+        never every run the entity names.
+        """
+        key = (family.claim.order, family.runs(), naming, since)
+        if key not in self._left_of:
+            rest: Iterator[int | None] = self._runs_named(family, since=since)
+            taken: Callable[[int | None], bool] = frozenset().__contains__
+            if family.template is None:
+                if naming:
+                    rest = iter(())  # each of them names its one run
+            else:
+                taken = self._taken(family, naming).__contains__
+            self._left_of[key] = _LeftRuns(rest, taken)
+        return self._left_of[key]
 
     async def _taken_runs(
         self,
@@ -3704,19 +3839,21 @@ class _Detours:
     ) -> TripUpdateKey | None:
         """Return the first run of its trip ``family``'s entity takes on ``day``.
 
-        Of those it names, starting from ``since`` to ``upto``: the first
-        neither a later entity names nor realtime removes -- each passed
-        over is one of those, so the search is bounded by them. None if
+        Of those it names, starting from ``since`` to ``upto``: the first no
+        later entity listing the day names (see :meth:`_left_runs`, kept
+        whatever the day) and realtime doesn't remove -- each passed over
+        is removed, so a day's search is bounded by its removals. None if
         none.
         """
-        claim, source = family.claim, family.source
-        claims = self.owners.day(source, day)
-        for start in self._runs_named(family, since=since, upto=upto):
-            _named, slot = family.slot(start)
-            if (
-                claims.owner(slot) is claim
-                and (source, day, start) not in self._removed
-            ):
+        source = family.source
+        listing = self.owners.rivals(family.claim, source).days.get(day, ())
+        naming = self._naming(family, listing)
+        # A day _taken_runs reads, whose list leaves it a run (_none_left).
+        assert naming is not None
+        for start in self._left_runs(family, naming, since).each():
+            if upto is not None and (0 if start is None else start) > upto:
+                return None
+            if (source, day, start) not in self._removed:
                 return source, day, start
         return None
 

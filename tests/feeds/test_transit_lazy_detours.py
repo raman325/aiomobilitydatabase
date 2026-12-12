@@ -3654,3 +3654,98 @@ def test_an_entity_s_rivals_are_read_once_for_every_list_they_share() -> None:
     # trip's list read A and B's shared days again (1,900,000 when only
     # the answer was kept, not the days): trips times days.
     assert _rivals_of_many_trips(400, 2000) < 1_400_000
+
+
+def _runs_left_by_many(
+    n: int, *, dwell: bool, unnamed: bool, listed: bool = False
+) -> int:
+    """Steps POPUP's alert scope takes: F starts every minute, n+10 runs
+    (the first ten, with ``dwell``, start in S0's dwell); A sends every run
+    by POPUP on n days; B names n of the runs on the same days (from the
+    eleventh with ``dwell``, else from the first) and delays them. With
+    ``unnamed``, each day also has an entity of its own whose start names
+    no run; with ``listed``, A names its runs by their starts. Up to 50,
+    the scope is also the one built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + ("F,08:00:00,08:10:00,S0,1\n" if dwell else "F,08:10:00,08:10:00,S0,1\n")
+        + "F,08:20:00,08:20:00,S1,2\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20200101,20401231\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        f"F,00:00:00,{_clock(600 + 60 * n)},60,1\n",
+    )
+    first = date(2026, 1, 1)
+    days = [first + timedelta(days=d) for d in range(n)]
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", days)
+    a = message.entity[-1].trip_modifications
+    a.selected_trips[0].trip_ids[0] = "F"
+    if listed:
+        a.start_times.extend(_clock(60 * j) for j in range(n + 11))
+    b = message.entity.add(id="b").trip_modifications
+    b.selected_trips.add().trip_ids.append("F")
+    b.service_dates.extend(f"{day:%Y%m%d}" for day in days)
+    b.start_times.extend(_clock((600 if dwell else 0) + 60 * j) for j in range(n))
+    delay = b.modifications.add()
+    delay.start_stop_selector.stop_sequence = 2
+    delay.propagated_modification_delay = 60
+    if unnamed:
+        for d, day in enumerate(days):
+            own = message.entity.add(id=f"c{d}").trip_modifications
+            own.selected_trips.add().trip_ids.append("F")
+            own.service_dates.append(f"{day:%Y%m%d}")
+            own.start_times.append("99:99:99")
+            delay = own.modifications.add()
+            delay.start_stop_selector.stop_sequence = 2
+            delay.propagated_modification_delay = 60
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in scopes[0])
+    if n <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = scopes
+        assert lazy == built
+    return taken
+
+
+def test_the_runs_later_entities_leave_one_are_found_once_for_every_day() -> None:
+    """A sends every run of F by POPUP on 400 days; B takes the 400 runs of
+    the latest span on each: the first run B leaves A in that span is found
+    once, not again on every day.
+    """
+    _runs_left_by_many(40, dwell=True, unnamed=False)
+    # About 183,000 steps, linear in days and runs; 18,600,000 when each
+    # day walked B's runs again: days times runs.
+    assert _runs_left_by_many(400, dwell=True, unnamed=False) < 400_000
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["every run", "by start"])
+def test_a_list_of_later_entities_costs_the_runs_they_name(listed: bool) -> None:
+    """As above, B taking the first 400 runs, and each of the 400 days with
+    an entity of its own naming no run: each day's list is read for the
+    runs its entities name, not every run once per list -- whether A names
+    every run or lists their starts.
+    """
+    _runs_left_by_many(40, dwell=False, unnamed=True, listed=listed)
+    # About 505,000 steps, linear in days and runs; 16,900,000 when each
+    # list walked every run A names: lists times runs.
+    assert _runs_left_by_many(400, dwell=False, unnamed=True, listed=listed) < 1_000_000
