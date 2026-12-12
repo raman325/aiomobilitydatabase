@@ -1009,15 +1009,21 @@ class _Vehicles:
     the trip, the repetition of a frequency-based trip, and the run's
     service day, as matching resolved the vehicle's TripDescriptor (see
     :func:`_dated`); a date-less claim naming no scheduled run keeps a None
-    day and so matches no run. ``by_trip_id`` maps each trip id some
-    vehicle names, and the schedule does not, to that vehicle, or None
-    where two do: how an extra trip, identified by the id its producer
-    minted, finds its vehicle.
+    day and so matches no run. A vehicle naming an exact_times=0 run is
+    keyed there by the repetition whose headway slot holds the start it
+    names, and in ``by_start`` by that start itself; ``crowded`` holds the
+    slots showing more than one run (see :func:`_match_vehicle`). An entry
+    holds None where two vehicles name its key. ``by_trip_id`` maps each
+    trip id some vehicle names, and the schedule does not, to that
+    vehicle, or None where two do: how an extra trip, identified by the id
+    its producer minted, finds its vehicle.
     """
 
     by_vehicle_id: Mapping[str, VehiclePosition]
     by_instance: Mapping[tuple[str, int | None, date | None], VehiclePosition | None]
     by_trip_id: Mapping[str, VehiclePosition | None]
+    by_start: Mapping[tuple[str, int | None, date | None], VehiclePosition | None]
+    crowded: frozenset[tuple[str, int | None, date | None]]
 
 
 def _route_facts(
@@ -1315,36 +1321,56 @@ def _reported_again(
     return any(not other.vehicle_id and other == vehicle for other in claimants)
 
 
-def _vehicle_index(
-    claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
-    positions: Sequence[VehiclePosition],
-    scheduled_trip_ids: Collection[str],
-) -> _Vehicles:
-    """Index live vehicles for matching, by vehicle id and by matched run.
+type _VehicleKey = tuple[str, int | None, date | None]
 
-    Of the claims on one run only the most explicit count (see
-    :func:`_dated`), as for TripUpdates. An instance entry holds None where
-    two of those vehicles claim the same run: that is a genuinely ambiguous
-    feed, not a resolvable one, and guessing would put the wrong vehicle on
-    the map. ``claims`` are the vehicles that claim a run (see
-    :func:`~.rt.vehicle_run_claims`); ``positions`` every vehicle, found by
-    its id. One vehicle reported twice (two feeds, or one url listed
-    twice) is one claimant, not two (see :func:`_reported_again`). The
-    vehicle itself keeps what it reported.
+
+def _claimed(
+    claims: Iterable[tuple[_VehicleKey, _Precedence, VehiclePosition]],
+) -> dict[_VehicleKey, VehiclePosition | None]:
+    """Return each key's vehicle: of its most explicit claims, the one, else None.
+
+    Of the claims on one key only the most explicit count (see
+    :func:`_dated`), as for TripUpdates; two of those vehicles claiming it
+    is a genuinely ambiguous feed, not a resolvable one, and guessing would
+    put the wrong vehicle on the map. One vehicle reported twice (two
+    feeds, or one url listed twice) is one claimant, not two (see
+    :func:`_reported_again`).
     """
-    by_vehicle_id = {
-        vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
-    }
-    best: dict[
-        tuple[str, int | None, date | None], tuple[_Precedence, list[VehiclePosition]]
-    ] = {}
-    for (trip_id, day, secs), precedence, vehicle in claims:
-        key = (trip_id, secs, day)
+    best: dict[_VehicleKey, tuple[_Precedence, list[VehiclePosition]]] = {}
+    for key, precedence, vehicle in claims:
         held = best.get(key)
         if held is None or precedence > held[0]:
             best[key] = (precedence, [vehicle])
         elif precedence == held[0] and not _reported_again(vehicle, held[1]):
             held[1].append(vehicle)
+    return {
+        key: vehicles[0] if len(vehicles) == 1 else None
+        for key, (_precedence, vehicles) in best.items()
+    }
+
+
+def _vehicle_index(
+    claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
+    positions: Sequence[VehiclePosition],
+    scheduled_trip_ids: Collection[str],
+    *,
+    slots: Mapping[_Reference, int] | None = None,
+    crowded: Collection[_VehicleKey] = (),
+) -> _Vehicles:
+    """Index live vehicles for matching, by vehicle id and by matched run.
+
+    ``claims`` are the vehicles that claim a run (see
+    :func:`~.rt.vehicle_run_claims`), each run keyed by the start it names
+    and, through ``slots``, by the repetition whose headway slot holds that
+    start (an exact_times=0 run's; any other's is its start), each key's
+    vehicle found as :func:`_claimed` says. ``crowded`` are the slots
+    showing more than one run. ``positions`` are every vehicle, found by
+    its id. The vehicle itself keeps what it reported.
+    """
+    by_vehicle_id = {
+        vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
+    }
+    slots = slots or {}
     # Only ids the schedule does not know: a vehicle on a scheduled trip
     # rides that trip's run, never an extra trip reusing its id. Only
     # claimants: a vehicle whose start can't be read names no trip's run.
@@ -1356,14 +1382,19 @@ def _vehicle_index(
                 named.append(vehicle)
     return _Vehicles(
         by_vehicle_id,
-        {
-            key: vehicles[0] if len(vehicles) == 1 else None
-            for key, (_precedence, vehicles) in best.items()
-        },
+        _claimed(
+            ((trip_id, slots.get((trip_id, day, secs), secs), day), precedence, vehicle)
+            for (trip_id, day, secs), precedence, vehicle in claims
+        ),
         {
             trip_id: vehicles[0] if len(vehicles) == 1 else None
             for trip_id, vehicles in by_trip.items()
         },
+        _claimed(
+            ((trip_id, secs, day), precedence, vehicle)
+            for (trip_id, day, secs), precedence, vehicle in claims
+        ),
+        frozenset(crowded),
     )
 
 
@@ -1374,14 +1405,19 @@ def _match_vehicle(
     *,
     service_date: date | None,
     vehicles: _Vehicles,
+    slot: int | None = None,
 ) -> VehiclePosition | None:
     """Return the vehicle serving a row, or None if it is not pinnable.
 
     A vehicle id from the row's own realtime prediction wins: that
     prediction was already matched to this exact run. Otherwise the row's
     run is looked up as matching resolved each vehicle's claim: by trip,
-    repetition start and service day, so today's vehicle never lands on
-    tomorrow's row.
+    start and service day, so today's vehicle never lands on tomorrow's
+    row. A vehicle naming the run's own start (``start_secs``) rides it;
+    else, for a run of an exact_times=0 trip, one naming any start in its
+    headway slot (the repetition at ``slot``, by default its start) -- but
+    only where the slot shows that run alone: two runs bunched in one slot
+    are each one a vehicle may be on, and guessing would put it on both.
 
     ``plain_trip_id`` must be the PRODUCER-facing trip id (a repetition's
     template id, not its synthetic ``{trip_id}#{start_secs}`` id). A
@@ -1396,7 +1432,13 @@ def _match_vehicle(
         return None
     if service_date is None:
         return None
-    return vehicles.by_instance.get((plain_trip_id, start_secs, service_date))
+    own = (plain_trip_id, start_secs, service_date)
+    if own in vehicles.by_start:
+        return vehicles.by_start[own]
+    held = own if slot is None else (plain_trip_id, slot, service_date)
+    if held in vehicles.crowded:
+        return None
+    return vehicles.by_instance.get(held)
 
 
 def _selector_index(
@@ -1594,7 +1636,9 @@ class _Claim:
 
     ``order`` is its place in the feed; ``dates`` its service dates in
     order, sorted once, and searched (never walked) by every question
-    about a range of them.
+    about a range of them. ``shift`` bounds how far its modifications can
+    move any time of a run, earlier and later, and ``stops`` holds the
+    stops their replacements name: both read once (see :func:`_claim`).
     """
 
     order: int
@@ -1603,6 +1647,8 @@ class _Claim:
     days: frozenset[date]
     start_secs: tuple[int, ...] | None
     modifications: tuple[Modification, ...]
+    shift: tuple[int, int]
+    stops: frozenset[str]
 
     def names(self, slot: tuple[int, int] | None) -> bool:
         """Whether it selects the run of its trips and dates ``slot`` names.
@@ -1627,6 +1673,70 @@ class _Claim:
         ]
 
 
+@dataclass
+class _DayClaims:
+    """The entities assigning one trip on one day, as its runs ask them.
+
+    ``whole`` is the last of them naming every run (no start_times); the
+    rest that count, ``later``, follow it in feed order, each naming runs
+    by start. A run takes the last of ``later`` naming it, else ``whole``
+    (see :class:`_Owners`). Each run asks ``later`` latest first, a search
+    of each one's starts (:meth:`_Claim.names`), until those questions
+    have cost as much as indexing every start of theirs once -- by start,
+    keeping each start's latest entity -- which is then done, and every
+    run after it searches that one index. So the runs of a day cost at
+    most twice the cheaper of asking every entity of the day per run and
+    indexing their starts, plus a search each, however many entities a
+    feed assigns one trip on one day.
+    """
+
+    whole: _Claim | None
+    later: tuple[_Claim, ...]
+    size: int  # the starts ``later`` names, counted with repeats
+    asked: int = 0
+    starts: list[int] | None = None  # the index: each start once, ascending
+    latest: list[_Claim] = field(default_factory=list)  # each start's entity
+    answers: dict[tuple[int, int], _Claim | None] = field(default_factory=dict)
+
+    def owner(self, slot: tuple[int, int] | None) -> _Claim | None:
+        """Return the entity rebuilding the run ``slot`` names; None if none.
+
+        ``slot`` None asks for ``whole``: the one rebuilding every run no
+        entity of ``later`` names.
+        """
+        if slot is None or not self.later:
+            return self.whole
+        lo, hi = slot
+        if self.starts is None:
+            for claim in reversed(self.later):
+                self.asked += 1
+                if claim.names(slot):
+                    break
+            else:
+                claim = None
+            if self.asked >= self.size:
+                self._index()
+            return claim or self.whole
+        if slot not in self.answers:  # each start is in one slot: read once
+            n = bisect.bisect_left(self.starts, lo)
+            found = None
+            while n < len(self.starts) and self.starts[n] < hi:
+                if found is None or self.latest[n].order > found.order:
+                    found = self.latest[n]
+                n += 1
+            self.answers[slot] = found
+        return self.answers[slot] or self.whole
+
+    def _index(self) -> None:
+        """Index every start of ``later`` once, each with its latest entity."""
+        latest: dict[int, _Claim] = {}
+        for claim in self.later:  # in feed order: a later one overwrites
+            for start in claim.start_secs or ():
+                latest[start] = claim
+        self.starts = sorted(latest)
+        self.latest = [latest[start] for start in self.starts]
+
+
 class _Owners:
     """Which entity's detour each run takes.
 
@@ -1637,32 +1747,53 @@ class _Owners:
     which the run does), and the run its start_times name (see
     :meth:`_Claim.names`). Where a feed assigns a run to several anyway,
     the last in feed order rebuilds it, as the later of two TripUpdates
-    for one run wins. Asked run by run, never walked per trip and day: of
-    the entities naming the trip and those listing the day, whichever are
-    fewer, latest first -- each a hashed lookup, and for one listing
-    start_times a search of them (:meth:`_Claim.names`). No index by trip
-    and day: one entity naming many trips on many days would make it the
-    product of the two.
+    for one run wins. The entities assigning a trip on a day are found
+    once (:meth:`day`), from those naming the trip or those listing the
+    day, whichever are fewer -- never from an index by trip and day, which
+    one entity naming many trips on many days would make the product of
+    the two -- and its runs ask them as :class:`_DayClaims` says.
     """
 
     def __init__(self, entities: Sequence[TripModifications]) -> None:
         self.claims: list[_Claim] = []  # in feed order
         self.by_trip: dict[str, list[_Claim]] = {}
         self.by_date: dict[date, list[_Claim]] = {}
+        self._days: dict[tuple[str, date], _DayClaims] = {}
         for order, entity in enumerate(entities):
-            claim = _Claim(
-                order,
-                entity.trip_ids,
-                tuple(sorted(entity.service_dates)),
-                entity.service_dates,
-                entity.start_secs,
-                tuple(entity.modifications),
-            )
+            claim = _claim(order, entity)
             self.claims.append(claim)
             for trip_id in entity.trip_ids:
                 self.by_trip.setdefault(trip_id, []).append(claim)
             for day in claim.dates:
                 self.by_date.setdefault(day, []).append(claim)
+
+    def day(self, trip_id: str, service_date: date) -> _DayClaims:
+        """Return the entities assigning ``trip_id`` on ``service_date``."""
+        key = (trip_id, service_date)
+        if (found := self._days.get(key)) is None:
+            named = self.by_trip.get(trip_id, [])
+            listing = self.by_date.get(service_date, [])
+            assigning = (
+                [claim for claim in named if service_date in claim.days]
+                if len(named) <= len(listing)
+                else [claim for claim in listing if trip_id in claim.trip_ids]
+            )
+            whole = next(
+                (
+                    n
+                    for n in range(len(assigning) - 1, -1, -1)
+                    if assigning[n].start_secs is None
+                ),
+                None,
+            )
+            later = tuple(assigning if whole is None else assigning[whole + 1 :])
+            found = _DayClaims(
+                None if whole is None else assigning[whole],
+                later,
+                sum(len(claim.start_secs or ()) for claim in later),
+            )
+            self._days[key] = found
+        return found
 
     def owner(
         self, trip_id: str, service_date: date, slot: tuple[int, int] | None
@@ -1673,37 +1804,38 @@ class _Owners:
         that day (no start_times): the one rebuilding those no later entity
         names by start.
         """
-        named = self.by_trip.get(trip_id)
-        listing = self.by_date.get(service_date)
-        if not named or not listing:
-            return None
-        if len(named) <= len(listing):
-            return next(
-                (
-                    claim
-                    for claim in reversed(named)
-                    if service_date in claim.days and claim.names(slot)
-                ),
-                None,
-            )
-        return next(
-            (
-                claim
-                for claim in reversed(listing)
-                if trip_id in claim.trip_ids and claim.names(slot)
-            ),
-            None,
-        )
+        return self.day(trip_id, service_date).owner(slot)
 
-    def later(self, claim: _Claim, trip_id: str, service_date: date) -> list[_Claim]:
-        """Return the entities after ``claim`` naming runs of the trip by start."""
-        return [
-            other
-            for other in self.by_trip.get(trip_id, ())
-            if other.order > claim.order
-            and other.start_secs is not None
-            and service_date in other.days
-        ]
+
+def _claim(order: int, entity: TripModifications) -> _Claim:
+    """Read one entity, ``order``-th in its feed, as its runs ask it.
+
+    Each modification moves a time once at most (see
+    :func:`_apply_modification`): by its propagated delay (a call after
+    its span), or by a travel time (a replacement it times from the call
+    before) -- never both. However they chain, the sum over them of the
+    farthest each can move bounds every move, earlier and later.
+    """
+    earliest = latest = 0
+    stops: set[str] = set()
+    for modification in entity.modifications:
+        moves = [modification.propagated_delay_seconds]
+        for replacement in modification.replacements:
+            stops.add(replacement.stop_id)
+            if replacement.travel_time_to_stop is not None:
+                moves.append(replacement.travel_time_to_stop)
+        earliest += min(0, *moves)
+        latest += max(0, *moves)
+    return _Claim(
+        order,
+        entity.trip_ids,
+        tuple(sorted(entity.service_dates)),
+        entity.service_dates,
+        entity.start_secs,
+        tuple(entity.modifications),
+        (earliest, latest),
+        frozenset(stops),
+    )
 
 
 def _names(starts: Sequence[int], lo: int, hi: int) -> bool:
@@ -2246,15 +2378,25 @@ def _latest_start(template: FrequencyTemplate) -> int:
 
 
 def _reference_start(template: FrequencyTemplate) -> int:
-    """Return the repetition a repeating trip's detour is read from.
+    """Return the repetition whose schedule bounds a repeating trip's runs.
 
     Its first leaving no call untimed (see :class:`FrequencyTemplate`),
-    else its last, leaving the fewest: the earliest so, as the least far
-    from its day's start.
+    else its last, leaving the fewest -- every other run's timed calls
+    are among its -- the earliest so, as the least far from its day's
+    start.
     """
     repetitions = template.repetitions
     first = repetitions.earliest_from(repetitions.anchor - template.times[0])
     return _latest_start(template) if first is None else first
+
+
+def _from_earliest(template: FrequencyTemplate) -> Iterator[int]:
+    """Yield a repeating trip's starts in a day, earliest first, as asked."""
+    repetitions = template.repetitions
+    start = repetitions.earliest_from(0)
+    while start is not None:
+        yield start
+        start = repetitions.earliest_from(start + 1)
 
 
 def _run_slot(
@@ -2277,20 +2419,25 @@ def _run_slot(
 
 @dataclass(frozen=True)
 class _Family:
-    """The runs of one trip one entity may detour, and what it does to them.
+    """The runs of one trip one entity may detour, and where they can call.
 
-    Read from one run of the trip, on a reference day
-    (:meth:`StaticIndex.reference_calls`): a run's times are its day's
-    start plus offsets every run of the trip shares (a repetition's moved
-    by its start), so the detour moves each call of every run as it moves
-    the reference's (a repeating trip's, see :func:`_reference_start`).
-    ``piece.shown`` holds the calls a board reads of the
-    reference rebuilt, offsets from its start: those any run can show (one
-    near an end of datetime only loses some). ``static`` is the least and
-    greatest offset of the reference's scheduled times; ``last`` the last
-    of the entity's dates the trip's service can run on. ``template`` None:
-    a plain trip, whose run starts with its day and is named by ``first``,
-    its first departure.
+    Read from one run of the trip on a reference day, ``reference``
+    (:meth:`StaticIndex.reference_calls`; a repeating trip's, see
+    :func:`_reference_start`), and never rebuilt to answer a query: a
+    run's times are its day's start plus offsets every run of the trip
+    shares (a repetition's moved by its start), less any it loses -- a
+    repetition starting before its first arrival's dwell ends loses that
+    arrival, a run near an end of datetime the times past it. So
+    ``static``, the least and greatest offset of the reference's scheduled
+    times (one losing the fewest), bounds every run's, and the entity's
+    ``shift`` (see :func:`_claim`) how far its detour can move them:
+    together they say which runs can show a call in a slice of a query's
+    window, each then rebuilt on its own day (see :meth:`_Detours.cover`),
+    so no run's detour is ever predicted from another run's. ``stops``
+    holds every stop a run can call at: the trip's, and the entity's
+    replacements. ``last`` is the last of the entity's dates the trip's
+    service can run on. ``template`` None: a plain trip, whose run starts
+    with its day and is named by ``first``, its first departure.
     """
 
     claim: _Claim
@@ -2298,10 +2445,9 @@ class _Family:
     template: FrequencyTemplate | None
     first: int | None
     reference: TripInstanceCalls
-    calls: tuple[TripCall, ...]
-    piece: _Piece
     static: tuple[int, int]
     last: date
+    stops: frozenset[str]
 
     def starts(self) -> tuple[int, int]:
         """Return the least and greatest start of one of its runs in a day."""
@@ -2325,19 +2471,41 @@ class _Family:
             min(_date_near(hi, _DAY_START_SPREAD - first - least), self.last),
         )
 
+    def reach(
+        self, day_start: datetime, lo: datetime, hi: datetime, shift: tuple[int, int]
+    ) -> tuple[int, int]:
+        """Return the starts whose runs can place a time in ``[lo, hi]``.
+
+        On the day starting ``day_start``, each time moved by up to
+        ``shift``: those from the first to the second, inclusive.
+        """
+        least = -((day_start - lo) // _SECOND)
+        most = (hi - day_start) // _SECOND
+        return least - self.static[1] - shift[1], most - self.static[0] - shift[0]
+
+    def may_show(self, want: _Want) -> bool:
+        """Whether a call of one of its runs can be one ``want`` shows."""
+        if isinstance(want, _JourneyWant):
+            return want.origin in self.stops and want.destination in self.stops
+        return (
+            want.routes is None or self.reference.route_id in want.routes
+        ) and not want.stops.isdisjoint(self.stops)
+
     def slot(self, start: int | None) -> tuple[bool, tuple[int, int] | None]:
         """Return whether ``start`` names a run of its trip, and its slot."""
         return _run_slot(self.template, self.first, start)
 
-    def ceiling(self, offsets: Sequence[int]) -> datetime:
-        """Return the latest one of ``offsets`` of its runs can depart.
+    def ceiling(self) -> datetime:
+        """Return the latest a call of one of its runs can depart.
 
         An upper bound: its last date's latest start, as late as that day
-        can begin; never past the last instant a query reads.
+        can begin, moved as late as its detour can; never past the last
+        instant a query reads.
         """
         day = datetime(self.last.year, self.last.month, self.last.day, tzinfo=UTC)
+        latest = self.starts()[1] + self.static[1] + self.claim.shift[1]
         try:
-            when = day + timedelta(days=1, seconds=self.starts()[1] + max(offsets))
+            when = day + timedelta(days=1, seconds=latest)
         except OverflowError:
             return _LATEST_INSTANT
         return min(when, _LATEST_INSTANT)
@@ -2351,14 +2519,12 @@ def _family(
     first: int | None,
     reference: TripInstanceCalls,
     last_service: date | None,
-    rt_stops: Mapping[str, Stop],
-    stops_by_id: Mapping[str, Stop],
 ) -> _Family | None:
     """Return the runs of ``source`` ``claim`` may detour; None if none.
 
-    None where its start_times name no run of the trip, where it changes
-    nothing, or where none of its dates falls before the trip's service
-    ends.
+    None where its start_times cannot name a plain trip's run, or where
+    none of its dates falls before the trip's service ends. Nothing is
+    rebuilt: a query rebuilds the runs it reaches.
     """
     if template is None:
         _named, slot = _run_slot(None, first, None)
@@ -2366,15 +2532,9 @@ def _family(
             return None
         start = 0
     else:
-        if (
-            claim.start_secs is not None
-            and next(template.repetitions.named_by(claim.start_secs), None) is None
-        ):
-            return None
         assert reference.start_secs is not None
         start = reference.start_secs
-    calls = _modified_calls(reference, claim.modifications, rt_stops, stops_by_id)
-    if calls == reference.calls or last_service is None:
+    if last_service is None:
         return None
     n = bisect.bisect_right(claim.dates, last_service)
     if not n:
@@ -2391,17 +2551,9 @@ def _family(
         template=template,
         first=first,
         reference=reference,
-        calls=tuple(calls),
-        piece=_Piece(
-            start,
-            start,
-            start,
-            True,
-            _shown_calls(reference, calls, start),
-            reference.route_id,
-        ),
         static=(min(times), max(times)) if times else (0, 0),
         last=claim.dates[n - 1],
+        stops=frozenset(call.stop_id for call in reference.calls) | claim.stops,
     )
 
 
@@ -2416,9 +2568,11 @@ class _Detours:
     repeat -- is rebuilt as a query reaches it (:meth:`cover`): one with a
     call a slice of the query's window can show, or a scheduled row the
     slice read, which a detour hides wherever it moves the run. Which of
-    an entity's days a slice can reach, each of ``families`` says by
-    bisection over the entity's dates, so a slice's work is the runs it
-    can show, never the trips times the days a message names. A
+    an entity's days and runs a slice can reach, each of ``families`` says
+    from its schedule and the entity's shift -- by bisection over the
+    entity's dates, then by start -- so a slice's work is the runs that
+    can show a call there, never the trips times the days a message
+    names, nor the trips times the modifications. A
     repeating trip's runs of one day are a :class:`_Repeating`, made as a
     slice first reaches that day, the schedule it hides left out of every
     read (:meth:`skips`). Each run is rebuilt exactly as if up front, so
@@ -2448,6 +2602,8 @@ class _Detours:
     _removed: frozenset[TripUpdateKey] = frozenset()
     _handled: dict[tuple[str, date], set[int]] = field(default_factory=dict)
     _named: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
+    # Whether an entity's days are all a later one's (by order): see _takes.
+    _covers: dict[tuple[int, int], bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         updates = self.updates
@@ -2514,10 +2670,11 @@ class _Detours:
         if key not in self.repeating:
             found = None
             assert family.template is not None
-            owner = self.owners.owner(family.source, day, None)
+            claims = self.owners.day(family.source, day)
+            owner = claims.whole
             if owner is not None:
                 exceptions = set(self._handled.get(key, ()))
-                for later in self.owners.later(owner, family.source, day):
+                for later in claims.later:
                     exceptions |= self._named_by(family, later)
                 found = (
                     owner,
@@ -2654,9 +2811,15 @@ class _Detours:
         )
         skip: dict[tuple[str, date], list[tuple[int, int]]] = {}
         for family, days in reached:
+            least, latest = family.starts()
             for day in days:
                 day_start = day_starts.get((family.source, day))
-                unit = None if day_start is None else self._unit(family, day, day_start)
+                if day_start is None:
+                    continue
+                first, last = family.reach(day_start, lo, hi, (0, 0))
+                if max(first, least) > min(last, latest):
+                    continue  # no scheduled time of that day's runs is there
+                unit = self._unit(family, day, day_start)
                 if unit is None:
                     continue
                 for piece in await self._pieces(unit):
@@ -2700,30 +2863,26 @@ class _Detours:
                 family.template is None or claim.start_secs is not None
             ):
                 todo[source, day, start] = claim.modifications
-        reached: list[tuple[_Family, list[int], tuple[date, ...]]] = []
+        # Which runs can show a wanted call there is bounded from each
+        # family's schedule and its entity's shift alone: by bisection over
+        # its dates, then on each day by start. Only the runs within are
+        # rebuilt, each on its own day, which says exactly what it shows.
+        reached: list[tuple[_Family, tuple[date, ...]]] = []
         for family in self.families:
-            offsets = [
-                offset for want in wants for offset in want.offsets(family.piece)
-            ]
-            if offsets:
-                days = family.days(lo, hi, min(offsets), max(offsets))
-                reached.append((family, offsets, days))
+            if any(family.may_show(want) for want in wants):
+                (least, most), (early, late) = family.static, family.claim.shift
+                if days := family.days(lo, hi, least + early, most + late):
+                    reached.append((family, days))
         day_starts = await self._day_starts(
-            (family.source, day) for family, _offsets, days in reached for day in days
+            (family.source, day) for family, days in reached for day in days
         )
-        for family, offsets, days in reached:
+        for family, days in reached:
             for day in days:
                 day_start = day_starts.get((family.source, day))
                 if day_start is not None:
                     todo.update(
                         await self._showing(
-                            family,
-                            day,
-                            day_start,
-                            lo=lo,
-                            hi=hi,
-                            offsets=offsets,
-                            wants=wants,
+                            family, day, day_start, lo=lo, hi=hi, wants=wants
                         )
                     )
         await self._build(todo)
@@ -2736,25 +2895,28 @@ class _Detours:
         *,
         lo: datetime,
         hi: datetime,
-        offsets: Sequence[int],
         wants: Sequence[_Want],
     ) -> dict[TripUpdateKey, tuple[Modification, ...]]:
-        """Return ``family``'s runs on ``day`` showing a wanted call there.
+        """Return ``family``'s runs on ``day`` that may show a wanted call there.
 
-        Those with a call at one of ``offsets`` (those ``wants`` shows)
-        departing in ``[lo, hi]``, with their modifications.
+        With their modifications: each run whose times, moved as far as
+        its entity's detour can (see :meth:`_Family.reach`), can fall in
+        ``[lo, hi]`` -- to be rebuilt, which says what it shows -- but of a
+        repeating trip's runs an entity rebuilds whole, only those whose
+        rebuild shows a call ``wants`` does (see :meth:`_starts_showing`).
         """
         claim = family.claim
         source = family.source
-        least = -((day_start - lo) // _SECOND)
-        most = (hi - day_start) // _SECOND
+        first, last = family.reach(day_start, lo, hi, claim.shift)
         if family.template is None:
             _named, slot = family.slot(None)
-            shows = any(least <= offset <= most for offset in offsets)
-            if shows and self.owners.owner(source, day, slot) is claim:
+            if first <= 0 <= last and self.owners.owner(source, day, slot) is claim:
                 return {(source, day, None): claim.modifications}
             return {}
         if claim.start_secs is None:
+            least, latest = family.starts()
+            if max(first, least) > min(last, latest):
+                return {}
             unit = self._unit(family, day, day_start)
             if unit is None:
                 return {}
@@ -2764,7 +2926,7 @@ class _Detours:
             }
         found: dict[TripUpdateKey, tuple[Modification, ...]] = {}
         for start in family.template.repetitions.named_by(
-            claim.start_secs, least - max(offsets), most - min(offsets)
+            claim.start_secs, first, last
         ):
             _named, slot = family.slot(start)
             if self.owners.owner(source, day, slot) is claim:
@@ -2789,34 +2951,93 @@ class _Detours:
 
         None when none can. The bound a query's scan reads to, as the
         schedule's ceiling is (see :func:`_horizons`): a stop only a detour
-        serves has no scheduled ceiling at all. An upper bound (see
-        :meth:`_Family.ceiling`): the scan stops as early once its boards
-        settle.
+        serves has no scheduled ceiling at all. An upper bound, from every
+        trip whose runs may call there (see :meth:`_Family.ceiling`),
+        nothing rebuilt: the scan stops as early once its boards settle.
         """
         return max(
-            (
-                family.ceiling(offsets)
-                for family in self.families
-                if (offsets := want.offsets(family.piece))
-            ),
+            (family.ceiling() for family in self.families if family.may_show(want)),
             default=None,
         )
 
-    def every_run(self) -> list[RealtimeTrip]:
+    async def _takes(self, family: _Family) -> bool:
+        """Whether ``family``'s entity rebuilds a run of its trip.
+
+        One on a day the trip's service runs, which no later entity takes
+        (see :class:`_Owners`) and realtime doesn't remove. Its days are
+        asked in order until one has such a run, but one a later entity
+        naming every run of the trip takes wherever it names the trip --
+        the same entity, on all its days: asked once per pair -- has none.
+        Overlaps the spec rules out ("a trip MUST NOT be assigned to more
+        than one TripModifications object" on a day) alone ask more than
+        a day or two.
+        """
+        claim, source = family.claim, family.source
+        for day in claim.dates_within(date.min, family.last):
+            claims = self.owners.day(source, day)
+            later = claims.whole
+            if later is not None and later.order > claim.order:
+                pair = (claim.order, later.order)
+                if pair not in self._covers:
+                    self._covers[pair] = claim.days <= later.days
+                if self._covers[pair]:
+                    return False  # taken wherever it names the trip
+                continue
+            if self._first_taken(family, claims, day) and (
+                await self._day_starts([(source, day)])
+            ):
+                return True
+        return False
+
+    def _first_taken(self, family: _Family, claims: _DayClaims, day: date) -> bool:
+        """Whether ``family``'s entity takes one of its trip's runs on ``day``.
+
+        Of those it names, the first neither a later entity names nor
+        realtime removes: each passed over is one of those, so the search
+        is bounded by them.
+        """
+        claim, source = family.claim, family.source
+        starts: Iterable[int | None]
+        if family.template is None:
+            starts = (None,)
+        elif claim.start_secs is not None:
+            starts = family.template.repetitions.named_by(claim.start_secs)
+        else:
+            starts = _from_earliest(family.template)
+        for start in starts:
+            _named, slot = family.slot(start)
+            if (
+                claims.owner(slot) is claim
+                and (source, day, start) not in self._removed
+            ):
+                return True
+        return False
+
+    async def every_run(self) -> list[RealtimeTrip]:
         """Return each trip as each entity's detour rebuilds it, on no day.
 
         For a question about where detoured runs call, not when (see
         :meth:`TransitFeedHandle.get_board_alerts`) -- as the schedule's
         part of the answer is where its trips call, whichever days they
-        run: each trip's reference run rebuilt (see :class:`_Family`).
+        run: each trip's reference run rebuilt (see :class:`_Family`), by
+        each entity that rebuilds one of its runs (see :meth:`_takes`).
+        An entity a later one overrides wherever it names the trip
+        rebuilds none, and is no part of the answer.
         """
         no_update = TripUpdateEntry(
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
-        return [
-            _detoured_run(family.reference, list(family.calls), no_update)
-            for family in self.families
-        ]
+        found = []
+        for family in self.families:
+            if not await self._takes(family):
+                continue
+            reference = family.reference
+            calls = _modified_calls(
+                reference, family.claim.modifications, self.rt_stops, self.stops_by_id
+            )
+            if calls != reference.calls:
+                found.append(_detoured_run(reference, calls, no_update))
+        return found
 
 
 def _wheelchair(
@@ -2840,20 +3061,21 @@ def _realtime_vehicle(
     """Return the vehicle running a realtime-only trip.
 
     A replacement is the run it replaces, matched exactly as that run is:
-    by its trip, repetition and service day -- an exact_times=0 run by the
-    repetition whose slot holds its start, as a vehicle names it (see
-    :meth:`StaticIndex.slot_starts`). An extra trip by its own vehicle id,
+    by its trip, repetition and service day -- an exact_times=0 run by its
+    own start, else the repetition whose slot holds it, as a vehicle names
+    it (see :func:`_match_vehicle`). An extra trip by its own vehicle id,
     else the one vehicle naming the trip id its producer minted for it.
     """
     named = trip.replaces
     if named is not None:
-        source_trip_id, service_date, start_secs = named
+        source_trip_id, service_date, slot = named
         return _match_vehicle(
             trip.vehicle_id,
             source_trip_id,
-            start_secs,
+            slot if trip.run is None else trip.run[2],
             service_date=service_date,
             vehicles=vehicles,
+            slot=slot,
         )
     if trip.vehicle_id and (vehicle := vehicles.by_vehicle_id.get(trip.vehicle_id)):
         return vehicle
@@ -5365,14 +5587,6 @@ class TransitFeedHandle:
         vehicle_slots = await self._index_read(
             self._index.slot_starts, [reference for reference, _p, _v in claims]
         )
-        claims = [
-            (
-                (trip_id, day, vehicle_slots.get((trip_id, day, secs), secs)),
-                precedence,
-                vehicle,
-            )
-            for (trip_id, day, secs), precedence, vehicle in claims
-        ]
         updates = indexed_trip_updates(record for _, record in ranked)
         # An exact_times=0 run is named by a start that "may be arbitrary":
         # it takes the place of the repetition whose headway slot holds that
@@ -5466,7 +5680,25 @@ class TransitFeedHandle:
                 sorted({vehicle.trip_id for vehicle in positions if vehicle.trip_id}),
             )
         )
-        return updates, _vehicle_index(claims, positions, scheduled_trip_ids), detours
+        # The slots more than one run is shown in: each run of an
+        # exact_times=0 trip, and each replacement of one, in its slot.
+        shown = Counter(
+            trip.replaces
+            for trip in updates.realtime_trips
+            if trip.run is not None and trip.replaces is not None
+        )
+        found = _vehicle_index(
+            claims,
+            positions,
+            scheduled_trip_ids,
+            slots=vehicle_slots,
+            crowded={
+                (source, slot, day)
+                for (source, day, slot), runs in shown.items()
+                if runs > 1
+            },
+        )
+        return updates, found, detours
 
     async def _detours(
         self,
@@ -6691,10 +6923,10 @@ class TransitFeedHandle:
         TripUpdates address, their predictions moving from
         ``updates.trips`` onto them (None where the detour changes
         nothing). Every other run is left to the returned families -- each
-        trip an entity names, and what its detour does to it, read from
-        one run (see :class:`_Family`) -- rebuilt only as a query reaches
-        it (see :class:`_Detours`), however many trips and days the
-        message names. Caller holds the reader guard.
+        trip an entity names, and where its runs can call, read from its
+        schedule, with nothing rebuilt (see :class:`_Family`) -- rebuilt
+        only as a query reaches it (see :class:`_Detours`), however many
+        trips and days the message names. Caller holds the reader guard.
         """
         source_ids = sorted(owners.by_trip)
         if not source_ids:
@@ -6703,17 +6935,12 @@ class TransitFeedHandle:
             relevant = await self._index_read(
                 self._index.trips_serving, source_ids, sorted(wanted_stops)
             )
-            # Each entity's replacement stops read once, then its trips: a
-            # walk of the message, never of trips times modifications.
-            wanted = frozenset(wanted_stops)
+            # Each entity's replacement stops, read once (see _claim), then
+            # its trips: never trips times modifications.
             relevant |= {
                 source_id
                 for claim in owners.claims
-                if any(
-                    replacement.stop_id in wanted
-                    for modification in claim.modifications
-                    for replacement in modification.replacements
-                )
+                if not claim.stops.isdisjoint(wanted_stops)
                 for source_id in claim.trip_ids
             }
             source_ids = sorted(relevant)
@@ -6747,8 +6974,6 @@ class TransitFeedHandle:
                     first=plain_starts.get(source),
                     reference=reference,
                     last_service=last_dates.get(reference.service_id),
-                    rt_stops=rt_stops,
-                    stops_by_id=stops_by_id,
                 )
             )
             is not None
@@ -7118,7 +7343,7 @@ class TransitFeedHandle:
                 )
                 # Where every detoured run calls: a repeating trip's runs
                 # each stood for by one with the same calls.
-                detoured = [*updates.realtime_trips, *detours.every_run()]
+                detoured = [*updates.realtime_trips, *await detours.every_run()]
                 for (stop_ids, route_ids), calls in zip(
                     boards, board_calls, strict=True
                 ):

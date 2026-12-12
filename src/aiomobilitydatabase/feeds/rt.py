@@ -524,7 +524,7 @@ class TripModifications:
     # None where the entity lists none (every run of its trips), empty
     # where none of those it lists parses (none).
     start_secs: tuple[int, ...] | None
-    modifications: list[Modification]
+    modifications: list[Modification]  # those that can be read: maybe none
 
 
 _RT_BOARDING = {
@@ -592,7 +592,12 @@ def trip_modifications_from_message(
     """Trip modifications, one record per entity, in feed order.
 
     Its trips are those every one of its selected_trips groups names: a
-    trip two groups name is still detoured once.
+    trip two groups name is still detoured once. An entity naming trips and
+    dates is kept whatever its modifications: they assign it those trips
+    on those dates ("a trip MUST NOT be assigned to more than one
+    TripModifications object"), so one with no modification that can be
+    read still takes its runs, and changes nothing -- as one whose
+    modifications name no call of the trip does.
 
     service_dates parse leniently: a malformed date degrades to "not this
     day" rather than failing the message, like every other RT descriptor.
@@ -621,7 +626,7 @@ def trip_modifications_from_message(
                 propagated_delay_seconds=modification.propagated_modification_delay,
                 replacements=[
                     ReplacementCall(
-                        stop_id=replacement.stop_id,
+                        stop_id=stop_id,
                         travel_time_to_stop=(
                             replacement.travel_time_to_stop
                             if replacement.HasField("travel_time_to_stop")
@@ -629,7 +634,7 @@ def trip_modifications_from_message(
                         ),
                     )
                     for replacement in modification.replacement_stops
-                    if plain_text(replacement.stop_id)
+                    if (stop_id := plain_text(replacement.stop_id))
                 ],
             )
             for modification in modifications.modifications
@@ -639,8 +644,6 @@ def trip_modifications_from_message(
             or modification.end_stop_selector.HasField("stop_sequence")
             or plain_text(modification.end_stop_selector.stop_id)
         ]
-        if not parsed:
-            continue
         dates = frozenset(
             parsed_date
             for raw in modifications.service_dates
@@ -672,8 +675,8 @@ def trip_modifications_from_message(
         if trip_ids := frozenset(
             trip_id
             for selected in modifications.selected_trips
-            for trip_id in selected.trip_ids
-            if plain_text(trip_id)
+            for raw in selected.trip_ids
+            if (trip_id := plain_text(raw))
         ):
             found.append(
                 TripModifications(

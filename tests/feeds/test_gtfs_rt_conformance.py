@@ -2464,10 +2464,10 @@ def test_a_frequency_based_run_rides_a_vehicle_naming_any_start_in_its_slot() ->
     ]
 
 
-def test_two_vehicles_naming_one_slot_name_one_run_and_ride_none() -> None:
-    """Vehicles naming 08:00 and 08:03 both name the 08:00 repetition: two
-    vehicles claiming one run is an ambiguous feed, and neither is put on
-    it -- not the one whose start happens to match the run's.
+def test_a_vehicle_naming_a_run_s_own_start_rides_it_and_no_other() -> None:
+    """Vehicles naming 08:00 and 08:03 both name the 08:00 repetition's
+    slot, where the 08:03 run is shown: the one naming the run's own start
+    rides it, and the other, matched by its slot alone, rides none.
     """
     stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
     trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
@@ -2478,7 +2478,59 @@ def test_two_vehicles_naming_one_slot_name_one_run_and_ride_none() -> None:
         [_slot_vehicles(stamp, "08:00:00", "08:03:00")],
     )
     assert _riders(board) == [
+        ("T#28980", _at(3), "BUS-0803"),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+def test_two_vehicles_naming_only_a_run_s_slot_ride_none() -> None:
+    """Vehicles naming 08:01 and 08:05 both name the 08:00 repetition's
+    slot, and neither the 08:03 run's own start: two vehicles claiming one
+    run is an ambiguous feed, and neither is put on it.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, "08:01:00", "08:05:00")],
+    )
+    assert _riders(board) == [
         ("T#28980", _at(3), None),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("named", "riders"),
+    [
+        pytest.param("08:07:00", (None, "BUS-0807"), id="its own start"),
+        pytest.param("08:05:00", (None, None), id="its slot alone"),
+    ],
+)
+def test_one_vehicle_rides_at_most_one_of_two_bunched_runs(
+    named: str, riders: tuple[str | None, str | None]
+) -> None:
+    """The 08:03 and 08:07 runs are both shown in the 08:00 repetition's
+    slot. A vehicle naming one's own start rides that one alone; one
+    naming only the slot could be on either, and rides neither.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(
+        _slot_update("08:03:00"), _slot_update("08:07:00"), timestamp=stamp
+    )
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, named)],
+    )
+    assert _riders(board) == [
+        ("T#28980", _at(3), riders[0]),
+        ("T#29220", _at(7), riders[1]),
         ("T#29400", _at(10), None),
         ("T#30000", _at(20), None),
     ]
@@ -3057,6 +3109,42 @@ def test_a_detour_modifies_only_days_its_trip_runs() -> None:
     _detour(message, start=2, end=2, replacements=[("S3", 300)])
     message.entity[-1].trip_modifications.service_dates.append("20280105")
     assert [row[0] for row in _detoured_board(message)] == ["S0", "S3", "S2"]
+
+
+@pytest.mark.parametrize("later", ["names no call", "has an empty end"])
+def test_a_later_entity_that_changes_nothing_still_takes_the_run(later: str) -> None:
+    """Two entities assign T on 07-30: the later one takes the run, as
+    every run takes the last entity selecting it, whether its modification
+    names no call of T (stop_sequence 9) or is dropped as it is read (an
+    end selector sent empty): either way it changes nothing, so the first
+    entity's S3 does not show and T keeps its schedule.
+    """
+    message = _descriptor_message()
+    _detour(message, start=2, end=2, replacements=[("S3", 300)])
+    if later == "names no call":
+        _detour(message, start=9, end=9, replacements=[("S3", 300)])
+    else:
+        _detour(message, start=2, end=2, replacements=[("S3", 300)])
+        message.entity[-1].trip_modifications.modifications[
+            0
+        ].end_stop_selector.ClearField("stop_sequence")
+    assert [row[0] for row in _detoured_board(message)] == ["S0", "S1", "S2"]
+
+
+def test_a_detour_s_padded_ids_are_read_trimmed() -> None:
+    """Every id is read trimmed, as a static cell is: a selected trip " T\t"
+    is T, and a replacement stop " S3 " is S3 -- so the detour takes S1's
+    place with S3, as with the ids sent bare.
+    """
+    padded = _descriptor_message()
+    _detour(padded, start=2, end=2, replacements=[(" S3 ", 300)])
+    selection = padded.entity[-1].trip_modifications.selected_trips[0]
+    selection.trip_ids[0] = " T\t"
+    bare = _descriptor_message()
+    _detour(bare, start=2, end=2, replacements=[("S3", 300)])
+    board = _detoured_board(padded)
+    assert [row[0] for row in board] == ["S0", "S3", "S2"]
+    assert board == _detoured_board(bare)
 
 
 def test_a_modification_with_an_empty_end_selector_is_dropped() -> None:

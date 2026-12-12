@@ -205,9 +205,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   slot is deleted, not at all). Every descriptor names such a run the
   same way -- a TripUpdate's, a detour's `start_times`, a vehicle's, an
   alert's trip: by the repetition whose headway slot holds its start, so
-  a vehicle or a trip alert naming any start in the slot is that
-  repetition's, and goes with every run shown in its place (one whose
-  update names its vehicle keeps that one). A vehicle alone, with no
+  a trip alert naming any start in the slot is that repetition's, and
+  goes with every run shown in its place. A vehicle is on one run at
+  most: one naming a run's own start rides that run, and one naming
+  another start in its slot rides the run shown there only where it is
+  the only one (of two bunched runs it could be on either, and rides
+  neither); two vehicles naming one run ride none of it, and a run whose
+  update names its vehicle keeps that one. A vehicle alone, with no
   update for its run, adds no run. A start in no slot, or on a day the
   trip does not run, names no run.
 - **Schedule data means what GTFS says it means**: stop times are in
@@ -406,7 +410,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one entity on a service date; where a feed assigns one anyway, each run
   takes the detour of the last entity selecting it, in feed order, as the
   later of two TripUpdates for a run wins: several entities' modifications
-  are never combined. A
+  are never combined. An entity's trips and dates select its runs whatever
+  its modifications, so one none of whose modifications applies (each
+  naming no call of the trip, or dropped as read) still takes them, and
+  leaves them on their schedule. A
   replacement stop without `travel_time_to_stop` is left out rather than
   given an interpolated time. A modification's selectors name calls of
   the trip's schedule before any detour: a `stop_sequence` names its call
@@ -421,12 +428,15 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `service_dates`, and however often they repeat (one naming a frequency
   trip without `start_times` detours every repetition on its days), a
   query rebuilds only the runs that can show a call in the slices of its
-  window it reads -- each trip's detour learned once, from one run, and
-  the entity's dates searched, never walked -- and never reads the
-  schedule a repeating trip's detour hides, so its work grows with its
-  window and the rows it shows, as without the detour: an open-ended
-  board at a stop the detour takes out of every run comes back empty at
-  once. Rebuilt journeys, like
+  window it reads -- found from each trip's schedule and how far the
+  entity's modifications can move it, read once, and the entity's dates
+  searched, never walked; each run is then rebuilt on its own day, so a
+  repetition starting before its first stop's dwell ends, whose
+  departure stands in for its arrival, is timed as itself -- and never
+  reads the schedule a repeating trip's detour hides, so its work grows
+  with its window and the rows it shows, as without the detour: an
+  open-ended board at a stop the detour takes out of every run comes back
+  empty at once. Rebuilt journeys, like
   every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
@@ -639,8 +649,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
   DUPLICATED copies, and trips a TripModifications detour rebuilds (as on
   any of its days: where the detour has a trip call, as the schedule's
-  calls are where its trips call, whichever days they run) -- read as
-  `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  calls are where its trips call, whichever days they run; a detour only
+  where it rebuilds a run, so not where a later entity takes every run it
+  names) -- read as `get_arrivals` reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the
   call's `direction_id` -- at the stop and at the stop's parent station (a
   stop only realtime defines takes its parent from realtime, as rows do).
