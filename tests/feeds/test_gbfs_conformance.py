@@ -748,7 +748,7 @@ async def test_file_names_of_a_catalog_handle_without_endpoints_are_none(
 # -- Blank text is no text --------------------------------------------------------
 
 
-@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\u00a0", "\u3000"])
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\x01", "\x1f "])
 def test_blank_text_is_none(blank: str) -> None:
     """Empty or whitespace-only text -- a 2.x string or a 3.0 localized
     entry -- is no text, as a blank GTFS stop name is no name."""
@@ -757,10 +757,25 @@ def test_blank_text_is_none(blank: str) -> None:
     assert _localized([{"text": blank, "language": "en"}]) is None
 
 
+@pytest.mark.parametrize("text", ["\u00a0", "\u3000", " \u2028 "])
+def test_other_unicode_whitespace_is_text(text: str) -> None:
+    """Blank is the static reader's: characters at or below U+0020 only.
+    Other Unicode whitespace is a value, as it is in stops.txt."""
+    assert _plain_text(text) == text
+    assert _localized([{"text": text, "language": "en"}]) == text
+    assert _record_id(text) == text
+
+
 def test_text_with_content_is_kept_verbatim() -> None:
     """Only a blank value is dropped: text with content keeps its spacing."""
     assert _plain_text(" Dock A ") == " Dock A "
     assert _localized([{"text": " Vélos", "language": "fr"}]) == " Vélos"
+
+
+def test_a_padded_preferred_tag_is_the_preferred_language() -> None:
+    """A tag is read trimmed: " en" is English's text."""
+    names = [{"text": "Vélos", "language": "fr"}, {"text": "Bikes", "language": " en"}]
+    assert _localized(names) == "Bikes"
 
 
 def test_a_blank_preferred_entry_gives_way_to_a_usable_one() -> None:
@@ -809,7 +824,7 @@ async def test_blank_station_text_reads_as_none(
 # -- Blank ids and endpoint URLs are none ---------------------------------------
 
 
-@pytest.mark.parametrize("blank", ["", " ", "\t", "\u00a0"])
+@pytest.mark.parametrize("blank", ["", " ", "\t", "\x00"])
 def test_a_blank_id_is_no_id(blank: str) -> None:
     """A blank id collides across records as an empty one does: neither
     is an id."""
@@ -1005,6 +1020,27 @@ async def test_endpoints_without_a_language_are_read_alone_when_all_there_is() -
     assert handle._endpoints == {"gbfs": "https://e.com/gbfs.json"}
 
 
+async def test_a_catalog_language_tag_is_read_trimmed() -> None:
+    """ " en" and "en" are one language, English, read as one table: its
+    two endpoints, not the three French ones, and not half of English."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", "https://e.com/en/si", " en"),
+                _Endpoint("station_information", "https://e.com/en/st", "en\t"),
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+                _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+                _Endpoint("station_status", "https://e.com/fr/ss", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {
+        "system_information": "https://e.com/en/si",
+        "station_information": "https://e.com/en/st",
+    }
+
+
 async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
     """An English block listing only blank URLs names no endpoints to
     prefer: the next language with usable ones is read."""
@@ -1020,15 +1056,21 @@ async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
     assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
 
 
+@pytest.mark.parametrize("english_key", ["en", " en"])
 async def test_a_bilingual_discovery_document_reads_the_preferred_language(
-    mock_api: MockApi, direct_client: MobilityFeedsClient
+    mock_api: MockApi, direct_client: MobilityFeedsClient, english_key: str
 ) -> None:
-    """The discovery path picks the same way (French listed first)."""
-    french = [{"name": "system_information", "url": mock_api.url("/fr/si.json")}]
+    """The discovery path picks the same way (French listed first), its
+    language keys read trimmed as every tag is. French lists more, so only
+    the preference picks English."""
+    french = [
+        {"name": "system_information", "url": mock_api.url("/fr/si.json")},
+        {"name": "station_information", "url": mock_api.url("/fr/st.json")},
+    ]
     english = [{"name": "system_information", "url": mock_api.url("/en/si.json")}]
     mock_api.get(
         "/gbfs/gbfs.json",
-        payload=_doc({"fr": {"feeds": french}, "en": {"feeds": english}}),
+        payload=_doc({"fr": {"feeds": french}, english_key: {"feeds": english}}),
     )
     handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
     assert handle._endpoints == {"system_information": mock_api.url("/en/si.json")}

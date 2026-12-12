@@ -819,6 +819,9 @@ def test_iso_date_degrades(value: object, expected: date | None) -> None:
         pytest.param({"languages": ["en", "fr"]}, ["en", "fr"], id="3x-array"),
         pytest.param({"language": "en"}, ["en"], id="2x-singular"),
         pytest.param({"languages": ["en", 7, "", None]}, ["en"], id="array-with-junk"),
+        # A tag is one token, read trimmed; a blank one is no tag.
+        pytest.param({"languages": [" en", "fr\t", " "]}, ["en", "fr"], id="trimmed"),
+        pytest.param({"language": " en "}, ["en"], id="2x-trimmed"),
         # The 3.0 key is specified as an array; a bare string there is
         # malformed, and the 2.x fallback key is absent, so neither
         # applies. Guessing would invent a language the feed never named.

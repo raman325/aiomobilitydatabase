@@ -881,7 +881,7 @@ async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
 
 
 @pytest.mark.parametrize("auth_type", [1, 2])
-@pytest.mark.parametrize("name", ["", "  ", "\u3000"])
+@pytest.mark.parametrize("name", ["", "  ", "\x01", "\x1f\t"])
 async def test_a_blank_key_name_sends_the_request_without_the_key(
     mock_api: MockApi, auth_type: int, name: str
 ) -> None:
@@ -899,6 +899,34 @@ async def test_a_blank_key_name_sends_the_request_without_the_key(
     (request,) = mock_api.requests
     assert request.raw_query == "a=1"
     assert "secret" not in request.headers.values()
+
+
+async def test_a_key_name_of_other_unicode_whitespace_names_a_place(
+    mock_api: MockApi,
+) -> None:
+    """Blank is only characters at or below U+0020: a name of U+3000 names
+    a query parameter, so the key goes out under it. It names no header
+    (no RFC 9110 token), so a header source refuses the request before
+    anything is sent."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    async with aiohttp.ClientSession() as session:
+        await fetch_feed_message(
+            session,
+            mock_api.url("/rt"),
+            auth_type=1,
+            api_key_name="\u3000",
+            api_key="secret",
+        )
+        with pytest.raises(SourceConnectionError, match="no header field name"):
+            await fetch_feed_message(
+                session,
+                mock_api.url("/rt"),
+                auth_type=2,
+                api_key_name="\u3000",
+                api_key="secret",
+            )
+    (request,) = mock_api.requests
+    assert request.raw_query == "%E3%80%80=secret"
 
 
 async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:
@@ -1955,12 +1983,12 @@ def _message_with_text(raw: bytes) -> gtfs_realtime_pb2.FeedMessage:
 def test_translated_text_is_the_text_its_octets_spell_or_none(raw: bytes) -> None:
     """A translation whose octets aren't UTF-8 is no text: the bytes' repr
     ("b'\\x80'") was returned as a stop's name and an alert's header.
-    Blank text (whitespace only) is no text either."""
+    Blank text (characters at or below U+0020 only) is no text either."""
     try:
         expected: str | None = raw.decode("utf-8")
     except UnicodeDecodeError:
         expected = None
-    if expected is not None and not expected.strip():
+    if expected is not None and all(ord(char) <= 0x20 for char in expected):
         expected = None
     message = _message_with_text(raw)
     assert stops_from_message(message)["S1"].name == expected

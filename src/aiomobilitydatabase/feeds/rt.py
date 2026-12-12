@@ -16,7 +16,7 @@ from google.transit import gtfs_realtime_pb2
 from .._geo import _place, _position
 from ._freshness import Response, Validators, header_fields, request_fields
 from ._freshness import hops as _hops
-from ._language import is_preferred_language
+from ._language import is_preferred_language, language_tag
 from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
 from ._realtime_sources import key_applies, key_refusal
@@ -822,7 +822,7 @@ def _alert_images(
         AlertImage(
             url=localized.url,
             media_type=plain_text(localized.media_type),
-            language=plain_text(localized.language),
+            language=language_tag(localized.language),
         )
         for localized in image.localized_image
         if plain_text(localized.url)
@@ -1773,7 +1773,9 @@ def _first_translation(translated: object) -> str | None:
     language code, that translation is picked". The library has no UI
     language of its own, so its preference, English, stands for both, as
     for GBFS (:func:`~._language.is_preferred_language`: "en-US" is
-    English). A translation without text is no translation. Where none
+    English; a tag is read trimmed, and a blank one is unspecified:
+    :func:`~._language.language_tag`). A translation without text is no
+    translation. Where none
     of those exist, the first translation with text: some text over none,
     as for GBFS. None when there is none.
 
@@ -1791,7 +1793,7 @@ def _first_translation(translated: object) -> str | None:
         if is_preferred_language(candidate.language):
             return str(candidate.text)
     for candidate in usable:
-        if not plain_text(candidate.language):
+        if language_tag(candidate.language) is None:
             return str(candidate.text)
     return str(usable[0].text) if usable else None
 
