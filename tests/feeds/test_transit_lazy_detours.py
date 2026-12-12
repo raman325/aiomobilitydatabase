@@ -1616,6 +1616,11 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
         ]
 
     monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
+    # A walk counts every start it reads, as a search counts each probe.
+    _CountedStarts.reads = 0
+    assert sum(_CountedStarts((1, 2, 3))) == 6
+    assert _CountedStarts((1, 2, 3))[1] == 2
+    assert _CountedStarts.reads == 4
     _CountedStarts.reads = 0
     start = _MIDNIGHT + timedelta(hours=8)
 

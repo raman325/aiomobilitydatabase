@@ -370,6 +370,24 @@ def test_detour_index_helpers_accept_empty_input(index_of: IndexOf) -> None:
     assert index.run_days([]) == []
 
 
+def test_a_day_whose_start_has_no_instant_has_no_runs(index_of: IndexOf) -> None:
+    """At UTC+14 (Etc/GMT-14: the POSIX sign is inverted), 0001-01-01's
+    noon minus 12 hours falls before the first instant there is: that day
+    has no run, the next one has.
+    """
+    index = index_of(
+        calendar="ALL,1,1,1,1,1,1,1,00010101,00010102\n",
+        stop_times=_TWO_STOPS,
+        timezone="Etc/GMT-14",
+    )
+    assert [
+        (trip, day) for trip, day, _start in index.run_days([("T1", date(1, 1, 1))])
+    ] == []
+    assert [
+        (trip, day) for trip, day, _start in index.run_days([("T1", date(1, 1, 2))])
+    ] == [("T1", date(1, 1, 2))]
+
+
 def test_a_trip_longer_than_a_day_names_no_dateless_run(index_of: IndexOf) -> None:
     """GTFS-RT requires start_date for a trip lasting more than 24 hours:
     without one, a date-less update names none of its runs -- even a
