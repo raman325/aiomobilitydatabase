@@ -1669,6 +1669,70 @@ class _Claim:
         ]
 
 
+@dataclass
+class _DayClaims:
+    """The entities assigning one trip on one day, as its runs ask them.
+
+    ``whole`` is the last of them naming every run (no start_times); the
+    rest that count, ``later``, follow it in feed order, each naming runs
+    by start. A run takes the last of ``later`` naming it, else ``whole``
+    (see :class:`_Owners`). Each run asks ``later`` latest first, a search
+    of each one's starts (:meth:`_Claim.names`), until those questions
+    have cost as much as indexing every start of theirs once -- by start,
+    keeping each start's latest entity -- which is then done, and every
+    run after it searches that one index. So the runs of a day cost at
+    most twice the cheaper of asking every entity of the day per run and
+    indexing their starts, plus a search each, however many entities a
+    feed assigns one trip on one day.
+    """
+
+    whole: _Claim | None
+    later: tuple[_Claim, ...]
+    size: int  # the starts ``later`` names, counted with repeats
+    asked: int = 0
+    starts: list[int] | None = None  # the index: each start once, ascending
+    latest: list[_Claim] = field(default_factory=list)  # each start's entity
+    answers: dict[tuple[int, int], _Claim | None] = field(default_factory=dict)
+
+    def owner(self, slot: tuple[int, int] | None) -> _Claim | None:
+        """Return the entity rebuilding the run ``slot`` names; None if none.
+
+        ``slot`` None asks for ``whole``: the one rebuilding every run no
+        entity of ``later`` names.
+        """
+        if slot is None or not self.later:
+            return self.whole
+        lo, hi = slot
+        if self.starts is None:
+            for claim in reversed(self.later):
+                self.asked += 1
+                if claim.names(slot):
+                    break
+            else:
+                claim = None
+            if self.asked >= self.size:
+                self._index()
+            return claim or self.whole
+        if slot not in self.answers:  # each start is in one slot: read once
+            n = bisect.bisect_left(self.starts, lo)
+            found = None
+            while n < len(self.starts) and self.starts[n] < hi:
+                if found is None or self.latest[n].order > found.order:
+                    found = self.latest[n]
+                n += 1
+            self.answers[slot] = found
+        return self.answers[slot] or self.whole
+
+    def _index(self) -> None:
+        """Index every start of ``later`` once, each with its latest entity."""
+        latest: dict[int, _Claim] = {}
+        for claim in self.later:  # in feed order: a later one overwrites
+            for start in claim.start_secs or ():
+                latest[start] = claim
+        self.starts = sorted(latest)
+        self.latest = [latest[start] for start in self.starts]
+
+
 class _Owners:
     """Which entity's detour each run takes.
 
@@ -1679,18 +1743,18 @@ class _Owners:
     which the run does), and the run its start_times name (see
     :meth:`_Claim.names`). Where a feed assigns a run to several anyway,
     the last in feed order rebuilds it, as the later of two TripUpdates
-    for one run wins. Asked run by run, never walked per trip and day: of
-    the entities naming the trip and those listing the day, whichever are
-    fewer, latest first -- each a hashed lookup, and for one listing
-    start_times a search of them (:meth:`_Claim.names`). No index by trip
-    and day: one entity naming many trips on many days would make it the
-    product of the two.
+    for one run wins. The entities assigning a trip on a day are found
+    once (:meth:`day`), from those naming the trip or those listing the
+    day, whichever are fewer -- never from an index by trip and day, which
+    one entity naming many trips on many days would make the product of
+    the two -- and its runs ask them as :class:`_DayClaims` says.
     """
 
     def __init__(self, entities: Sequence[TripModifications]) -> None:
         self.claims: list[_Claim] = []  # in feed order
         self.by_trip: dict[str, list[_Claim]] = {}
         self.by_date: dict[date, list[_Claim]] = {}
+        self._days: dict[tuple[str, date], _DayClaims] = {}
         for order, entity in enumerate(entities):
             claim = _Claim(
                 order,
@@ -1706,6 +1770,34 @@ class _Owners:
             for day in claim.dates:
                 self.by_date.setdefault(day, []).append(claim)
 
+    def day(self, trip_id: str, service_date: date) -> _DayClaims:
+        """Return the entities assigning ``trip_id`` on ``service_date``."""
+        key = (trip_id, service_date)
+        if (found := self._days.get(key)) is None:
+            named = self.by_trip.get(trip_id, [])
+            listing = self.by_date.get(service_date, [])
+            assigning = (
+                [claim for claim in named if service_date in claim.days]
+                if len(named) <= len(listing)
+                else [claim for claim in listing if trip_id in claim.trip_ids]
+            )
+            whole = next(
+                (
+                    n
+                    for n in range(len(assigning) - 1, -1, -1)
+                    if assigning[n].start_secs is None
+                ),
+                None,
+            )
+            later = tuple(assigning if whole is None else assigning[whole + 1 :])
+            found = _DayClaims(
+                None if whole is None else assigning[whole],
+                later,
+                sum(len(claim.start_secs or ()) for claim in later),
+            )
+            self._days[key] = found
+        return found
+
     def owner(
         self, trip_id: str, service_date: date, slot: tuple[int, int] | None
     ) -> _Claim | None:
@@ -1715,37 +1807,7 @@ class _Owners:
         that day (no start_times): the one rebuilding those no later entity
         names by start.
         """
-        named = self.by_trip.get(trip_id)
-        listing = self.by_date.get(service_date)
-        if not named or not listing:
-            return None
-        if len(named) <= len(listing):
-            return next(
-                (
-                    claim
-                    for claim in reversed(named)
-                    if service_date in claim.days and claim.names(slot)
-                ),
-                None,
-            )
-        return next(
-            (
-                claim
-                for claim in reversed(listing)
-                if trip_id in claim.trip_ids and claim.names(slot)
-            ),
-            None,
-        )
-
-    def later(self, claim: _Claim, trip_id: str, service_date: date) -> list[_Claim]:
-        """Return the entities after ``claim`` naming runs of the trip by start."""
-        return [
-            other
-            for other in self.by_trip.get(trip_id, ())
-            if other.order > claim.order
-            and other.start_secs is not None
-            and service_date in other.days
-        ]
+        return self.day(trip_id, service_date).owner(slot)
 
 
 def _names(starts: Sequence[int], lo: int, hi: int) -> bool:
@@ -2556,10 +2618,11 @@ class _Detours:
         if key not in self.repeating:
             found = None
             assert family.template is not None
-            owner = self.owners.owner(family.source, day, None)
+            claims = self.owners.day(family.source, day)
+            owner = claims.whole
             if owner is not None:
                 exceptions = set(self._handled.get(key, ()))
-                for later in self.owners.later(owner, family.source, day):
+                for later in claims.later:
                     exceptions |= self._named_by(family, later)
                 found = (
                     owner,

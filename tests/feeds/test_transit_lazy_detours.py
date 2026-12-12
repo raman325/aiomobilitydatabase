@@ -1758,6 +1758,51 @@ def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
     _run(_build_index_from_files(files), body, message)
 
 
+def test_runs_find_their_detours_among_many_entities_naming_their_trip() -> None:
+    """720 entities each detour one run of F, naming its start: a board of
+    every run asks which entity each one takes, among those naming F that
+    day -- each by search, never by asking all 720 per run.
+    """
+    n = 720
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        f"F,00:00:00,{_clock(n * 60)},60,1\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for k in range(n):
+        selection = message.entity.add(id=f"mod{k}").trip_modifications
+        selection.selected_trips.add().trip_ids.append("F")
+        selection.service_dates.append("20260730")
+        selection.start_times.append(_clock(k * 60))
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.propagated_modification_delay = 60 * (k % 2 + 1)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=_MIDNIGHT,
+            end=_MIDNIGHT + timedelta(hours=13),
+            grace=timedelta(0),
+        )
+        # Each run takes its own entity's delay: one minute, or two.
+        assert sorted(
+            (row.trip_id, row.scheduled_departure - _MIDNIGHT) for row in rows
+        ) == sorted(
+            (f"F#{k * 60}", timedelta(minutes=k + 20 + k % 2 + 1)) for k in range(n)
+        )
+
+    # About 1,900,000 steps; asking every entity per run, 7,600,000.
+    steps_taken(lambda: _run(_build_index_from_files(files), body, message), 3_000_000)
+
+
 # -- work bounded by the window, not by the message's dates -------------------
 
 
