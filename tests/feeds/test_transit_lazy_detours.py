@@ -2010,11 +2010,79 @@ def test_an_earlier_span_s_delay_moves_a_later_one_s_replacement() -> None:
     ]
 
 
-def test_a_replacement_lost_past_datetime_moves_no_later_one() -> None:
+def _out_of_datetime_on_the_way(
+    days: Sequence[str],
+) -> tuple[dict[str, str], gtfs_realtime_pb2.FeedMessage]:
+    """P calls at S0 09:00 and S2 09:20 on 0001-01-01 .. 10. One entity
+    delays everything after S0 three days on ``days``, and puts POPUP
+    before S2 three days before S0: before 0001-01-04, POPUP's time from
+    S0 alone would be in year 0, but with the delay it is 09:00 that day.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,09:00:00,09:00:00,S0,1\nP,09:20:00,09:20:00,S2,2\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010110\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.extend(days)
+    delay = selection.modifications.add()
+    delay.start_stop_selector.stop_sequence = 1
+    delay.propagated_modification_delay = 3 * 86400
+    detour = selection.modifications.add()
+    detour.start_stop_selector.stop_sequence = 2
+    replacement = detour.replacement_stops.add()
+    replacement.stop_id = "POPUP"
+    replacement.travel_time_to_stop = -3 * 86400
+    return files, message
+
+
+def test_a_time_out_of_datetime_on_the_way_keeps_its_call_in_scope() -> None:
+    """On 0001-01-02 POPUP's final time, the only one asked for an
+    instant, is 09:00: the alert scope holds POPUP, as one built up
+    front does (see :func:`_out_of_datetime_on_the_way`).
+    """
+    files, message = _out_of_datetime_on_the_way(["00010102", "00010105"])
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy)
+
+
+def test_a_time_out_of_datetime_on_the_way_is_shown_where_it_ends() -> None:
+    """On 0001-01-03 POPUP is at 09:00, its time from S0 alone in year 0:
+    the board shows it there (see :func:`_out_of_datetime_on_the_way`).
+    """
+    files, message = _out_of_datetime_on_the_way(["00010103"])
+    popup = datetime(1, 1, 3, 9, tzinfo=UTC)
+    assert _popup_board(files, message, popup - timedelta(minutes=5)) == [
+        ("P", date(1, 1, 3), popup)
+    ]
+
+
+def test_a_replacement_with_no_instant_still_times_the_next() -> None:
     """Two modifications of P's S1 on 9990-07-30, in feed order: FAR,
-    2**31 - 1 seconds after S0 -- past datetime, so lost -- then POPUP,
-    2**31 - 1 seconds less ten minutes before it. POPUP is timed from S0
-    all the same, in 9922, and the board finds it there.
+    2**31 - 1 seconds after S0, then POPUP, 2**31 - 1 seconds less ten
+    minutes after the call before it -- FAR, inserted first. Only final
+    times are asked for instants: FAR's is past datetime, so FAR shows
+    nowhere, but POPUP is ten minutes after S0, and the board finds it
+    there, lazily as up front.
     """
     files = _feed(
         stops=_STOPS,
@@ -2042,8 +2110,7 @@ def test_a_replacement_lost_past_datetime_moves_no_later_one() -> None:
         replacement = modification.replacement_stops.add()
         replacement.stop_id = stop_id
         replacement.travel_time_to_stop = travel
-    popup = datetime(9990, 7, 30, 8, 10, tzinfo=UTC) - timedelta(seconds=most)
-    assert popup.year == 9922
+    popup = datetime(9990, 7, 30, 8, 10, tzinfo=UTC)
     assert _popup_board(files, message, popup - timedelta(minutes=5)) == [
         ("P", date(9990, 7, 30), popup)
     ]
@@ -2624,13 +2691,13 @@ def test_where_detoured_runs_call_reads_every_piece() -> None:
     _run(index, body, message)
 
 
-def test_a_time_moved_before_datetime_and_back_stays_lost_to_the_second() -> None:
+def test_a_time_moved_before_datetime_and_back_is_kept() -> None:
     """Two detours of 0001-01-01: one moves S2 on two days earlier, the
     other, applied after it, three days later. A run starting before
-    47:40:00 has its S2 moved before the first instant there is, so it has
-    none, and the later move gives none back; from 47:40:00 on S2 is a day
-    late, a row in the window. F repeats every second across that start:
-    the lazy runs change exactly there, as runs built up front do.
+    47:40:00 has its S2 two days early before the first instant there is,
+    but only its final time, a day late, is asked for one: every run's S2
+    is a row in the window. F repeats every second across that start: the
+    lazy runs are every one, as runs built up front are.
     """
     files = _feed(
         stops=_STOPS,
@@ -2668,7 +2735,7 @@ def test_a_time_moved_before_datetime_and_back_stays_lost_to_the_second() -> Non
     async def body(handle: TransitFeedHandle) -> None:
         lazy = await board(handle)
         assert [row[0] for row in lazy] == [
-            f"F#{secs}" for secs in range(171600, 171610)
+            f"F#{secs}" for secs in range(171590, 171610)
         ]
         _up_front(handle)
         assert await board(handle) == lazy

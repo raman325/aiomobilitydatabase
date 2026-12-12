@@ -3,7 +3,7 @@
 import io
 import zipfile
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from google.transit import gtfs_realtime_pb2
@@ -17,12 +17,12 @@ from aiomobilitydatabase.feeds.models import (
     WheelchairAccess,
 )
 from aiomobilitydatabase.feeds.rt import Modification, ReplacementCall
-from aiomobilitydatabase.feeds.static_index import TripCall
+from aiomobilitydatabase.feeds.static_index import TripCall, TripInstanceCalls
 from aiomobilitydatabase.feeds.transit import (
     TransitFeedHandle,
-    _apply_modification,
     _filters,
     _match_vehicle,
+    _modified_calls,
     _selector_index,
     _vehicle_index,
 )
@@ -1173,6 +1173,29 @@ def _call(sequence: int, stop_id: str, minute: int) -> TripCall:
 _CALLS = [_call(1, "S1", 0), _call(2, "S2", 10), _call(3, "S3", 20)]
 
 
+def _rebuilt(
+    calls: list[TripCall], modification: Modification, static_stops: dict[str, None]
+) -> list[TripCall]:
+    """Return ``calls``, of a run of 07-30, as ``modification`` alone rebuilds them."""
+    instance = TripInstanceCalls(
+        trip_id="T",
+        source_trip_id="T",
+        start_secs=None,
+        service_date=date(2026, 7, 30),
+        day_start_utc=datetime(2026, 7, 30, tzinfo=UTC),
+        route_id="R",
+        service_id="S",
+        headsign=None,
+        wheelchair_accessible=None,
+        bikes_allowed=None,
+        direction_id=None,
+        trip_short_name=None,
+        block_id=None,
+        calls=calls,
+    )
+    return _modified_calls(instance, [modification], {}, static_stops)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(
     ("sequence", "stop_id", "expected"),
     [
@@ -1214,7 +1237,7 @@ def test_unresolvable_modification_is_dropped(
         propagated_delay_seconds=0,
         replacements=[ReplacementCall(stop_id="S9", travel_time_to_stop=60)],
     )
-    assert _apply_modification(list(_CALLS), modification, {}, {}) is None, reason
+    assert _rebuilt(_CALLS, modification, {}) == _CALLS, reason
 
 
 @pytest.mark.parametrize(
@@ -1243,13 +1266,7 @@ def test_unusable_replacement_stops_are_skipped(
         propagated_delay_seconds=0,
         replacements=[replacement],
     )
-    applied = _apply_modification(
-        list(_CALLS),
-        modification,
-        {},
-        {"S1": None},  # type: ignore[dict-item]
-    )
-    assert applied is not None
+    applied = _rebuilt(_CALLS, modification, {"S1": None})
     # The replaced call is still removed; it simply gains no substitute.
     assert [c.stop_id for c in applied] == ["S1", "S3"], reason
 
@@ -1266,10 +1283,9 @@ def test_an_untimed_call_after_a_detour_stays_untimed() -> None:
         propagated_delay_seconds=120,
         replacements=[],
     )
-    applied = _apply_modification(
-        [_CALLS[0], _CALLS[1], untimed, _call(4, "S4", 30)], modification, {}, {}
+    applied = _rebuilt(
+        [_CALLS[0], _CALLS[1], untimed, _call(4, "S4", 30)], modification, {}
     )
-    assert applied is not None
     assert [(c.stop_id, c.departure) for c in applied] == [
         ("S1", _CALLS[0].departure),
         ("S3", None),

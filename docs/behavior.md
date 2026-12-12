@@ -422,7 +422,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   the modification is not applied. A call with no scheduled time (an
   untimed stop between timepoints) is never a row, predicted or not, on
   a rebuilt run as on any other -- nor is one whose departure the detour
-  moves past the end of datetime. A rebuilt run outside a query's window
+  moves past an end of datetime. Only a time's final value counts there:
+  every modification moves it first, so one passing an end on the way
+  and coming back is kept, and a replacement stop whose own time has no
+  instant is not shown but still times one inserted after it. A rebuilt
+  run outside a query's window
   still replaces its schedule there: the calls its detour removed don't
   come back. However many trips an entity names, on however many
   `service_dates`, and however often they repeat (one naming a frequency

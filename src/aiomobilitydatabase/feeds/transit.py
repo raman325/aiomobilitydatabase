@@ -1491,13 +1491,25 @@ class _Selectors:
         return visits[0] if len(visits) == 1 else None
 
 
+class _Timed(NamedTuple):
+    """A call of a run being rebuilt, its times as whole seconds.
+
+    Counted from the run's day start (see :func:`_modified_calls`): a
+    rebuild moves them as integers, never through instants, so no step
+    on the way can lose one.
+    """
+
+    call: TripCall
+    arrival: int | None
+    departure: int | None
+
+
 def _apply_modification(
-    calls: list[TripCall],
+    calls: list[_Timed],
     modification: Modification,
     rt_stops: Mapping[str, Stop],
     static_stops: Mapping[str, Stop],
-    shift: Callable[[datetime | None, int], datetime | None] = _shifted,
-) -> list[TripCall] | None:
+) -> list[_Timed] | None:
     """Replace a span of calls, returning the new sequence.
 
     The span runs from ``start_stop_selector`` to ``end_stop_selector``,
@@ -1515,10 +1527,12 @@ def _apply_modification(
     Returns None when the modification does not describe this trip -- an
     unresolvable selector, or an end before its start. Dropping it is the
     conservative read: applying half a detour would be worse than applying
-    none of it. Every time is moved by ``shift`` (see :class:`_Probe`).
+    none of it. Times stay whole seconds: whether one has an instant is
+    asked once, of the finished rebuild (see :func:`_modified_calls`).
     """
-    start = _selector_index(
-        calls, modification.start_stop_sequence, modification.start_stop_id
+    selectors = _Selectors([timed.call for timed in calls])
+    start = selectors.index(
+        modification.start_stop_sequence, modification.start_stop_id
     )
     if start is None:
         return None
@@ -1529,9 +1543,7 @@ def _apply_modification(
         # shape alone moves only the calls after it.
         kept = resume = start if modification.replacements else start + 1
     else:
-        end = _selector_index(
-            calls, modification.end_stop_sequence, modification.end_stop_id
-        )
+        end = selectors.index(modification.end_stop_sequence, modification.end_stop_id)
         if end is None or end < start:
             return None
         kept, resume = start, end + 1
@@ -1539,8 +1551,8 @@ def _apply_modification(
     # call when the span starts the trip, which is the only case the spec
     # allows a negative travel_time_to_stop for.
     reference = calls[start - 1] if start > 0 else calls[start]
-    anchor_time = reference.arrival or reference.departure
-    replacements: list[TripCall] = []
+    anchor = reference.arrival if reference.arrival is not None else reference.departure
+    replacements: list[_Timed] = []
     for offset, replacement in enumerate(modification.replacements):
         if (
             replacement.stop_id not in rt_stops
@@ -1549,38 +1561,33 @@ def _apply_modification(
             # A replacement naming a stop nothing defines cannot be placed
             # on a map or named in a board.
             continue
-        if replacement.travel_time_to_stop is None or anchor_time is None:
+        if replacement.travel_time_to_stop is None or anchor is None:
             # Untimed: no travel time, or an untimed reference call to
             # measure it from. Placing it anyway would invent a time.
             continue
-        when = shift(anchor_time, replacement.travel_time_to_stop)
-        if when is None:
-            continue  # its time lies past the end of datetime: untimed
-        replacements.append(
-            TripCall(
-                # Synthetic: ordered after the reference, flagged so nothing
-                # takes it for one of the trip's own stop_sequences.
-                stop_sequence=reference.stop_sequence * 1000 + offset + 1,
-                stop_id=replacement.stop_id,
-                arrival=when,
-                departure=when,
-                pickup_type=PickupDropOffType.REGULAR,
-                drop_off_type=PickupDropOffType.REGULAR,
-                timepoint_exact=True,
-                stop_headsign=None,
-                replacement=True,
-            )
+        when = anchor + replacement.travel_time_to_stop
+        call = TripCall(
+            # Synthetic: ordered after the reference, flagged so nothing
+            # takes it for one of the trip's own stop_sequences.
+            stop_sequence=reference.call.stop_sequence * 1000 + offset + 1,
+            stop_id=replacement.stop_id,
+            arrival=None,
+            departure=None,
+            pickup_type=PickupDropOffType.REGULAR,
+            drop_off_type=PickupDropOffType.REGULAR,
+            timepoint_exact=True,
+            stop_headsign=None,
+            replacement=True,
         )
+        replacements.append(_Timed(call, when, when))
     delay = modification.propagated_delay_seconds
     shifted = [
-        # A time the delay moves past either end of datetime has no
-        # instant: that end of the call becomes untimed.
-        replace(
-            call,
-            arrival=shift(call.arrival, delay),
-            departure=shift(call.departure, delay),
+        _Timed(
+            timed.call,
+            None if timed.arrival is None else timed.arrival + delay,
+            None if timed.departure is None else timed.departure + delay,
         )
-        for call in calls[resume:]
+        for timed in calls[resume:]
     ]
     return calls[:kept] + replacements + shifted
 
@@ -1591,7 +1598,7 @@ def _modified_calls(
     rt_stops: Mapping[str, Stop],
     static_stops: Mapping[str, Stop],
     *,
-    shift: Callable[[datetime | None, int], datetime | None] = _shifted,
+    placed: list[int] | None = None,
 ) -> list[TripCall]:
     """Apply every modification of one entity to one trip instance.
 
@@ -1604,11 +1611,26 @@ def _modified_calls(
     modification's indices are not invalidated by a later one rewriting
     the tail -- and so its propagated delay moves the later one's calls
     too: "If multiple modifications apply to the same trip, the delays
-    accumulate as the trip advances". ``shift`` moves every time (see
-    :class:`_Probe`).
+    accumulate as the trip advances".
+
+    Every time is moved as whole seconds after the run's day start, and
+    given its instant once, at the end: a time is lost only where its
+    final value has none, past an end of datetime -- a replacement's
+    taking the call with it, a call's leaving that end untimed. No step
+    on the way loses one, so where a detour places a time is its sum of
+    moves alone (see :func:`_placements`). ``placed``, if given, gets
+    every final time, lost or not, in seconds after the day start.
     """
-    calls = list(instance.calls)
-    selectors = _Selectors(calls)
+    day_start = instance.day_start_utc
+    calls = [
+        _Timed(
+            call,
+            None if call.arrival is None else (call.arrival - day_start) // _SECOND,
+            None if call.departure is None else (call.departure - day_start) // _SECOND,
+        )
+        for call in instance.calls
+    ]
+    selectors = _Selectors(instance.calls)
     resolved: list[tuple[int, Modification]] = []
     for modification in modifications:
         start = selectors.index(
@@ -1631,13 +1653,17 @@ def _modified_calls(
                 start,
                 replace(
                     modification,
-                    start_stop_sequence=calls[start].stop_sequence,
+                    start_stop_sequence=instance.calls[start].stop_sequence,
                     start_stop_id=None,
-                    end_stop_sequence=None if end is None else calls[end].stop_sequence,
+                    end_stop_sequence=(
+                        None if end is None else instance.calls[end].stop_sequence
+                    ),
                     end_stop_id=None,
                 ),
             )
         )
+    if not resolved:
+        return list(instance.calls)
     ordered = [
         modification
         for _start, modification in sorted(
@@ -1646,12 +1672,23 @@ def _modified_calls(
     ]
     for modification in ordered:
         if (
-            applied := _apply_modification(
-                calls, modification, rt_stops, static_stops, shift
-            )
+            applied := _apply_modification(calls, modification, rt_stops, static_stops)
         ) is not None:
             calls = applied
-    return calls
+    rebuilt: list[TripCall] = []
+    for timed in calls:
+        if placed is not None:
+            placed.extend(
+                when for when in (timed.arrival, timed.departure) if when is not None
+            )
+        arrival = None if timed.arrival is None else _shifted(day_start, timed.arrival)
+        departure = (
+            None if timed.departure is None else _shifted(day_start, timed.departure)
+        )
+        if timed.call.replacement and arrival is None:
+            continue  # its time has no instant: no call to show
+        rebuilt.append(replace(timed.call, arrival=arrival, departure=departure))
+    return rebuilt
 
 
 @dataclass(frozen=True)
@@ -2337,27 +2374,6 @@ def _rebuilt_run(
     )
 
 
-class _Probe:
-    """A :func:`_shifted` noting each time it places, as an offset.
-
-    Each offset is the placed time's, in seconds after its day's start plus
-    the run's ``start``: that time has an instant on the run at another
-    start ``s`` exactly when ``s + offset`` does.
-    """
-
-    def __init__(self, day_start: datetime, start: int) -> None:
-        self.day_start = day_start
-        self.start = start
-        self.offsets: list[int] = []
-
-    def __call__(self, when: datetime | None, seconds: int) -> datetime | None:
-        if when is not None:
-            self.offsets.append(
-                (when - self.day_start) // _SECOND - self.start + seconds
-            )
-        return _shifted(when, seconds)
-
-
 def _spans(
     calls: Sequence[TripCall], modifications: Sequence[Modification]
 ) -> list[tuple[int, int, int, Modification]]:
@@ -2421,13 +2437,16 @@ def _placements(
     moves anything -- from its arrival, or its departure where the run has
     no arrival (a repetition starting in its first stop's dwell) -- and
     an earlier span's propagated delay then moves every time after it.
-    Where no two of them share a start or overlap, each time a run's
-    rebuild holds is one of its scheduled times moved by exactly one sum
-    (``moves``); a run lacking that scheduled time, or losing the moved
-    time past an end of datetime, holds less, never more. Where they do,
-    one's replacement can time another's, and a time lost past an end
-    retimes the rest: only ``spread`` holds, the least and greatest sum
-    of one move of each -- no more than each can ever make: none for a
+    Every move is made in whole seconds, and a time is given its instant
+    once, from its final value: no step loses one, so whether a run's time
+    has an instant is whether its final offset does, never which way it
+    got there. Where no two of them share a start or overlap, each time a
+    run's rebuild holds is one of its scheduled times moved by exactly one
+    sum (``moves``); a run lacking that scheduled time, or whose moved
+    time has no instant, holds less, never more. Where they do, one's
+    replacement can time another's: only ``spread`` holds, the least and
+    greatest sum of one move of each -- no more than each can ever make:
+    none for a
     replacement whose stop nothing defines or with no travel time (never
     placed), and no delay where no call follows its span.
     """
@@ -3222,12 +3241,13 @@ class _Detours:
 
         Within a span (see :meth:`_Repeating.spans`) a run's calls are its
         template's moved by its start, and the detour moves each by what
-        it moves the same call of any other run -- but a time it moves
-        past an end of datetime has no instant, and is dropped, wherever
-        the run starts. So the representative's rebuild notes each time it
-        places (:class:`_Probe`); every later start placing each of them on
-        the same side of both ends follows the same steps to the same
-        calls, moved; the first start that does not begins the next piece,
+        it moves the same call of any other run -- but a time whose final
+        value lies past an end of datetime has no instant, and is dropped,
+        wherever the run starts (see :func:`_modified_calls`). So the
+        representative's rebuild notes each time it places; every later
+        start placing each of them on the same side of both ends rebuilds
+        to the same calls, moved; the first start that does not begins the
+        next piece,
         from its own rebuild. Each piece ends at such a crossing, so a
         span holds as many pieces as its runs' times and the detour's
         moves can cross ends of datetime, however many starts it holds.
@@ -3246,16 +3266,20 @@ class _Detours:
                 key = entry.key(start)
                 # Every start of a span has a run (see _Repeating.spans).
                 instance = (await self._instances([key]))[key]
-                probe = _Probe(entry.day_start, start)
+                placed: list[int] = []
                 calls = _modified_calls(
                     instance,
                     entry.claim.on(instance.calls),
                     self.rt_stops,
                     self.stops_by_id,
-                    shift=probe,
+                    placed=placed,
                 )
+                # Each placed time's offset from the run's start: that time
+                # has an instant on the run at another start s exactly when
+                # s + offset does.
+                moved = (instance.day_start_utc - entry.day_start) // _SECOND - start
                 end = hi
-                for offset in probe.offsets:
+                for offset in (when + moved for when in placed):
                     if start + offset < least:
                         end = min(end, least - offset - 1)  # placed from then on
                     elif start + offset <= most:
