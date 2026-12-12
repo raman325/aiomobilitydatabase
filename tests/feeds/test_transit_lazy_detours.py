@@ -643,6 +643,41 @@ def test_a_run_two_detours_select_takes_only_the_later_one_s() -> None:
     _run(index, body, message)
 
 
+def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
+    """One entity whose two SelectedTrips groups both name P delays it a
+    minute from S0 on, once: P reaches S2 at 00:21, not 00:22.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "P,00:00:00,00:00:00,S0,1\nP,00:10:00,00:10:00,S1,2\n"
+        + "P,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.append("20260730")
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 60
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=_MIDNIGHT,
+            end=_MIDNIGHT + timedelta(hours=1),
+        )
+        assert [
+            (row.trip_id, row.scheduled_departure, row.realtime) for row in rows
+        ] == [("P", _MIDNIGHT + timedelta(minutes=21), True)]
+
+    _run(_build_index_from_files(files), body, message)
+
+
 # -- a trip repeating ten billion times ---------------------------------------
 
 # F repeats every minute for 600 billion seconds -- ten billion starts, the
@@ -1583,6 +1618,75 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
         assert _CountedStarts.reads < 200  # a walk per trip reads 2,001,000
 
     _run(index, body, message)
+
+
+class _CountedWalks(list[Any]):
+    """A modification's replacement stops, counting each walk of them."""
+
+    walks = 0
+
+    def __iter__(self) -> Any:
+        _CountedWalks.walks += 1
+        return super().__iter__()
+
+
+def test_a_detour_naming_many_trips_and_modifications_reads_each_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity whose 2,000 SelectedTrips (none in the feed) each come
+    with 2,000 modifications replacing a stop by S3, a board at S0: which
+    trips can reach the board is found from each modification's
+    replacement stops read once -- never once per trip.
+    """
+    k = 2000
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    for n in range(k):
+        selection.selected_trips.add().trip_ids.append(f"X{n}")
+    selection.service_dates.append("20260730")
+    for _n in range(k):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 1
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = "S3"
+        replacement.travel_time_to_stop = 10
+    parse = transit_module.trip_modifications_from_message
+
+    def counted(found: Any) -> list[Any]:
+        return [
+            dataclasses.replace(
+                entity,
+                modifications=[
+                    dataclasses.replace(
+                        modification,
+                        replacements=_CountedWalks(modification.replacements),
+                    )
+                    for modification in entity.modifications
+                ],
+            )
+            for entity in parse(found)
+        ]
+
+    monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
+    _CountedWalks.walks = 0
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=3)],
+            start=_MIDNIGHT + timedelta(hours=7),
+            end=_MIDNIGHT + timedelta(hours=9),
+        )
+        assert [row.trip_id for row in rows] == ["P"]
+        assert _CountedWalks.walks <= 2 * k  # once per trip: 4,000,000
+
+    _run(_build_index_from_files(files), body, message)
 
 
 class _CountedTrips(frozenset[str]):
