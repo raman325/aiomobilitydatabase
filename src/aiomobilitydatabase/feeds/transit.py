@@ -1662,7 +1662,9 @@ class _Claim:
     about a range of them. ``stops`` holds the stops its modifications'
     replacements name, read once (see :func:`_claim`); how they move each
     trip's runs, each trip's :class:`_Family` says. ``spreads`` bounds
-    those moves on any trip, read once (see :func:`_spreads`).
+    those moves on any trip, read once (see :func:`_spreads`), and
+    ``starting`` indexes them by the call their start names, so a trip's
+    rebuild reads only those naming one of its calls (see :meth:`on`).
     """
 
     order: int
@@ -1672,9 +1674,44 @@ class _Claim:
     start_secs: tuple[int, ...] | None
     modifications: tuple[Modification, ...]
     stops: frozenset[str]
-    spreads: Mapping[tuple[int | None, str | None], tuple[int, int]] = field(
-        compare=False
+    spreads: Mapping[_StartKey, tuple[int, int]] = field(compare=False)
+    starting: Mapping[_StartKey, tuple[int, ...]] = field(compare=False)
+    resolved: dict[tuple[tuple[int, str], ...], tuple[Modification, ...]] = field(
+        default_factory=dict, compare=False
     )
+
+    def on(self, calls: Sequence[TripCall]) -> tuple[Modification, ...]:
+        """Return its modifications whose start names one of ``calls``.
+
+        In feed order: all a rebuild of a trip calling so can apply (see
+        :func:`_modified_calls`), the rest naming none of its calls. Found
+        once per stops and stop_sequences a trip calls at, each call's
+        selectors looked up in ``starting``: O(calls plus those found),
+        never every modification of the entity per run.
+        """
+        own = tuple(
+            (call.stop_sequence, call.stop_id) for call in calls if not call.replacement
+        )
+        found = self.resolved.get(own)
+        if found is None:
+            selectors = _Selectors(calls)
+            positions = sorted(
+                position
+                for key in {
+                    key
+                    for stop_sequence, stop_id in own
+                    for key in ((stop_sequence, None), (None, stop_id))
+                }
+                for position in self.starting.get(key, ())
+                if selectors.index(
+                    self.modifications[position].start_stop_sequence,
+                    self.modifications[position].start_stop_id,
+                )
+                is not None
+            )
+            found = tuple(self.modifications[position] for position in positions)
+            self.resolved[own] = found
+        return found
 
     def spread(self, calls: Sequence[TripCall]) -> tuple[int, int]:
         """Return how far its modifications can move a time of ``calls``.
@@ -1924,12 +1961,34 @@ def _claim(order: int, entity: TripModifications) -> _Claim:
             for replacement in modification.replacements
         ),
         _spreads(entity.modifications),
+        _starting(entity.modifications),
     )
+
+
+# The call a StopSelector names: by stop_sequence, or by stop_id alone.
+_StartKey = tuple[int | None, str | None]
+
+
+def _start_key(modification: Modification) -> _StartKey:
+    """Return the call ``modification``'s start selector names (see _StartKey)."""
+    if modification.start_stop_sequence is not None:
+        return (modification.start_stop_sequence, None)
+    return (None, modification.start_stop_id)
+
+
+def _starting(
+    modifications: Sequence[Modification],
+) -> dict[_StartKey, tuple[int, ...]]:
+    """Return where each of ``modifications`` is, by the call its start names."""
+    starting: dict[_StartKey, list[int]] = {}
+    for position, modification in enumerate(modifications):
+        starting.setdefault(_start_key(modification), []).append(position)
+    return {key: tuple(positions) for key, positions in starting.items()}
 
 
 def _spreads(
     modifications: Sequence[Modification],
-) -> dict[tuple[int | None, str | None], tuple[int, int]]:
+) -> dict[_StartKey, tuple[int, int]]:
     """Return how far ``modifications`` can move a time, by start selector.
 
     Keyed by the call a start selector names: its stop_sequence, or its
@@ -1944,7 +2003,7 @@ def _spreads(
     to (see :meth:`_Claim.spread`). Read once per entity, whatever its
     trips.
     """
-    spreads: dict[tuple[int | None, str | None], tuple[int, int]] = {}
+    spreads: dict[_StartKey, tuple[int, int]] = {}
     for modification in modifications:
         moves = [
             0,
@@ -1955,11 +2014,7 @@ def _spreads(
                 if replacement.travel_time_to_stop is not None
             ),
         ]
-        key = (
-            (modification.start_stop_sequence, None)
-            if modification.start_stop_sequence is not None
-            else (None, modification.start_stop_id)
-        )
+        key = _start_key(modification)
         least, most = spreads.get(key, (0, 0))
         spreads[key] = (least + min(moves), most + max(moves))
     return spreads
@@ -2366,7 +2421,7 @@ class _MoveCache:
         key = (claim.order, _shape(reference.calls))
         if key not in self.found:
             self.found[key] = _moves(
-                reference, claim.modifications, self.rt_stops, self.static_stops
+                reference, claim.on(reference.calls), self.rt_stops, self.static_stops
             )
         return self.found[key]
 
@@ -2500,9 +2555,9 @@ def _punctured(lo: int, hi: int, points: Iterable[int]) -> list[tuple[int, int]]
 class _Repeating:
     """A frequency trip all of whose repetitions detours select, on one day.
 
-    Every run of ``source`` on ``service_date`` is rebuilt by
-    ``modifications`` -- those of the last entity naming the trip and day
-    with no start_times (see :class:`_Owners`) -- except the
+    Every run of ``source`` on ``service_date`` is rebuilt by ``claim``
+    -- the last entity naming the trip and day with no start_times (see
+    :class:`_Owners`) -- except the
     ``exceptions``: the runs a later entity names by start (rebuilt by
     its modifications instead), those TripUpdates address (predicted),
     and those realtime removes or replaces. Those are built one by one;
@@ -2514,7 +2569,7 @@ class _Repeating:
     source: str
     service_date: date
     day_start: datetime
-    modifications: tuple[Modification, ...]
+    claim: _Claim
     exceptions: frozenset[int]
     pieces: list[_Piece] | None = None
 
@@ -3036,7 +3091,7 @@ class _Detours:
                         source=family.source,
                         service_date=day,
                         day_start=day_start,
-                        modifications=owner.modifications,
+                        claim=owner,
                         exceptions=frozenset(exceptions),
                     ),
                 )
@@ -3087,7 +3142,7 @@ class _Detours:
                 probe = _Probe(entry.day_start, start)
                 calls = _modified_calls(
                     instance,
-                    entry.modifications,
+                    entry.claim.on(instance.calls),
                     self.rt_stops,
                     self.stops_by_id,
                     shift=probe,
@@ -3114,19 +3169,17 @@ class _Detours:
         entry.pieces = pieces
         return pieces
 
-    async def _build(
-        self, todo: Mapping[TripUpdateKey, tuple[Modification, ...]]
-    ) -> None:
+    async def _build(self, todo: Mapping[TripUpdateKey, _Claim]) -> None:
         """Rebuild these runs, each by its entity's modifications, once."""
         todo = {
-            key: modifications
-            for key, modifications in todo.items()
+            key: claim
+            for key, claim in todo.items()
             if key not in self.built and key not in self._removed
         }
         if not todo:
             return
         instances = await self._instances(todo)
-        for key, modifications in todo.items():
+        for key, claim in todo.items():
             instance = instances.get(key)
             # A run whose service doesn't run that day, or a start with no
             # run (its time has no instant): none.
@@ -3135,7 +3188,7 @@ class _Detours:
                 if instance is None
                 else _rebuilt_run(
                     instance,
-                    modifications,
+                    claim.on(instance.calls),
                     rt_stops=self.rt_stops,
                     stops_by_id=self.stops_by_id,
                     window=self.window,
@@ -3199,7 +3252,7 @@ class _Detours:
         """
         if not self.families:
             return
-        todo: dict[TripUpdateKey, tuple[Modification, ...]] = {}
+        todo: dict[TripUpdateKey, _Claim] = {}
         for source, day, start in dict.fromkeys(runs):
             family = self._of_trip.get(source)
             if (
@@ -3213,7 +3266,7 @@ class _Detours:
             if claim is not None and (
                 family.template is None or claim.start_secs is not None
             ):
-                todo[source, day, start] = claim.modifications
+                todo[source, day, start] = claim
         # Which runs can show a wanted call there is bounded from where each
         # family's detour places its times (see _Family.moved) alone: by
         # bisection over its dates, then on each day by start. Where those
@@ -3251,7 +3304,7 @@ class _Detours:
         lo: datetime,
         hi: datetime,
         wants: Sequence[_Want],
-    ) -> dict[TripUpdateKey, tuple[Modification, ...]]:
+    ) -> dict[TripUpdateKey, _Claim]:
         """Return ``family``'s runs on ``day`` that may show a wanted call there.
 
         With their modifications: each run whose times, moved as far as
@@ -3269,7 +3322,7 @@ class _Detours:
                 any(first <= 0 <= last for first, last in reach)
                 and self.owners.owner(source, day, slot) is claim
             ):
-                return {(source, day, None): claim.modifications}
+                return {(source, day, None): claim}
             return {}
         if claim.start_secs is None:
             least, latest = family.starts()
@@ -3279,17 +3332,17 @@ class _Detours:
             if unit is None:
                 return {}
             return {
-                unit.key(start): unit.modifications
+                unit.key(start): unit.claim
                 for start in await self._starts_showing(unit, lo, hi, wants)
             }
-        found: dict[TripUpdateKey, tuple[Modification, ...]] = {}
+        found: dict[TripUpdateKey, _Claim] = {}
         for first, last in reach:
             for start in family.template.repetitions.named_by(
                 claim.start_secs, first, last
             ):
                 _named, slot = family.slot(start)
                 if self.owners.owner(source, day, slot) is claim:
-                    found[source, day, start] = claim.modifications
+                    found[source, day, start] = claim
         return found
 
     async def _starts_showing(
@@ -3513,7 +3566,10 @@ class _Detours:
         for family, run in read:
             instance = family.reference if run is None else instances[run]
             calls = _modified_calls(
-                instance, family.claim.modifications, self.rt_stops, self.stops_by_id
+                instance,
+                family.claim.on(instance.calls),
+                self.rt_stops,
+                self.stops_by_id,
             )
             if calls != instance.calls:
                 found.append(_detoured_run(instance, calls, no_update))
@@ -6111,7 +6167,7 @@ class TransitFeedHandle:
                 run.calls
                 if claim is None
                 else _modified_calls(
-                    run, claim.modifications, realtime_stops, stops_by_id
+                    run, claim.on(run.calls), realtime_stops, stops_by_id
                 )
             )
             return None if calls == run.calls else calls
@@ -7499,7 +7555,7 @@ class TransitFeedHandle:
             key = (instance.source_trip_id, instance.service_date, instance.start_secs)
             claim = addressed[key]
             calls = _modified_calls(
-                instance, claim.modifications, rt_stops, stops_by_id
+                instance, claim.on(instance.calls), rt_stops, stops_by_id
             )
             if calls == instance.calls:
                 built[key] = None
