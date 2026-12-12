@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from .._geo import _position as _published
 from .._http import CREDENTIAL_HEADERS
@@ -17,7 +17,7 @@ from ._documents import cached_document
 from ._freshness import FreshnessCache
 from ._frozen import FrozenDict
 from ._language import is_preferred_language
-from ._numbers import EXACT_CONTEXT, ascii_number
+from ._numbers import EXACT_CONTEXT, ascii_number, exact_number, past_limit
 from ._redirects import basic_credentials, same_origin
 from ._text import plain_text
 from ._urls import _require_http_url  # deliberate friend access: shared guard
@@ -75,10 +75,23 @@ class _Fractional(float):
     """A JSON number whose double is whole though the number isn't.
 
     ``1.0000000000000001`` reads as the double 1.0: a number all the same,
-    but no count, id or Boolean, which only a whole number is.
+    but no count, id or Boolean, which only a whole number is. ``exact`` is
+    the number as written, for a limit its double may sit on: the double
+    of ``90.0000000000000001`` is the pole, but the number is past it.
     """
 
-    __slots__ = ()
+    __slots__ = ("exact",)
+    exact: Decimal
+
+    def __new__(cls, double: float, exact: Decimal) -> Self:
+        """Hold ``double``, the nearest double to ``exact``."""
+        number = super().__new__(cls, double)
+        number.exact = exact
+        return number
+
+    def __getnewargs__(self) -> tuple[float, Decimal]:  # type: ignore[override]
+        """Copy and pickle with the exact value too."""
+        return float(self), self.exact
 
 
 def _json_number(text: str) -> int | float:
@@ -101,10 +114,14 @@ def _json_number(text: str) -> int | float:
         exact = Decimal(text, EXACT_CONTEXT)
     except InvalidOperation:
         digits = text.partition("e")[0].partition("E")[0]
-        return 0 if not digits.strip("-0.") else _Fractional(double)
+        if not digits.strip("-0."):
+            return 0
+        written = exact_number(text)  # a signed zero: no double is nearer
+        assert written is not None  # JSON's grammar is within ASCII numbers'
+        return _Fractional(double, written)
     if exact == exact.to_integral_value(context=EXACT_CONTEXT):
         return int(exact)
-    return _Fractional(double)
+    return _Fractional(double, exact)
 
 
 _MALFORMED = object()  # json_loads refused the body
@@ -216,7 +233,7 @@ def _rental_uris(value: Any) -> Mapping[str, str] | None:
     return FrozenDict(uris) if uris else None
 
 
-def _coordinate(value: Any) -> float | None:
+def _coordinate(value: Any, limit: int | None = None) -> float | None:
     """Normalize one ``lat``/``lon`` cell to a finite float, else None (unknown).
 
     :func:`~.geo.in_circle` compares the value and takes its cosine, so a
@@ -224,16 +241,37 @@ def _coordinate(value: Any) -> float | None:
     False; both are UNKNOWN instead. Numeric strings are accepted because
     producers ship them, and an integer literal too large for a float
     (JSON allows one of any size) is UNKNOWN rather than an OverflowError.
+
+    Given a ``limit``, a value past ``[-limit, limit]`` as written is None
+    too, as stops.txt refuses the same cell: ``90.0000000000000001`` is
+    past the pole, though its double is 90.0 (see
+    :func:`._numbers.past_limit`).
     """
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         return None
     if isinstance(value, str):
-        return ascii_number(value)  # float() alone takes other scripts' digits
-    try:
-        coordinate = float(value)
-    except (OverflowError, ValueError):
+        coordinate = ascii_number(value)  # float() alone takes other scripts' digits
+    else:
+        try:
+            coordinate = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(coordinate):
+            return None
+    if coordinate is None or limit is None:
+        return coordinate
+    if past_limit(coordinate, limit, lambda: _written(value)):
         return None
-    return coordinate if math.isfinite(coordinate) else None
+    return coordinate
+
+
+def _written(value: int | float | str) -> Decimal | None:
+    """Return a coordinate cell's number exactly, as written."""
+    if isinstance(value, str):
+        return exact_number(value)
+    if isinstance(value, _Fractional):
+        return value.exact
+    return Decimal(value)  # an int, or a double that is what was written
 
 
 def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
@@ -243,7 +281,8 @@ def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
     is no position) or the two are no place (a latitude past a pole, see
     :func:`~.geo.in_circle`): no place to show or to test against a zone.
     """
-    return _published(_coordinate(row.get("lat")), _coordinate(row.get("lon")))
+    latitude = _coordinate(row.get("lat"), 90)  # a longitude wraps: no limit
+    return _published(latitude, _coordinate(row.get("lon")))
 
 
 def _stated_position(

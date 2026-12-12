@@ -26,6 +26,7 @@ from aiomobilitydatabase.feeds.gbfs import (
     _iso_date,
     _json_number,
     _languages,
+    _position,
     _record_id,
     _reported_at,
     _unreadable,
@@ -1182,6 +1183,47 @@ def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
     assert value == 0
     assert _count(value) == (0 if whole else None)
     assert _record_id(value) == ("0" if whole else None)
+
+
+@pytest.mark.parametrize(
+    ("latitude", "position"),
+    [
+        # Past a pole as written, though the double is the pole.
+        ("90.0000000000000001", None),
+        ('"90.0000000000000001"', None),
+        ("-90.0000000000000001", None),
+        ('" -90.00000000000000010e0"', None),
+        ("900000000000000000001e-19", None),
+        # Short of the pole as written: rounded onto it, still a place.
+        ("89.99999999999999999", (90.0, 10.0)),
+        ('"-89.99999999999999999"', (-90.0, 10.0)),
+        ("90", (90.0, 10.0)),
+        ("90.0", (90.0, 10.0)),
+        ('"90.000"', (90.0, 10.0)),
+        ("90.5", None),
+    ],
+)
+def test_a_latitude_on_a_pole_is_judged_as_written(
+    latitude: str, position: tuple[float, float] | None
+) -> None:
+    """A latitude whose double is a pole is past it, or not, as written:
+    ``90.0000000000000001`` is no place, as the same cell in stops.txt is
+    refused, though its double is 90.0; ``89.99999999999999999`` is the
+    pole it rounds to. A JSON number and a numeric string alike."""
+    row = json_loads(
+        f'{{"lat": {latitude}, "lon": 10}}'.encode(), parse_float=_json_number
+    )
+    assert _position(row) == position
+
+
+def test_a_number_whole_only_by_rounding_copies_as_written() -> None:
+    """Its exact value survives copy and pickle (a model may hold a raw
+    value, and FrozenDict pickles), not just its double."""
+    number = _json_number("90.0000000000000001")
+    for copied in (copy.copy(number), copy.deepcopy(number)):
+        assert copied.exact == Decimal("90.0000000000000001")
+    unpickled = pickle.loads(pickle.dumps(number))
+    assert (unpickled, unpickled.exact) == (90.0, number.exact)
 
 
 async def test_a_huge_exponent_reads_through_the_handle(
