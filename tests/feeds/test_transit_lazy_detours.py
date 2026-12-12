@@ -3326,3 +3326,18 @@ def test_an_alert_scope_reads_each_canceled_day_once() -> None:
     # About 500,000 steps, doubling with the days; 2,500,000 when the days
     # were listed again for each one canceled, quadrupling.
     _popup_scope_steps(message, budget=1_000_000)
+
+
+def test_an_alert_scope_meets_entities_of_different_days_by_day() -> None:
+    """1,000 entities each send P by POPUP on a day of its own: no one
+    meets another, and finding that takes each entity's days, not every
+    later entity for each.
+    """
+    first = date(2001, 1, 1)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for n in range(1000):
+        _popup_on(message, f"mod{n}", [first + timedelta(days=n)])
+    # About 1,800,000 steps, doubling with the entities; 4,300,000 when
+    # each entity tested every later one, quadrupling.
+    _popup_scope_steps(message, budget=2_500_000)

@@ -1882,30 +1882,52 @@ class _Owners:
         """Return the later entities naming ``trip_id`` on ``claim``'s days.
 
         Found once per entity and list of entities naming a trip -- every
-        trip the same entities name shares them -- each pair of entities
-        meeting on a day asked once: so never per trip and day, however
-        many of either an entity names. Where none is found, as the spec
-        has it ("a trip MUST NOT be assigned to more than one
-        TripModifications object" on a day), that is all.
+        trip the same entities name shares them -- from the later of those
+        or from the entities listing its days, whichever are fewer (as
+        :meth:`day` finds a day's): each pair of entities meeting on a day
+        asked once, so never per trip and day, however many of either an
+        entity names, nor every later entity per entity where each lists
+        days of its own. Where none is found, as the spec has it ("a trip
+        MUST NOT be assigned to more than one TripModifications object" on
+        a day), that is all.
         """
         key = (claim.order, self.group_of[trip_id])
         if (found := self._rivals.get(key)) is None:
             group = self.groups[key[1]]
             later = group[bisect.bisect_right(group, claim.order, key=_order) :]
             listing: dict[date, list[int]] = {}
-            orders = []
-            for rival in later:
-                pair = (claim.order, rival.order)
-                if pair not in self._meet:
-                    self._meet[pair] = not claim.days.isdisjoint(rival.days)
-                if self._meet[pair]:
-                    orders.append(rival.order)
-                    for day in claim.days & rival.days:
-                        listing.setdefault(day, []).append(rival.order)
+            if self._listed_within(claim, len(later)):
+                for day in claim.dates:
+                    for rival in self.by_date[day]:
+                        if rival.order > claim.order and trip_id in rival.trip_ids:
+                            listing.setdefault(day, []).append(rival.order)
+                orders = sorted({o for listed in listing.values() for o in listed})
+            else:
+                orders = []
+                for rival in later:
+                    pair = (claim.order, rival.order)
+                    if pair not in self._meet:
+                        self._meet[pair] = not claim.days.isdisjoint(rival.days)
+                    if self._meet[pair]:
+                        orders.append(rival.order)
+                        for day in claim.days & rival.days:
+                            listing.setdefault(day, []).append(rival.order)
             days = {day: tuple(listed) for day, listed in listing.items()}
             found = _Rivals(tuple(orders), days, frozenset(days.values()))
             self._rivals[key] = found
         return found
+
+    def _listed_within(self, claim: _Claim, most: int) -> bool:
+        """Whether the entities listing ``claim``'s days number ``most`` at most.
+
+        Counted with repeats, and only until they pass it.
+        """
+        listed = 0
+        for day in claim.dates:
+            listed += len(self.by_date[day])
+            if listed > most:
+                return False
+        return True
 
     def day(self, trip_id: str, service_date: date) -> _DayClaims:
         """Return the entities assigning ``trip_id`` on ``service_date``."""
