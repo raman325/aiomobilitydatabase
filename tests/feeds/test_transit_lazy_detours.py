@@ -537,8 +537,9 @@ _EDGE = st.one_of(
 
 # One more entity, naming a start a second or 299 seconds after the
 # first an earlier entity names of F's (or two more, the first naming F's
-# first start): in that run's slot where F runs by headway, so two
-# entities name one run by different starts.
+# first start with the first entity's modifications): in that run's slot
+# where F runs by headway, so two entities name one run by different
+# starts, each with its own detour.
 _ECHO = st.one_of(
     st.none(),
     st.tuples(
@@ -552,16 +553,21 @@ def _echoed(
     later: int,
     modifications: list[tuple[Any, ...]],
 ) -> list[tuple[Any, ...]]:
-    """The entities ``_ECHO`` draws."""
-    for trip, days, listed, _modifications in entities:
-        for start in listed or () if trip == "F" else ():
-            if isinstance(start, tuple):
-                index, into = start
-                return [("F", days, [(index, into + later)], modifications)]
-    return [
-        ("F", [0], [(0, 0)], modifications),
-        ("F", [0], [(0, later)], modifications),
+    """The entities ``_ECHO`` draws.
+
+    The last names a run of F an earlier entity names, ``later`` seconds
+    on: the first start an entity names of F's, or else F's first run,
+    named by one more entity with the first's modifications.
+    """
+    named = [
+        ([], days, start)
+        for trip, days, listed, _modifications in entities
+        for start in (listed or () if trip == "F" else ())
+        if isinstance(start, tuple)
     ]
+    first = ([("F", [0], [(0, 0)], entities[0][3])], [0], (0, 0))
+    lead, days, (index, into) = [*named, first][0]
+    return [*lead, ("F", days, [(index, into + later)], modifications)]
 
 
 def _overlaps(
