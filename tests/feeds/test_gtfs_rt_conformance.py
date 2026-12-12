@@ -2418,16 +2418,13 @@ def test_a_start_in_no_slot_names_no_run() -> None:
     assert all(row[3:] == (None, None, False) for row in board)
 
 
-def test_a_frequency_based_run_rides_the_vehicle_naming_its_start() -> None:
-    """A vehicle names a frequency-based run as its TripUpdate does, by
-    trip, start_time and start_date: the 08:03 run rides the vehicle
-    naming 08:03, not one naming the 08:00 repetition it stands in for."""
-    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
-    trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
+def _slot_vehicles(stamp: datetime, *start_times: str) -> gtfs_realtime_pb2.FeedMessage:
+    """One vehicle per start, on T that day, each named BUS-hhmm."""
     vehicles = gtfs_realtime_pb2.FeedMessage()
     vehicles.header.gtfs_realtime_version = "2.0"
     vehicles.header.timestamp = int(stamp.timestamp())
-    for vehicle_id, start_time in (("BUS-0800", "08:00:00"), ("BUS-0803", "08:03:00")):
+    for start_time in start_times:
+        vehicle_id = "BUS-" + start_time[:5].replace(":", "")
         entity = vehicles.entity.add()
         entity.id = vehicle_id
         entity.vehicle.vehicle.id = vehicle_id
@@ -2436,14 +2433,70 @@ def test_a_frequency_based_run_rides_the_vehicle_naming_its_start() -> None:
         entity.vehicle.trip.start_date = "20260730"
         entity.vehicle.position.latitude = 0
         entity.vehicle.position.longitude = 0
-    board = _run_feeds(
-        _SLOTS, _board(stamp, with_vehicles=True), [trip_updates], [vehicles]
-    )
-    assert [
+    return vehicles
+
+
+def _riders(board: Sequence[StopArrival]) -> list[tuple[object, ...]]:
+    return [
         (r.trip_id, r.scheduled_departure, r.vehicle.vehicle_id if r.vehicle else None)
         for r in board
-    ] == [
-        ("T#28980", _at(3), "BUS-0803"),
+    ]
+
+
+def test_a_frequency_based_run_rides_a_vehicle_naming_any_start_in_its_slot() -> None:
+    """A vehicle names a frequency-based run as its TripUpdate does: by the
+    repetition whose headway slot holds its start ("may be arbitrary").
+    The vehicle naming 08:07 names the 08:00 repetition, so it rides the
+    08:03 run shown in that repetition's place; the 08:10 one rides none.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, "08:07:00")],
+    )
+    assert _riders(board) == [
+        ("T#28980", _at(3), "BUS-0807"),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+def test_two_vehicles_naming_one_slot_name_one_run_and_ride_none() -> None:
+    """Vehicles naming 08:00 and 08:03 both name the 08:00 repetition: two
+    vehicles claiming one run is an ambiguous feed, and neither is put on
+    it -- not the one whose start happens to match the run's.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, "08:00:00", "08:03:00")],
+    )
+    assert _riders(board) == [
+        ("T#28980", _at(3), None),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+def test_a_scheduled_repetition_rides_a_vehicle_naming_any_start_in_its_slot() -> None:
+    """With no TripUpdate, the 08:00 repetition is shown as scheduled, and
+    the vehicle naming 08:07 -- in its slot -- rides it.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [],
+        [_slot_vehicles(stamp, "08:07:00")],
+    )
+    assert _riders(board) == [
+        ("T#28800", _at(0), "BUS-0807"),
         ("T#29400", _at(10), None),
         ("T#30000", _at(20), None),
     ]

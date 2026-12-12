@@ -1186,14 +1186,41 @@ def _bound(
     return replace(alert, informed_entities=tuple(selectors))
 
 
+def _slotted(alert: ServiceAlert, slots: Mapping[_Reference, int]) -> ServiceAlert:
+    """Return ``alert`` with each trip run named by its repetition's start.
+
+    ``slots`` maps a reference to a repeating trip to the repetition it
+    names (see :meth:`StaticIndex.slot_starts`); any other selector is
+    left as named.
+    """
+    selectors: list[EntitySelector] = []
+    for selector in alert.informed_entities:
+        trip = selector.trip
+        start = (
+            None
+            if trip is None or trip.trip_id is None or trip.start_time is None
+            else slots.get(
+                (trip.trip_id, trip.start_date, whole_seconds(trip.start_time))
+            )
+        )
+        selectors.append(
+            selector
+            if trip is None or start is None
+            else replace(selector, trip=replace(trip, start_time=gtfs_time(start)))
+        )
+    return replace(alert, informed_entities=tuple(selectors))
+
+
 def _realtime_run(trip: RealtimeTrip) -> TripUpdateKey:
     """Return the run a realtime-only trip is, as alerts name runs.
 
     A replacement, a detoured run or an exact_times=0 run is the scheduled
-    run it stands for (an exact_times=0 run its own start); any other is
-    its own trip on its own day.
+    run it stands for (an exact_times=0 run the repetition whose slot
+    holds its start, as every descriptor names it: see
+    :meth:`StaticIndex.slot_starts`); any other is its own trip on its own
+    day.
     """
-    return trip.run or trip.replaces or (trip.trip_id, trip.start_date, None)
+    return trip.replaces or (trip.trip_id, trip.start_date, None)
 
 
 # A trip reference as a TripDescriptor sends it: (trip_id, start_date,
@@ -1715,9 +1742,9 @@ def _replacing(
     differ ("when it differs from the original"), else are the trip's, and
     so is its accessibility where the update's VehicleDescriptor states
     none (NO_VALUE: "it won't be overwritten"). A
-    run of headway-based service (:attr:`RealtimeTrip.run`) is its own
-    start's run, under that start's id: its slot's other runs are other
-    vehicles.
+    run of headway-based service (:attr:`RealtimeTrip.run`) shows under
+    its own start's id, standing in for the repetition whose slot holds
+    that start.
     """
     route_id, headsign, direction_id, short_name, wheelchair = summaries.get(
         concrete_trip_id,
@@ -1884,8 +1911,9 @@ def _slot_run(
     descriptors its own, its updates' times alone predicting it
     (:func:`_times_only`, :func:`_run_calls`). Such service "does not
     follow a fixed schedule", so no delay is reported against the moved
-    one. It stands in for that repetition, and its vehicle names it by its
-    own start.
+    one. It stands in for that repetition, shown under its own start's id,
+    and is that repetition to every other descriptor -- its vehicle's, an
+    alert's -- as each names it (:meth:`_Repetitions.slot_of`).
     """
     run = slot.run
     return RealtimeTrip(
@@ -2820,11 +2848,12 @@ def _realtime_vehicle(
     """Return the vehicle running a realtime-only trip.
 
     A replacement is the run it replaces, matched exactly as that run is:
-    by its trip, repetition and service day -- an exact_times=0 run by its
-    own start (:attr:`RealtimeTrip.run`). An extra trip by its own vehicle
-    id, else the one vehicle naming the trip id its producer minted for it.
+    by its trip, repetition and service day -- an exact_times=0 run by the
+    repetition whose slot holds its start, as a vehicle names it (see
+    :meth:`StaticIndex.slot_starts`). An extra trip by its own vehicle id,
+    else the one vehicle naming the trip id its producer minted for it.
     """
-    named = trip.run or trip.replaces
+    named = trip.replaces
     if named is not None:
         source_trip_id, service_date, start_secs = named
         return _match_vehicle(
@@ -5343,6 +5372,19 @@ class TransitFeedHandle:
                     strict=True,
                 )
             )
+        # A vehicle names the repetition whose slot holds its start, as every
+        # descriptor does (see slot_runs, below).
+        vehicle_slots = await self._index_read(
+            self._index.slot_starts, [reference for reference, _p, _v in claims]
+        )
+        claims = [
+            (
+                (trip_id, day, vehicle_slots.get((trip_id, day, secs), secs)),
+                precedence,
+                vehicle,
+            )
+            for (trip_id, day, secs), precedence, vehicle in claims
+        ]
         updates = indexed_trip_updates(record for _, record in ranked)
         # An exact_times=0 run is named by a start that "may be arbitrary":
         # it takes the place of the repetition whose headway slot holds that
@@ -6575,9 +6617,23 @@ class TransitFeedHandle:
             )
             for now, ids in dateless.items()
         }
-        matched = [
+        bound = [
             _bound(alert, plain_starts, current.get(now, {})) for alert, now in resolved
         ]
+        # A run of a repeating trip is the repetition whose slot holds the
+        # start it is named by, as for every descriptor.
+        slots = await self._index_read(
+            self._index.slot_starts,
+            [
+                (ref.trip_id, ref.start_date, whole_seconds(ref.start_time))
+                for alert in bound
+                for selector in alert.informed_entities
+                if (ref := selector.trip) is not None
+                and ref.trip_id is not None
+                and ref.start_time is not None
+            ],
+        )
+        matched = [_slotted(alert, slots) for alert in bound]
         return _Alerts(
             alerts=list(zip((alert for alert, _ in parsed), matched, strict=True)),
             routes_by_id=routes_by_id,

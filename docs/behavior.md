@@ -200,10 +200,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   or replacement of such a run is one of its slot's repetition: the
   slot's running and replacing runs are shown in its place, and only with
   none is the repetition itself shown cancelled (or, if any run in the
-  slot is deleted, not at all). A run's vehicle is the one naming
-  its own start; a vehicle alone, with no update for its run, adds no
-  run. A start in no slot, or on a day the trip does not run, names no
-  run.
+  slot is deleted, not at all). Every descriptor names such a run the
+  same way -- a TripUpdate's, a detour's `start_times`, a vehicle's, an
+  alert's trip: by the repetition whose headway slot holds its start, so
+  a vehicle or a trip alert naming any start in the slot is that
+  repetition's, and goes with every run shown in its place (one whose
+  update names its vehicle keeps that one). A vehicle alone, with no
+  update for its run, adds no run. A start in no slot, or on a day the
+  trip does not run, names no run.
 - **Schedule data means what GTFS says it means**: stop times are in
   agency.txt's `agency_timezone` (a catalog's zone is only a fallback for
   a dataset naming no usable one). A call timed by only its arrival or only
@@ -393,7 +397,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   rebuilt), with `delay_seconds` only where the detour left the schedule
   alone, and "no ETA would be available at the replacement stops". An
   entity listing `start_times` detours only the runs they name -- a plain
-  trip's start is its first departure -- and none if none can be read
+  trip's start is its first departure, an `exact_times` 0 repetition's
+  any start in its headway slot, as every descriptor names it (see
+  above) -- and none if none can be read
   (a blank entry is no entry). A trip "MUST NOT" be assigned to more than
   one entity on a service date; where a feed assigns one anyway, each run
   takes the detour of the last entity selecting it, in feed order, as the

@@ -1058,7 +1058,9 @@ class RealtimeTrip:
     calls: tuple[RealtimeCall, ...]
     replaces: TripUpdateKey | None = None
     # The key realtime names the run by, where it differs from ``replaces``
-    # (an exact_times=0 run's own start): its vehicle names it so.
+    # (an exact_times=0 run's own start): the run shows under that start's
+    # id. Every descriptor -- its vehicle's, an alert's -- names it as
+    # ``replaces``, the repetition whose headway slot holds that start.
     run: TripUpdateKey | None = None
     # A copy's or a schedule run's trip descriptors (a short name also from
     # TripProperties, for any extra trip); unknown (None) otherwise. The

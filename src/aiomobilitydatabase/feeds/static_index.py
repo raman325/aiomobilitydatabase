@@ -1542,6 +1542,18 @@ class _Repetitions:
         end = start + row.headway
         return end if following is None else min(end, following)
 
+    def slot_of(self, secs: int) -> int | None:
+        """Return the repetition a realtime start ``secs`` names, if any.
+
+        The one rule every TripDescriptor's start follows -- a
+        TripUpdate's, a detour's start_times, a vehicle's, an alert's:
+        an exact_times=0 trip's start "may be arbitrary", and names the
+        repetition whose headway slot holds it (:meth:`slot_end`); any
+        other repetition is named only by its own start.
+        """
+        start = self.latest_by(secs)
+        return None if start is None or secs >= self.slot_end(start) else start
+
     def named_by(
         self, starts: Sequence[int], lo: int | None = None, hi: int | None = None
     ) -> Iterator[int]:
@@ -1559,13 +1571,13 @@ class _Repetitions:
         n = 0 if lo is None else bisect.bisect_left(starts, lo)
         while n < len(starts):
             secs = starts[n]
-            start = self.latest_by(secs)
-            if start is not None and secs < (end := self.slot_end(start)):
+            start = self.slot_of(secs)
+            if start is not None:
                 if hi is not None and start > hi:
                     return
                 if lo is None or start >= lo:
                     yield start
-                n = bisect.bisect_left(starts, end, n)
+                n = bisect.bisect_left(starts, self.slot_end(start), n)
                 continue
             following = self.earliest_from(secs + 1)
             if following is None or (hi is not None and following > hi):
@@ -3824,15 +3836,14 @@ class StaticIndex:
             source, day, secs = key
             assert day is not None and secs is not None
             repetitions = trips.get(source)
-            # The slot holding a start is the latest repetition's at or
-            # before it: the next repetition starts after it.
-            start = None if repetitions is None else repetitions.latest_by(secs)
+            start = None if repetitions is None else repetitions.slot_of(secs)
             if repetitions is None or start is None:
                 continue
             row = repetitions.row_of(start)
             assert row is not None
             # Exact times: a run of its own, no slot.
-            if row.exact_times == 0 and secs < (end := repetitions.slot_end(start)):
+            if row.exact_times == 0:
+                end = repetitions.slot_end(start)
                 taken[key] = (start, end, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
@@ -3865,6 +3876,30 @@ class StaticIndex:
                 ),
                 end,
             )
+        return found
+
+    def slot_starts[K: tuple[str, date | None, int | None]](
+        self, keys: Iterable[K]
+    ) -> dict[K, int]:
+        """Return the repetition each realtime reference to a repeating trip names.
+
+        Each key is ``(trip id, start_date, start_secs)``; one naming a
+        repetition of a frequency trip maps to that repetition's start
+        (:meth:`_Repetitions.slot_of`), as every descriptor names it. Keys
+        naming no repetition, or another trip's, are left out.
+        """
+        keys = [key for key in keys if key[2] is not None]
+        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        found: dict[K, int] = {}
+        for key in keys:
+            source, _day, secs = key
+            assert secs is not None
+            repetitions = trips.get(source)
+            if (
+                repetitions is not None
+                and (start := repetitions.slot_of(secs)) is not None
+            ):
+                found[key] = start
         return found
 
     def instance_trip_calls(
