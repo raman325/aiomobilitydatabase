@@ -259,6 +259,8 @@ _SECS = st.integers(-5, 130)
 )
 # A start at a slot's very end names the next repetition, not this one.
 @example([_FrequencyRow(0, 20, 10, 0)], None, None, 0, [0, 10])
+# A name between slots leads to the next repetition, starting at hi itself.
+@example([_FrequencyRow(0, 30, 10, 1)], None, 10, 0, [5, 10])
 def test_repetitions_answer_as_their_rows_read_one_by_one(
     rows: list[_FrequencyRow],
     lo: int | None,
@@ -306,10 +308,17 @@ def test_repetitions_answer_as_their_rows_read_one_by_one(
     assert [repetitions.slot_end(start) for start in every] == [
         slot_end(start) for start in every
     ]
-    assert list(repetitions.named_by(named)) == [
+    named_starts = [
         start
         for start in every
         if any(start <= name < slot_end(start) for name in named)
+    ]
+    assert list(repetitions.named_by(named)) == named_starts
+    # Bounded, it answers the unbounded answer cut to [lo, hi].
+    assert list(repetitions.named_by(named, lo, hi)) == [
+        start
+        for start in named_starts
+        if (lo is None or start >= lo) and (hi is None or start <= hi)
     ]
 
 
