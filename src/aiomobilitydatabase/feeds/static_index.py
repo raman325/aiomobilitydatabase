@@ -4002,23 +4002,27 @@ class StaticIndex:
             )
         return found
 
-    def first_run_day(self, service_id: str, days: Sequence[date]) -> date | None:
+    def first_run_day(
+        self, service_id: str, days: Sequence[date], start: int = 0
+    ) -> date | None:
         """Return the first of ``days``, in their order, ``service_id`` runs on.
 
-        None if none. A day as :meth:`run_days` reads it: one whose start
-        can be dated, on which :meth:`active_service_ids` holds the service
-        -- its calendar row's weekday within its range, or an ADDED
-        exception, a REMOVED one winning. ``days`` are read a slice at a
-        time, each twice the last, and only the service's exceptions on
-        them: the work is within twice the days up to the one found,
-        however many follow it.
+        From the ``start``-th on; None if none. A day as :meth:`run_days`
+        reads it: one whose start can be dated, on which
+        :meth:`active_service_ids` holds the service -- its calendar row's
+        weekday within its range, or an ADDED exception, a REMOVED one
+        winning. ``days`` are read a slice at a time, each twice the last,
+        and only the service's exceptions on them: the work is within twice
+        the days from ``start`` to the one found, however many there are
+        either side -- so a search resumed after each day found reads each
+        day once, in all.
         """
         calendar = self._query(
             "SELECT monday, tuesday, wednesday, thursday, friday, saturday, "
             "sunday, start_date, end_date FROM calendar WHERE service_id = ?",
             (service_id,),
         )
-        at, width = 0, 8
+        at, width = start, 8
         while at < len(days):
             piece = days[at : at + width]
             exceptions: dict[str, set[int]] = {}
