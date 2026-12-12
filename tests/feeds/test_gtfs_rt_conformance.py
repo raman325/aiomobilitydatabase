@@ -1968,6 +1968,8 @@ def test_copied_run_names_one_run_and_moves_it() -> None:
         assert index.copied_run("F", None, day, 37800) is None
         assert index.copied_run("F", 33000, day, 37800) is None
         assert index.copied_run("NOPE", None, day, 37800) is None
+        # A copy whose day starts past datetime's end has no run.
+        assert index.copied_run("T", None, date(9999, 12, 31), 10**7) is None
     finally:
         index.close()
 
