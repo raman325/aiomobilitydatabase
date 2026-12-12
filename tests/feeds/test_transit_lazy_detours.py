@@ -1969,6 +1969,47 @@ def test_an_alert_scope_finds_a_last_day_run_by_its_dwell() -> None:
     assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy)
 
 
+def test_an_earlier_span_s_delay_moves_a_later_one_s_replacement() -> None:
+    """P calls at S0 .. S3 ten minutes apart on 07-30. One entity skips S1
+    with a ten-day delay, and puts POPUP in S3's place five days before
+    S2: POPUP is timed from S2 as scheduled, then moved with every call
+    after S1 -- five days on, days from any other call of the run. The
+    board finds it there.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "".join(
+            f"P,08:{10 * n:02}:00,08:{10 * n:02}:00,S{n},{n + 1}\n" for n in range(4)
+        ),
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.append("20260730")
+    skip = selection.modifications.add()
+    skip.start_stop_selector.stop_sequence = 2
+    skip.end_stop_selector.stop_sequence = 2
+    skip.propagated_modification_delay = 10 * 86400
+    detour = selection.modifications.add()
+    detour.start_stop_selector.stop_sequence = 4
+    detour.end_stop_selector.stop_sequence = 4
+    replacement = detour.replacement_stops.add()
+    replacement.stop_id = "POPUP"
+    replacement.travel_time_to_stop = -5 * 86400
+    popup = _MIDNIGHT + timedelta(days=5, hours=8, minutes=20)
+    assert _popup_board(files, message, popup - timedelta(minutes=5)) == [
+        ("P", _DAY, popup)
+    ]
+
+
 def test_a_replacement_lost_past_datetime_moves_no_later_one() -> None:
     """Two modifications of P's S1 on 9990-07-30, in feed order: FAR,
     2**31 - 1 seconds after S0 -- past datetime, so lost -- then POPUP,
