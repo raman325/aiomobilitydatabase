@@ -15,7 +15,7 @@ import bisect
 import dataclasses
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence, Set
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -1537,36 +1537,61 @@ def test_a_detour_selects_an_exact_times_0_run_by_its_slot(
     _run(index, body, message)
 
 
-class _CountedStarts(tuple[int, ...]):
-    """An entity's start_times that count each start read, however read.
+class _CountedItems(Sequence[Any]):
+    """A sequence counting each item it hands out, however it is read.
 
-    A probe (``starts[n]``, as bisection reads) counts one; a slice, each
-    start it copies; a walk -- iteration (``for``, ``list``, ``sorted``,
-    ``any``), ``in``, ``index``, ``count`` -- every start.
+    Not a tuple or list, so nothing reaches its items but ``__getitem__``:
+    a probe (``items[n]``, as bisection reads) counts one, a slice each
+    item it copies, and every walk the Sequence mixins build on it --
+    iteration (``for``, ``list``, ``sorted``, ``any``), ``in``, ``index``,
+    ``count``, ``reversed`` -- each item it reads. ``reads`` is per class.
     """
 
     reads = 0
 
+    def __init__(self, items: Iterable[Any]) -> None:
+        self._items = tuple(items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
     def __getitem__(self, n: Any) -> Any:
-        found = super().__getitem__(n)
-        _CountedStarts.reads += len(found) if isinstance(n, slice) else 1
+        found = self._items[n]
+        type(self).reads += len(found) if isinstance(n, slice) else 1
         return found
 
-    def __iter__(self) -> Any:
-        _CountedStarts.reads += len(self)
-        return super().__iter__()
 
-    def __contains__(self, value: object) -> bool:
-        _CountedStarts.reads += len(self)
-        return super().__contains__(value)
+class _CountedSet(Set[Any]):
+    """A set counting each question asked of it and each member it hands out.
 
-    def index(self, value: Any, *bounds: Any) -> int:
-        _CountedStarts.reads += len(self)
-        return super().index(value, *bounds)
+    Not a frozenset, whose C methods read its table directly: ``in`` asks
+    one question, a walk reads every member it yields, and the Set mixins
+    (``&``, ``isdisjoint``, comparisons) are built on those two, so no
+    path reads a member uncounted. ``reads`` is per class.
+    """
 
-    def count(self, value: Any) -> int:
-        _CountedStarts.reads += len(self)
-        return super().count(value)
+    reads = 0
+
+    def __init__(self, items: Iterable[Any]) -> None:
+        self._items = frozenset(items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __contains__(self, item: object) -> bool:
+        type(self).reads += 1
+        return item in self._items
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in self._items:
+            type(self).reads += 1
+            yield item
+
+
+class _CountedStarts(_CountedItems):
+    """An entity's start_times, counting each start read."""
+
+    reads = 0
 
 
 def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
@@ -1624,10 +1649,11 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
     assert counted[1] == 2  # 1
     assert counted[1:] == (2, 3)  # 2
     assert 3 in counted  # 3
-    assert counted.index(2) == 1  # 3
+    assert counted.index(2) == 1  # 2
     assert counted.count(2) == 1  # 3
-    assert bisect.bisect_left(counted, 2) == 1  # a probe or two
-    assert 15 <= _CountedStarts.reads <= 17
+    assert list(reversed(counted)) == [3, 2, 1]  # 3
+    assert bisect.bisect_left(counted, 2) == 1  # 2 probes
+    assert _CountedStarts.reads == 19
     _CountedStarts.reads = 0
     start = _MIDNIGHT + timedelta(hours=8)
 
@@ -1645,14 +1671,10 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
     _run(index, body, message)
 
 
-class _CountedWalks(list[Any]):
-    """A modification's replacement stops, counting each walk of them."""
+class _CountedStops(_CountedItems):
+    """A modification's replacement stops, counting each stop read."""
 
-    walks = 0
-
-    def __iter__(self) -> Any:
-        _CountedWalks.walks += 1
-        return super().__iter__()
+    reads = 0
 
 
 def test_a_detour_naming_many_trips_and_modifications_reads_each_once(
@@ -1691,7 +1713,7 @@ def test_a_detour_naming_many_trips_and_modifications_reads_each_once(
                 modifications=[
                     dataclasses.replace(
                         modification,
-                        replacements=_CountedWalks(modification.replacements),
+                        replacements=_CountedStops(modification.replacements),
                     )
                     for modification in entity.modifications
                 ],
@@ -1700,7 +1722,7 @@ def test_a_detour_naming_many_trips_and_modifications_reads_each_once(
         ]
 
     monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
-    _CountedWalks.walks = 0
+    _CountedStops.reads = 0
 
     async def body(handle: TransitFeedHandle) -> None:
         [rows] = await handle.get_arrivals(
@@ -1709,19 +1731,15 @@ def test_a_detour_naming_many_trips_and_modifications_reads_each_once(
             end=_MIDNIGHT + timedelta(hours=9),
         )
         assert [row.trip_id for row in rows] == ["P"]
-        assert _CountedWalks.walks <= 2 * k  # once per trip: 4,000,000
+        assert _CountedStops.reads <= 2 * k  # once per trip: 4,000,000
 
     _run(_build_index_from_files(files), body, message)
 
 
-class _CountedTrips(frozenset[str]):
-    """An entity's trips, counting each question asked of them."""
+class _CountedTrips(_CountedSet):
+    """An entity's trips, counting each question asked and trip read."""
 
-    asked = 0
-
-    def __contains__(self, trip_id: object) -> bool:
-        _CountedTrips.asked += 1
-        return super().__contains__(trip_id)
+    reads = 0
 
 
 def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
@@ -1766,7 +1784,7 @@ def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
         ]
 
     monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
-    _CountedTrips.asked = 0
+    _CountedTrips.reads = 0
 
     async def body(handle: TransitFeedHandle) -> None:
         [rows] = await handle.get_arrivals(
@@ -1776,7 +1794,8 @@ def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
         )
         assert "S1" not in {row.stop_id for row in rows}
         assert len({row.trip_id for row in rows}) > 60
-        assert _CountedTrips.asked < 1000  # every entity per run: 2,880,000
+        # Each entity's trips read once (2,001); never every entity per run.
+        assert _CountedTrips.reads <= 2 * 2001  # each per run: 2,881,440
 
     _run(_build_index_from_files(files), body, message)
 
