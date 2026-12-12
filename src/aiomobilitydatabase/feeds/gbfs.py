@@ -593,9 +593,11 @@ def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
 
     GBFS 2.x lists every feed once per language the system publishes, and
     one language's set is read, never a mix of two: the library's
-    preferred language, else the language listing the most endpoints,
-    then the tag first in sorted order -- so the listing order never
-    picks it. A language listing nothing usable (an empty "en" beside a
+    preferred language, else the language whose table -- the untagged
+    endpoints below joined in -- holds the most distinct endpoint names,
+    then the tag first in sorted order. The same order tells several
+    preferred tags ("en", "en-US") apart, so the listing order never
+    picks one. A language listing nothing usable (an empty "en" beside a
     full "fr") offers nothing to prefer.
 
     Endpoints listed with no language (none, or a blank tag) are no
