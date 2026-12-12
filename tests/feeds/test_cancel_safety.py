@@ -431,6 +431,7 @@ def test_without_a_running_loop_a_landed_result_is_discarded_on_a_thread() -> No
     assert discarded[0][1].name == "aiomobilitydatabase-discard"
     # Not a daemon: interpreter exit waits for the close instead of dropping it.
     assert discarded[0][1].daemon is False
+    discarded[0][1].join(10)
 
 
 async def test_after_executor_shutdown_a_landed_result_is_discarded_on_a_thread() -> (

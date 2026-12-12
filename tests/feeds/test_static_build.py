@@ -884,7 +884,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
 
 
 def test_cache_from_the_previous_schema_is_discarded(tmp_path: Path) -> None:
-    """The real upgrade path: a cache built by the PREVIOUS release.
+    """The real upgrade path: a cache built by an earlier release.
 
     v3 had no agencies.email. Stamped v3, it must read as a cache miss and
     be rebuilt -- not be accepted and then raise on the first agencies()

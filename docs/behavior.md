@@ -936,7 +936,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   lists them. A redirect never carries a header key to another origin: from
   the first redirect that leaves the feed's origin on, it is left off, along
   with credentials in the URL. (A session carrying credentials of its own,
-  which couldn't be left off, is refused when the handle is made; see [Error handling](errors.md).)
+  which couldn't be left off -- or made with `trust_env=True`, with which
+  aiohttp sends a `.netrc` login -- is refused when the handle is made; see
+  [Error handling](errors.md).)
 - **Zones are circles** (matching Home Assistant zone entities); GBFS vehicle
   filtering happens client-side because GBFS feeds are full-system dumps by
   design, with no server-side geo-query.
