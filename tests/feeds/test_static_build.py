@@ -1,6 +1,7 @@
 """Tests for SQLite index build and cache-open."""
 
 import asyncio
+import decimal
 import io
 import os
 import sqlite3
@@ -1207,10 +1208,15 @@ def test_a_coordinate_is_in_range_exactly_as_written(
         ("nan", None),
     ],
 )
+@pytest.mark.parametrize("trapped", [True, False])
 def test_exact_number_reads_the_value_as_written(
-    text: str, expected: Decimal | None
+    text: str, expected: Decimal | None, trapped: bool
 ) -> None:
-    assert exact_number(text) == expected
+    """The same whatever the thread's decimal context traps: untrapped, an
+    exponent Decimal can't hold would otherwise read as NaN."""
+    with decimal.localcontext() as context:
+        context.traps[decimal.InvalidOperation] = trapped
+        assert exact_number(text) == expected
 
 
 # -- A row shorter than its header is malformed, in every file --------------------
