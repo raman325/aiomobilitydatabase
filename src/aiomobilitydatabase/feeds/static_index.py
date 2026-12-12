@@ -70,12 +70,14 @@ from .models import (
 #     (frequencies, template_stop_times, template_flex_stop_times):
 #     repetitions are made at query time; trips loses source_trip_id,
 #     start_secs and slot_secs, which only repetitions used.
+# v16: calendar_dates indexed by service and date, so a service's
+#     exceptions are read without scanning every service's.
 # BUMP THIS whenever _SCHEMA changes. A cache stamped with an older
 # version is discarded and rebuilt; leaving the number alone makes a
 # stale cache pass validation and then fail on the first query for a
 # column it does not have. test_schema_fingerprint_matches_version
 # fails if the two drift apart.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 _BATCH_SIZE = 5000
 _SECONDS_OR_MINUTES_PER_UNIT = 60
 
@@ -231,6 +233,7 @@ CREATE TABLE calendar_dates (
     service_id TEXT NOT NULL, date TEXT NOT NULL, exception_type INTEGER NOT NULL
 );
 CREATE INDEX ix_calendar_dates_date ON calendar_dates (date);
+CREATE INDEX ix_calendar_dates_service_date ON calendar_dates (service_id, date);
 """
 
 _EXCEPTION_SERVICE_ADDED = 1
@@ -2217,34 +2220,67 @@ class RunDayIndex:
     such day in its range from a position on, and the first ADDED day
     after it; each day passed over is one an exception removes or whose
     start can't be dated -- so however many days the service never runs
-    on, a search costs O(log days) plus those.
+    on, a search costs O(log days) plus those. A service's calendar row
+    and its exceptions within the days' range are read the first time it
+    is asked about, by its id: never another service's.
     """
 
     index: StaticIndex
+    texts: list[str]  # the days as GTFS writes them, ascending
     # Each weekday's days: their positions, and their dates as GTFS writes them.
     weekdays: list[tuple[list[int], list[str]]]
     undated: frozenset[int]  # the days whose start can't be dated
-    added: dict[str, list[int]]  # each service's ADDED days, ascending
-    removed: dict[str, set[int]]  # each service's REMOVED days
     calendars: dict[str, list[tuple[Any, ...]]] = dataclass_field(default_factory=dict)
+    # Each service's ADDED days, ascending, and its REMOVED ones, as read.
+    exceptions: dict[str, tuple[list[int], set[int]]] = dataclass_field(
+        default_factory=dict
+    )
 
-    def first(self, service_id: str, start: int = 0) -> int | None:
-        """Return the position of the first day from ``start`` it runs on.
-
-        None if none. Reads the service's calendar row once.
-        """
-        if service_id not in self.calendars:
+    def _read(self, service_id: str) -> tuple[list[int], set[int]]:
+        """Return the service's ADDED and REMOVED days among the days."""
+        if service_id not in self.exceptions:
+            kinds: dict[int, set[int]] = {}
+            if self.texts:
+                for raw, kind in self.index._query(
+                    "SELECT date, exception_type FROM calendar_dates "
+                    "WHERE service_id = ? AND date BETWEEN ? AND ?",
+                    (service_id, self.texts[0], self.texts[-1]),
+                ):
+                    position = bisect.bisect_left(self.texts, raw)
+                    if position < len(self.texts) and self.texts[position] == raw:
+                        kinds.setdefault(position, set()).add(kind)
+            added = sorted(
+                position
+                for position, found in kinds.items()
+                if _EXCEPTION_SERVICE_ADDED in found
+                and _EXCEPTION_SERVICE_REMOVED not in found
+            )
+            removed = {
+                position
+                for position, found in kinds.items()
+                if _EXCEPTION_SERVICE_REMOVED in found
+            }
+            self.exceptions[service_id] = (added, removed)
             self.calendars[service_id] = self.index._query(
                 "SELECT monday, tuesday, wednesday, thursday, friday, saturday, "
                 "sunday, start_date, end_date FROM calendar WHERE service_id = ?",
                 (service_id,),
             )
-        removed = self.removed.get(service_id, set())
-        added = self.added.get(service_id, [])
+        return self.exceptions[service_id]
+
+    def first(
+        self, service_id: str, start: int = 0, stop: int | None = None
+    ) -> int | None:
+        """Return the position of the first day in ``[start, stop)`` it runs on.
+
+        None if none (``stop`` None: to the last day).
+        """
+        added, removed = self._read(service_id)
+        end = len(self.texts) if stop is None else min(stop, len(self.texts))
         n = bisect.bisect_left(added, start)
-        while n < len(added) and added[n] in self.undated:
+        while n < len(added) and added[n] < end and added[n] in self.undated:
             n += 1
-        best = added[n] if n < len(added) else None
+        best = added[n] if n < len(added) and added[n] < end else None
         for row in self.calendars[service_id]:
             first, last = row[7], row[8]
             if first is None or last is None:
@@ -2259,7 +2295,7 @@ class RunDayIndex:
                 while (
                     n < len(positions)
                     and dates[n] <= last
-                    and (best is None or positions[n] < best)
+                    and positions[n] < (end if best is None else best)
                 ):
                     if positions[n] not in removed and positions[n] not in self.undated:
                         best = positions[n]
@@ -4069,10 +4105,9 @@ class StaticIndex:
     def run_day_index(self, days: Sequence[date]) -> RunDayIndex:
         """Return ``days`` (ascending) indexed to find where services run.
 
-        Read once: the days by weekday, the calendar_dates exceptions on
-        them (by date: however many services and exceptions the feed holds
-        elsewhere), and which days' starts can be dated. See
-        :class:`RunDayIndex`.
+        Read once: the days by weekday, and which days' starts can be
+        dated; each service's calendar and exceptions are read as it is
+        asked about. See :class:`RunDayIndex`.
         """
         if any(later <= day for day, later in itertools.pairwise(days)):
             raise ValueError("run_day_index: days must ascend")
@@ -4087,24 +4122,7 @@ class StaticIndex:
                 self._service_day_start(day)
             except OverflowError:
                 undated.add(position)  # a day whose start can't be dated has no runs
-        at = {text: position for position, text in enumerate(texts)}
-        kinds: dict[tuple[str, int], set[int]] = {}
-        for service_id, raw, kind in self._select(
-            "SELECT service_id, date, exception_type FROM calendar_dates "
-            f"WHERE date IN {_IDS}",
-            [_ids(texts)],
-        ):
-            kinds.setdefault((service_id, at[raw]), set()).add(kind)
-        added: dict[str, list[int]] = {}
-        removed: dict[str, set[int]] = {}
-        for (service_id, position), found in kinds.items():
-            if _EXCEPTION_SERVICE_REMOVED in found:
-                removed.setdefault(service_id, set()).add(position)
-            elif _EXCEPTION_SERVICE_ADDED in found:
-                added.setdefault(service_id, []).append(position)
-        for positions in added.values():
-            positions.sort()
-        return RunDayIndex(self, weekdays, frozenset(undated), added, removed)
+        return RunDayIndex(self, texts, weekdays, frozenset(undated))
 
     def _instance_calls_on(
         self,

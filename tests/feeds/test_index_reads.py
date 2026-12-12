@@ -153,6 +153,10 @@ def test_a_service_s_every_day_is_read_alone_and_from_each_on(
             assert every.first(service, n) == next(
                 (m for m in running if m >= n), None
             ), (service, day)
+            for stop in (n, n + 1, n + 7, len(_SERVICE_PROBES)):
+                assert every.first(service, n, stop) == next(
+                    (m for m in running if n <= m < stop), None
+                ), (service, day, stop)
         assert every.first(service, len(_SERVICE_PROBES)) is None
 
 
@@ -173,20 +177,22 @@ def test_a_service_s_first_day_is_the_first_it_runs_on(
     run of its trip exists on (:meth:`StaticIndex.run_days`): its
     calendar's weekdays in range, additions, removals winning, and no
     day whose start can't be dated -- past an end of datetime, in one
-    zone or the other. From any of them on, the same of those left."""
+    zone or the other. From any of them on, and up to any, the same of
+    those between."""
     index = service_days
     service = data.draw(st.sampled_from([*_SERVICES, "none"]))
     days = sorted(data.draw(st.sets(st.sampled_from(_SERVICE_PROBES), max_size=40)))
     start = data.draw(st.integers(0, len(days)))
+    stop = data.draw(st.one_of(st.none(), st.integers(start, len(days) + 1)))
     expected = next(
         (
             n
-            for n in range(start, len(days))
+            for n in range(start, len(days) if stop is None else min(stop, len(days)))
             if index.run_days([(f"{service}T", days[n])])
         ),
         None,
     )
-    assert index.run_day_index(days).first(service, start) == expected
+    assert index.run_day_index(days).first(service, start, stop) == expected
     event(f"found: {expected is not None}")
     event(f"from the first: {start == 0}")
 

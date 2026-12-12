@@ -707,6 +707,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
     # would serve every query, but slowly, until the next dataset.
     assert indexes == [
         "ix_calendar_dates_date",
+        "ix_calendar_dates_service_date",
         "ix_flex_stop_times_group",
         "ix_flex_stop_times_location",
         "ix_flex_stop_times_stop",
@@ -723,7 +724,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_trips_route_start",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        15,
+        16,
         {
             "agencies": [
                 "email",

@@ -3251,11 +3251,12 @@ class _Detours:
     _taken_of: dict[tuple[object, ...], frozenset[int]] = field(default_factory=dict)
     _names_one_of: dict[tuple[object, ...], bool] = field(default_factory=dict)
     _left_of: dict[tuple[object, ...], _LeftRuns] = field(default_factory=dict)
-    # The days an entity's rivals leave it a run of a trip, ascending, and
-    # their index -- whatever the trip's service; and where among them, from
-    # a position on, one service first runs: see _taken_runs.
-    _left_days: dict[tuple[object, ...], tuple[list[date], RunDayIndex]] = field(
-        default_factory=dict
+    # The days an entity's rivals leave it a run of a trip, ascending, their
+    # places among its dates, and their index -- whatever the trip's service
+    # or the dates asked; and where among them, from a position to another,
+    # one service first runs: see _taken_runs.
+    _left_days: dict[tuple[object, ...], tuple[list[date], list[int], RunDayIndex]] = (
+        field(default_factory=dict)
     )
     _first_days: dict[tuple[object, ...], int | None] = field(default_factory=dict)
 
@@ -3782,12 +3783,14 @@ class _Detours:
         (see :class:`_Owners`), realtime doesn't remove, and that exists --
         and that day's first such run. Which days later entities leave it
         none of, :meth:`_Owners.rivals` and :meth:`_none_left` say; those
-        days left are listed and indexed once (:class:`RunDayIndex`) for
-        every trip they hold for, whatever its service, and each service
-        finds where it runs among them by arithmetic, each search resumed
-        after the last day found: so the work is the entity's trips and
-        the days it lists, never their product, plus the runs passed over
-        on each day yielded -- removed, or another entity's.
+        days left, of all its dates, are listed and indexed once
+        (:class:`RunDayIndex`) for every trip they hold for, whatever its
+        service or the dates asked -- ``at`` is found among them by
+        bisection -- and each service finds where it runs among them by
+        arithmetic, each search resumed after the last day found: so the
+        work is the entity's trips and the days it lists, never their
+        product, plus the runs passed over on each day yielded -- removed,
+        or another entity's.
         """
         claim, source = family.claim, family.source
         if self._none_left(family, ()):
@@ -3799,27 +3802,31 @@ class _Detours:
             if not self._none_left(family, listing)
         )
         service = family.reference.service_id
-        key = (claim.order, rivals.orders, left, at)
+        key = (claim.order, rivals.orders, left)
         if key not in self._left_days:
             dates = claim.dates
-            listed = [
-                dates[n]
-                for n in at
-                if (listing := rivals.days.get(dates[n])) is None or listing in left
+            at_all = [
+                n
+                for n, day in enumerate(dates)
+                if (listing := rivals.days.get(day)) is None or listing in left
             ]
+            listed = [dates[n] for n in at_all]
             self._left_days[key] = (
                 listed,
+                at_all,
                 await self.read(self.index.run_day_index, listed),
             )
-        days, running = self._left_days[key]
+        days, positions, running = self._left_days[key]
+        assert at.step == 1
+        n = bisect.bisect_left(positions, at.start)
+        stop = bisect.bisect_left(positions, at.stop, n)
         since, upto = (None, None) if starts is None else starts
-        n = 0
-        while n < len(days):
-            if (key, service, n) not in self._first_days:
-                self._first_days[key, service, n] = await self.read(
-                    running.first, service, n
+        while n < stop:
+            if (key, service, n, stop) not in self._first_days:
+                self._first_days[key, service, n, stop] = await self.read(
+                    running.first, service, n, stop
                 )
-            found = self._first_days[key, service, n]
+            found = self._first_days[key, service, n, stop]
             if found is None:
                 return
             day = days[found]

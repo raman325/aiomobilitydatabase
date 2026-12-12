@@ -3861,3 +3861,113 @@ def test_a_list_of_later_entities_costs_the_runs_they_name(listed: bool) -> None
     # 16,900,000 (28,000,000) when each list walked every run A names:
     # lists times runs.
     assert _runs_left_by_many(400, dwell=False, unnamed=True, listed=listed) < 1_000_000
+
+
+def _services_ending_apart(n: int) -> int:
+    """Steps POPUP's alert scope takes: one entity sends n trips by POPUP
+    on n days, each trip's service ending on another of them. Up to 50,
+    the scope is also the one built up front.
+    """
+    first = date(2026, 1, 5)
+    days = [first + timedelta(days=d) for d in range(n)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(n)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(n)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\n"
+        + "".join(f"S{k},1,1,1,1,1,1,1,20200101,{days[k]:%Y%m%d}\n" for k in range(n)),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", days)
+    trips = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+    del trips[:]
+    trips.extend(f"P{k}" for k in range(n))
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    assert any(entry[-1] == "POPUP" for entry in scopes[0])
+    if n <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = scopes
+        assert lazy == built
+    return taken
+
+
+def test_an_entity_s_days_are_listed_once_whatever_its_trips_last_date() -> None:
+    """One entity sends 400 trips on 400 days, each trip's service ending
+    on another of them: the days the entity is left are listed once, and
+    each trip's dates found among them by bisection -- not listed again
+    for every last date.
+    """
+    _services_ending_apart(40)
+    # About 478,000 steps, linear in trips and days; 1,950,000 when each
+    # last date listed the days again: trips times days.
+    assert _services_ending_apart(400) < 700_000
+
+
+def _services_with_exceptions(services: int) -> int:
+    """Steps POPUP's alert scope takes: one entity sends P0 by POPUP on
+    365 days, and each of ``services`` services, P0's among them, runs on
+    those days by exceptions alone."""
+    first = date(2026, 1, 1)
+    days = [first + timedelta(days=d) for d in range(365)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(services)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(services)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\n",
+        calendar_dates="service_id,date,exception_type\n"
+        + "".join(f"S{k},{day:%Y%m%d},1\n" for k in range(services) for day in days),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", days)
+    message.entity[-1].trip_modifications.selected_trips[0].trip_ids[0] = "P0"
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        assert any(entry[-1] == "POPUP" for entry in scope.entries)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    return taken
+
+
+def test_an_entity_s_days_read_only_its_trips_services_exceptions() -> None:
+    """One entity sends one trip on 365 days, and 400 services run on each
+    of them by exceptions: the days read the exceptions of the trip's
+    service alone, not every service's on every day.
+    """
+    # About 37,000 steps (22,000 with one service); 1,200,000 when the
+    # days read every service's exceptions: services times days.
+    assert _services_with_exceptions(400) < 100_000
