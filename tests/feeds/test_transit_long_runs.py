@@ -177,8 +177,9 @@ def _detour_message(trip_id: str, days: int) -> gtfs_realtime_pb2.FeedMessage:
 def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
     """Cost, not just correctness: a week of service dates rebuilds the run
     once a day it names -- each from its own day, no more: where a run can
-    call is read from its schedule, nothing rebuilt -- and a detour on a
-    trip that serves none of the queried stops isn't rebuilt at all.
+    call is read from its schedule and how the detour moves it, no run
+    rebuilt -- and a detour on a trip that serves none of the queried stops
+    isn't rebuilt at all.
     """
     feed = _feed(
         "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
@@ -186,7 +187,7 @@ def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
         trips="R,DAILY,T\nR,DAILY,U\n",
     )
     rebuilds: list[tuple[str, date]] = []
-    original = transit_module._modified_calls
+    original = transit_module._rebuilt_run
 
     def counting(instance, *args, **kwargs):  # type: ignore[no-untyped-def]
         rebuilds.append((instance.trip_id, instance.service_date))
@@ -195,7 +196,7 @@ def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
     start = datetime(2026, 6, 10, tzinfo=UTC)
 
     async def body(handle: TransitFeedHandle) -> None:
-        transit_module._modified_calls = counting  # type: ignore[assignment]
+        transit_module._rebuilt_run = counting  # type: ignore[assignment]
         try:
             [board] = await handle.get_arrivals(
                 [ArrivalsQuery(["B"], limit=None)],
@@ -203,7 +204,7 @@ def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
                 end=start + timedelta(days=7),
             )
         finally:
-            transit_module._modified_calls = original
+            transit_module._rebuilt_run = original
         # Seven days of T, each shifted +10 minutes by the detour.
         assert _times(board) == [
             datetime(2026, 6, 10 + offset, 8, 20, tzinfo=UTC) for offset in range(7)
@@ -217,13 +218,13 @@ def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
     other = _detour_message("U", days=7)
 
     async def unrelated(handle: TransitFeedHandle) -> None:
-        transit_module._modified_calls = counting  # type: ignore[assignment]
+        transit_module._rebuilt_run = counting  # type: ignore[assignment]
         try:
             [board] = await handle.get_arrivals(
                 [ArrivalsQuery(["B"], limit=1)], start=start
             )
         finally:
-            transit_module._modified_calls = original
+            transit_module._rebuilt_run = original
         assert _times(board) == [datetime(2026, 6, 10, 8, 10, tzinfo=UTC)]
         assert rebuilds == []  # U never serves B
 

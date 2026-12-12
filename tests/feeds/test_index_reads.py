@@ -92,6 +92,86 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
     assert index.slot_runs([(trip_id, _DAY, 0) for trip_id in many]) == {}
 
 
+# Services and their days, against the ends of datetime too: weekdays of
+# June 2026 less a removal, plus an addition; a date both added and removed
+# (removal wins); additions alone; and the first and last days there are.
+_SERVICE_DAYS = _feed(
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,{service},{service}T,X\n" for service in ("W", "X", "N", "E", "L")),
+    stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+    + "".join(
+        f"{service}T,08:00:00,08:00:00,S0,1\n{service}T,08:10:00,08:10:00,S1,2\n"
+        for service in ("W", "X", "N", "E", "L")
+    ),
+    calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+    "sunday,start_date,end_date\nW,1,1,1,1,1,0,0,20260601,20260630\n"
+    "N,0,0,0,0,0,0,0,20260601,20260630\nE,1,1,1,1,1,1,1,00010101,00010105\n"
+    "L,1,1,1,1,1,1,1,99991227,99991231\n",
+    calendar_dates="service_id,date,exception_type\nW,20260603,2\nW,20260606,1\n"
+    "W,20260610,1\nW,20260610,2\nX,20260615,1\nX,20260620,1\nN,20260620,1\n",
+)
+_SERVICE_PROBES = [
+    *(date(2026, 5, 30) + timedelta(days=n) for n in range(35)),
+    *(date(1, 1, 1) + timedelta(days=n) for n in range(6)),
+    *(date(9999, 12, 26) + timedelta(days=n) for n in range(6)),
+]
+
+
+@pytest.fixture(scope="module", params=["Pacific/Kiritimati", "Etc/GMT+12"])
+def service_days(request: pytest.FixtureRequest) -> Iterator[StaticIndex]:
+    """The index of _SERVICE_DAYS, its agency in each zone in turn."""
+    files = dict(_SERVICE_DAYS)
+    files["agency.txt"] = (
+        "agency_id,agency_name,agency_url,agency_timezone\n"
+        f"A,T,https://e.com,{request.param}\n"
+    )
+    index = _build_index_from_files(files)
+    yield index
+    index.close()
+
+
+def test_a_service_s_every_day_is_read_alone_and_in_order(
+    service_days: StaticIndex,
+) -> None:
+    """Each service on each day alone, and on every day in order and in
+    reverse -- read past the first slices -- runs where a run of its
+    trip exists (:meth:`StaticIndex.run_days`)."""
+    index = service_days
+    for service in ("W", "X", "N", "E", "L", "none"):
+        running = [
+            day for day in _SERVICE_PROBES if index.run_days([(f"{service}T", day)])
+        ]
+        for day in _SERVICE_PROBES:
+            found = index.first_run_day(service, [day])
+            assert found == (day if day in running else None), (service, day)
+        assert index.first_run_day(service, _SERVICE_PROBES) == next(
+            iter(running), None
+        )
+        assert index.first_run_day(service, _SERVICE_PROBES[::-1]) == next(
+            reversed(running), None
+        )
+
+
+@given(data=st.data())
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+def test_a_service_s_first_day_is_the_first_it_runs_on(
+    service_days: StaticIndex, data: st.DataObject
+) -> None:
+    """Of any days, in any order, the first a service runs on is the
+    first a run of its trip exists on (:meth:`StaticIndex.run_days`):
+    its calendar's weekdays in range, additions, removals winning, and
+    no day whose start can't be dated -- past an end of datetime, in one
+    zone or the other."""
+    index = service_days
+    service = data.draw(st.sampled_from(["W", "X", "N", "E", "L", "none"]))
+    days = data.draw(st.lists(st.sampled_from(_SERVICE_PROBES), max_size=40))
+    expected = next(
+        (day for day in days if index.run_days([(f"{service}T", day)])), None
+    )
+    assert index.first_run_day(service, days) == expected
+    event(f"found: {expected is not None}")
+
+
 def test_a_frequency_template_is_read_among_many_ids() -> None:
     """A template named among more ids than one statement binds comes
     back once, its starts and times whole -- and no ghost with it."""
@@ -197,7 +277,12 @@ def _every_read(index: StaticIndex, day: date, now: datetime) -> list[Any]:
     runs = [(trip_id, day) for trip_id in trips]
     pair = (stops * 2)[:2]
     lookahead = timedelta(days=2)
+    services = [
+        row[0] for row in index._conn.execute("SELECT DISTINCT service_id FROM trips")
+    ]
+    days = [day + timedelta(days=n) for n in range(-30, 30, 7)]
     return [
+        [index.first_run_day(service, days) for service in services],
         index.routes_for_trips(trips),
         index.frequency_templates(trips),
         index.trip_summaries(trips),

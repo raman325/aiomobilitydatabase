@@ -155,9 +155,13 @@ _REPLACEMENT = st.tuples(
     st.sampled_from(["POPUP", "POPUP", "S1", "S3"]),
     st.one_of(st.none(), st.sampled_from([0, 600, 1800]), st.integers(-1800, 3600)),
 )
+# A modification's start and end stop_sequence: one of the trip's calls,
+# or 9, naming none -- so the modification, and an entity of only such,
+# changes nothing.
+_SELECTOR = st.sampled_from([1, 2, 3, 4, 1, 2, 3, 4, 9])
 _MODIFICATION = st.tuples(
-    st.integers(1, 4),
-    st.one_of(st.none(), st.integers(1, 4)),
+    _SELECTOR,
+    st.one_of(st.none(), _SELECTOR),
     st.lists(_REPLACEMENT, max_size=2),
     st.sampled_from([0, 0, 60, -120, 900]),
 )
@@ -505,6 +509,8 @@ _COVERAGE = (
     "prediction for a lazily detoured exact run",
     "window edged on a named run's call",
     "window edged on a named run's call, before its dwell ends",
+    "a later entity changing nothing",
+    "entities naming one run by different starts",
 )
 # One more entity, naming one of F's first runs by its start (the last,
 # so the run is its): it adds POPUP, timed from S0 (from its own call, or
@@ -527,6 +533,69 @@ _EDGE = st.one_of(
         st.sampled_from([None, None, None, 0, 1]),
     ),
 )
+
+
+# One more entity, naming a start a second or 299 seconds after the
+# first an earlier entity names of F's (or two more, the first naming F's
+# first start with the first entity's modifications): in that run's slot
+# where F runs by headway, so two entities name one run by different
+# starts, each with its own detour.
+_ECHO = st.one_of(
+    st.none(),
+    st.tuples(
+        st.sampled_from([1, 299]), st.lists(_MODIFICATION, min_size=1, max_size=2)
+    ),
+)
+
+
+def _echoed(
+    entities: Sequence[tuple[Any, ...]],
+    later: int,
+    modifications: list[tuple[Any, ...]],
+) -> list[tuple[Any, ...]]:
+    """The entities ``_ECHO`` draws.
+
+    The last names a run of F an earlier entity names, ``later`` seconds
+    on: the first start an entity names of F's, or else F's first run,
+    named by one more entity with the first's modifications.
+    """
+    named = [
+        ([], days, start)
+        for trip, days, listed, _modifications in entities
+        for start in (listed or () if trip == "F" else ())
+        if isinstance(start, tuple)
+    ]
+    first = ([("F", [0], [(0, 0)], entities[0][3])], [0], (0, 0))
+    lead, days, (index, into) = [*named, first][0]
+    return [*lead, ("F", days, [(index, into + later)], modifications)]
+
+
+def _overlaps(
+    entities: Sequence[tuple[Any, ...]], runs: _Runs, template: Any
+) -> list[str]:
+    """Name the overlaps of entities an example draws, for the guard."""
+    seen = []
+    if any(
+        all(
+            first == 9 or (last is not None and (last == 9 or last < first))
+            for first, last, _replacements, _delay in modifications
+        )
+        for _trip, _days, _listed, modifications in entities[1:]
+    ):
+        seen.append("a later entity changing nothing")
+    by_slot: dict[int, set[tuple[int, int]]] = {}
+    for n, (trip, _days, listed, _modifications) in enumerate(entities):
+        for start in listed or () if trip == "F" else ():
+            secs = None if start == "plain" else _start_secs(start, runs)
+            slot = None if secs is None else template.repetitions.slot_of(secs)
+            if slot is not None:
+                by_slot.setdefault(slot, set()).add((n, secs))
+    if any(
+        len({n for n, _secs in named}) > 1 and len({secs for _n, secs in named}) > 1
+        for named in by_slot.values()
+    ):
+        seen.append("entities naming one run by different starts")
+    return seen
 
 
 def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
@@ -555,6 +624,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         limit=st.sampled_from([1, 3, 8, _NEVER_FILLS]),
         grace=st.sampled_from([0, 60]),
         edge=_EDGE,
+        echo=_ECHO,
     )
     def check(
         *,
@@ -567,6 +637,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         limit: int,
         grace: int,
         edge: tuple[int | str, int, bool, int, int, int | None] | None,
+        echo: tuple[int, list[tuple[Any, ...]]] | None,
     ) -> None:
         regime, files = feed
         if aimed is not None:
@@ -593,6 +664,8 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         # that arrival: its departure stands in.
         dwell = template.repetitions.anchor - template.times[0]
         edged = []
+        if echo is not None:
+            entities = [*entities, *_echoed(entities, *echo)]
         if edge is not None:
             which, first, replaced, travel, nudge, doublings = edge
             if which == "in the dwell":
@@ -611,6 +684,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         drawn = [
             *_drawn(regime, entities, updates, start, runs=runs, exact=exact),
             *edged,
+            *_overlaps(entities, runs, template),
         ]
 
         async def body(handle: TransitFeedHandle) -> None:
@@ -786,6 +860,619 @@ def test_an_alert_scope_takes_only_the_entity_a_run_takes(
     assert both == (first_alone if taken else neither)
 
 
+# Many plain trips, P0.. each S0 at 08:00 then S1 at 08:10, every day of
+# June and July 2026; and entities naming every one on many days.
+_MANY = 120
+_MANY_FILES = _feed(
+    stops=_STOPS,
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,S,P{n},Plain\n" for n in range(_MANY)),
+    stop_times=_HEADER
+    + "".join(
+        f"P{n},08:00:00,08:00:00,S0,1\nP{n},08:10:00,08:10:00,S1,2\n"
+        for n in range(_MANY)
+    ),
+    calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+    "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260601,20260731\n",
+)
+
+
+def _naming_many(
+    entities: Sequence[tuple[str, date, str | None]],
+) -> gtfs_realtime_pb2.FeedMessage:
+    """Entities, each (its replacement stop for S1, its first day, the start
+    it names or None), naming every one of _MANY trips on _MANY days."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for n, (replacement_stop, first, start) in enumerate(entities):
+        selection = message.entity.add(id=f"mod{n}").trip_modifications
+        selection.selected_trips.add().trip_ids.extend(
+            f"P{trip}" for trip in range(_MANY)
+        )
+        selection.service_dates.extend(
+            f"{first + timedelta(days=day):%Y%m%d}" for day in range(_MANY)
+        )
+        if start is not None:
+            selection.start_times.append(start)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.stop_sequence = 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = replacement_stop
+        replacement.travel_time_to_stop = 300
+    return message
+
+
+def test_a_detour_on_days_its_trips_never_run_asks_each_service_once() -> None:
+    """One entity names 120 trips on 120 days, none of which their service
+    runs on (it starts after the last): it takes no run, so POPUP is in no
+    alert scope. Asking whether it takes one is a question per service --
+    the first of its days that service runs on -- not one per trip and
+    day, 14,400 of them.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    message = _naming_many([("POPUP", date(2026, 1, 1), None)])
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        [alone] = await handle._board_scopes([(("POPUP",), ("R",))], [])
+        assert scope.entries == alone.entries
+
+    # About 36,000 steps; one read per trip and day, 3,600,000.
+    steps_taken(lambda: _run(index, body, message), budget=100_000)
+
+
+def test_an_entity_a_later_one_overrides_everywhere_is_asked_once() -> None:
+    """One entity sends 120 trips by POPUP on 120 days; a later one names
+    the same trips' runs, by their start, on the same days, and sends them
+    by S2: every run is the later one's, so POPUP is in no alert scope and
+    S2 is. That the first takes no run is found once for every trip it
+    shares the later one with, not once per trip and day.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    june = date(2026, 6, 1)
+    message = _naming_many([("POPUP", june, None), ("S2", june, "08:00:00")])
+    later_alone = _naming_many([("S2", june, "08:00:00")])
+
+    async def body(handle: TransitFeedHandle) -> None:
+        boards = [(("POPUP",), ("R",)), (("S2",), ("R",))]
+        both = await handle._board_scopes(boards, [message])
+        alone = await handle._board_scopes(boards, [later_alone])
+        assert [scope.entries for scope in both] == [scope.entries for scope in alone]
+        # Route R calls at S2, never at POPUP.
+        assert [
+            any(entry[1:] == ("R", 3, None, stop) for entry in scope.entries)
+            for scope, stop in zip(both, ["POPUP", "S2"], strict=True)
+        ] == [False, True]
+
+    # About 175,000 steps; one question per trip and day, 780,000.
+    steps_taken(lambda: _run(index, body, message), budget=400_000)
+
+
+@pytest.mark.parametrize(
+    ("days", "popup", "s3"),
+    [
+        (["00010101"], False, True),
+        (["99991231"], True, False),
+        (["00010101", "99991231"], True, True),
+        (["00010101", "20260730", "99991231"], True, True),
+        (["00010102", "00010101"], True, True),
+    ],
+    ids=["first day", "last day", "both ends", "and between", "first two"],
+)
+def test_an_alert_scope_reads_where_the_runs_taken_call(
+    days: list[str], popup: bool, s3: bool
+) -> None:
+    """P runs every day there is: S0 at 01:00, S1 at 23:30, S2 at 23:40.
+    One entity sends it by POPUP two hours before S0, in S0's place, and
+    by S3 two hours after S1, in S2's: on the first day there is POPUP's
+    time falls before datetime -- no call -- and on the last S3's falls
+    after it. A board's alert scope holds where the runs taken call, as
+    if each were rebuilt on its own day: never a stop only a run it
+    doesn't take calls at.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,01:00:00,01:00:00,S0,1\n"
+        "P,23:30:00,23:30:00,S1,2\nP,23:40:00,23:40:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,99991231\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.extend(days)
+    for sequence, replacement_stop, travel in ((1, "POPUP", -7200), (3, "S3", 7200)):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = sequence
+        modification.end_stop_selector.stop_sequence = sequence
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = replacement_stop
+        replacement.travel_time_to_stop = travel
+    boards = [(("POPUP",), ("R",)), (("S3",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    lazy, up_front = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert [
+        any(entry[1:] == ("R", 3, None, stop) for entry in scope)
+        for scope, stop in zip(lazy, ["POPUP", "S3"], strict=True)
+    ] == [popup, s3]
+
+
+@pytest.mark.parametrize(
+    ("days", "popup"),
+    [(["99991231"], False), (["99991230", "99991231"], True)],
+    ids=["no run", "the day before"],
+)
+def test_an_alert_scope_holds_no_run_past_datetime(
+    days: list[str], popup: bool
+) -> None:
+    """Q leaves S0 at 23:00 and reaches S1 at 25:00, so on the last day
+    there is it has no run: a detour sending it by POPUP that day alone
+    rebuilds none, and POPUP is in no alert scope; one naming the day
+    before too rebuilds that day's run.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,Q,Late\n",
+        stop_times=_HEADER + "Q,23:00:00,23:00:00,S0,1\n"
+        "Q,25:00:00,25:00:00,S1,2\nQ,25:10:00,25:10:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991201,99991231\n",
+    )
+    message = _popup_then_delay([("Q", [])], [])
+    del message.entity[1].trip_modifications.service_dates[:]
+    message.entity[1].trip_modifications.service_dates.extend(days)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
+@pytest.mark.parametrize(
+    ("later", "popup"),
+    [
+        (["22:00:00", "22:30:00", "23:00:00", "23:30:00"], False),
+        (["22:00:00", "22:30:00", "23:00:00"], True),
+    ],
+    ids=["every run there is", "all but one"],
+)
+def test_an_alert_scope_holds_no_repetition_past_datetime(
+    later: list[str], popup: bool
+) -> None:
+    """F repeats every half hour from 22:00 to 26:00, reaching S1 ten
+    minutes on: on the last day there is, the runs from 24:00 have no
+    instant, so none. One entity sends every run that day by POPUP; a
+    later one names some by start. Where it names every run there is,
+    the first rebuilds none, and POPUP is in no alert scope.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Late\n",
+        stop_times=_HEADER + "F,00:00:00,00:00:00,S0,1\n"
+        "F,00:10:00,00:10:00,S1,2\nF,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991201,99991231\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,22:00:00,26:00:00,1800,1\n",
+    )
+    message = _popup_then_delay([("F", [])], [("F", [])])
+    for entity in message.entity[1:]:
+        entity.trip_modifications.service_dates.append("99991231")
+    message.entity[2].trip_modifications.start_times.extend(later)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
+@pytest.mark.parametrize(
+    ("later", "popup"),
+    [
+        (["03:30:00"], True),
+        (["02:00:00", "02:30:00", "03:00:00", "03:30:00"], False),
+    ],
+    ids=["the last", "every one from 02:00"],
+)
+def test_an_alert_scope_reads_the_latest_run_taken_at_the_start(
+    later: list[str], popup: bool
+) -> None:
+    """F repeats every half hour from 00:00 to 04:00 on the first day there
+    is. One entity sends every run by POPUP two hours before S0, in S0's
+    place: before datetime, so no call, on the runs before 02:00. A later
+    entity names some runs by start. Where it names every run from 02:00,
+    the first keeps only runs that never reach POPUP, and POPUP is in no
+    alert scope.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010101\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,04:00:00,1800,1\n",
+    )
+    message = _popup_then_delay([("F", [])], [("F", [])])
+    for entity in message.entity[1:]:
+        entity.trip_modifications.service_dates.append("00010101")
+    first = message.entity[1].trip_modifications.modifications[0]
+    first.start_stop_selector.stop_sequence = 1
+    first.end_stop_selector.stop_sequence = 1
+    first.replacement_stops[0].travel_time_to_stop = -7200
+    message.entity[2].trip_modifications.start_times.extend(later)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
+_INT32_MAX = 2**31 - 1
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "a replacement stop nothing defines",
+        "a delay with no call after it",
+        "a selector naming no call",
+        "a delay of a later call",
+    ],
+)
+def test_a_detour_reaches_only_the_runs_its_moves_place_there(
+    move: str, monkeypatch: Any
+) -> None:
+    """One entity skips S1 on 120 trips over 60 days; another modification
+    of its moves a time by an int32 of seconds, 68 years -- one no run
+    makes (a stop nothing defines, a delay of no call, a selector naming
+    none), or a delay of S1 alone. A two-hour board at S0 on the last day
+    rebuilds that day's runs, not every day's: S0 keeps its time on every
+    run, and nothing lands there from 68 years away. Nor does the scan of
+    an open-ended board read on 68 years for a time no run has.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    message = _naming_many([("S1", date(2026, 6, 1), None)])
+    selection = message.entity[1].trip_modifications
+    del selection.service_dates[60:]
+    skip = selection.modifications[0]
+    del skip.replacement_stops[:]
+    if move == "a replacement stop nothing defines":
+        extra = selection.modifications.add()
+        extra.start_stop_selector.stop_sequence = 1
+        replacement = extra.replacement_stops.add()
+        replacement.stop_id = "NOWHERE"
+        replacement.travel_time_to_stop = _INT32_MAX
+    elif move == "a delay with no call after it":
+        skip.propagated_modification_delay = _INT32_MAX
+    elif move == "a selector naming no call":
+        extra = selection.modifications.add()
+        extra.start_stop_selector.stop_sequence = 99
+        extra.propagated_modification_delay = _INT32_MAX
+    else:  # S1 held 68 years, nothing skipped
+        skip.ClearField("end_stop_selector")
+        skip.start_stop_selector.stop_sequence = 1
+        skip.propagated_modification_delay = _INT32_MAX
+    rebuilt: list[str] = []
+    ceilings: list[datetime] = []
+    original_run = transit_module._rebuilt_run
+    original_ceiling = transit_module._Family.ceiling
+
+    def counting(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        rebuilt.append(instance.trip_id)
+        return original_run(instance, *args, **kwargs)
+
+    def ceiling(family: Any) -> datetime:
+        ceilings.append(original_ceiling(family))
+        return ceilings[-1]
+
+    monkeypatch.setattr(transit_module, "_rebuilt_run", counting)
+    monkeypatch.setattr(transit_module._Family, "ceiling", ceiling)
+    seven = datetime(2026, 7, 30, 7, tzinfo=UTC)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=None)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        assert len(board) == _MANY
+        assert len(rebuilt) <= 2 * _MANY, len(rebuilt)
+        await handle.get_arrivals([ArrivalsQuery(["S0"], limit=_MANY)], start=seven)
+        assert ceilings
+        if move == "a delay of a later call":  # S1 really calls 68 years on
+            assert max(ceilings) > datetime(2094, 1, 1, tzinfo=UTC)
+        else:
+            assert max(ceilings) < datetime(2026, 8, 1, tzinfo=UTC)
+
+    _run(index, body, message)
+
+
+def test_a_detour_leaving_a_run_no_time_hides_it_and_shows_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detour replaces both of P's calls by POPUP, with no travel time:
+    an untimed replacement is no call, so P's rebuilt run keeps no time
+    at all. S0's board hides P's scheduled departure, and POPUP's
+    open-ended board, which no run can reach, has no ceiling to read to
+    and ends empty -- as with every run built up front.
+    """
+    ceilings: list[datetime | None] = []
+    original_ceiling = transit_module._Family.ceiling
+
+    def ceiling(family: Any) -> datetime | None:
+        ceilings.append(original_ceiling(family))
+        return ceilings[-1]
+
+    monkeypatch.setattr(transit_module._Family, "ceiling", ceiling)
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar=_CALENDAR,
+    )
+    message = _popup_then_delay([("P", ["30"])], [])
+    first = message.entity[1].trip_modifications.modifications[0]
+    first.start_stop_selector.stop_sequence = 1
+    first.replacement_stops[0].ClearField("travel_time_to_stop")
+    seven = _MIDNIGHT + timedelta(hours=7)
+
+    async def answers(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        boards = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=None), ArrivalsQuery(["POPUP"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        [popup] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=1)], start=seven
+        )
+        return [[_arrival(row) for row in board] for board in [*boards, popup]]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await answers(handle)
+        assert lazy == [[], [], []]
+        assert ceilings == [None] * len(ceilings) != []
+        _up_front(handle)
+        assert await answers(handle) == lazy
+
+    _run(_build_index_from_files(files), body, message)
+
+
+# Many plain trips, Q0.. each S0 every four minutes of the day from
+# midnight, then S1 ten minutes on: each calling at its own stop_sequence
+# there, so no two call alike. One entity names them all, with one
+# modification each, sending S1's call by POPUP.
+_SHAPES = 360
+_SHAPES_FILES = _feed(
+    stops=_STOPS,
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,S,Q{n},Plain\n" for n in range(_SHAPES)),
+    stop_times=_HEADER
+    + "".join(
+        f"Q{n},{_clock(240 * n)},{_clock(240 * n)},S0,1\n"
+        f"Q{n},{_clock(240 * n + 600)},{_clock(240 * n + 600)},S1,{n + 2}\n"
+        for n in range(_SHAPES)
+    ),
+    calendar=_CALENDAR,
+)
+
+
+def _shapes_message() -> gtfs_realtime_pb2.FeedMessage:
+    """The entity naming every trip of _SHAPES_FILES on _DAY."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(f"Q{n}" for n in range(_SHAPES))
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for n in range(_SHAPES):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = n + 2
+        modification.end_stop_selector.stop_sequence = n + 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = "POPUP"
+        replacement.travel_time_to_stop = 300
+    return message
+
+
+def test_a_one_row_board_reads_the_moves_only_of_trips_it_can_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity names 360 trips, no two calling alike, with 360
+    modifications. A board of S0's next departure from 07:00, to 09:00 or
+    open-ended, reads how the detour moves the times only of the trips
+    whose runs can call by then -- each bounded first by how far any of
+    the entity's modifications moves a time -- not every trip times
+    every modification; and answers as with every run built up front.
+    """
+    index = _build_index_from_files(_SHAPES_FILES)
+    message = _shapes_message()
+    seven = _MIDNIGHT + timedelta(hours=7)
+    read: list[str] = []
+    original_moves = transit_module._moves
+
+    def moves(instance: Any, *args: Any) -> Any:
+        read.append(instance.trip_id)
+        return original_moves(instance, *args)
+
+    monkeypatch.setattr(transit_module, "_moves", moves)
+
+    async def answers(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        [bounded] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        [open_ended] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=1)], start=seven
+        )
+        return [[_arrival(row) for row in board] for board in [bounded, open_ended]]
+
+    found: list[list[list[tuple[object, ...]]]] = []
+
+    async def lazily(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    # About 1,200,000 steps (2,300,000 with twice the trips and
+    # modifications); the moves of every trip read up front, 6,000,000
+    # (22,000,000).
+    steps_taken(lambda: _run(index, lazily, message), budget=2_000_000)
+    assert [len(board) for board in found[0]] == [1, 1]
+    # For each board, those of the trips calling from about 05:00 to 09:00,
+    # and the open-ended one's latest few: 104 of the 720 read up front.
+    assert len(read) < 2 * _SHAPES // 4, len(read)
+    _run(_build_index_from_files(_SHAPES_FILES), up_front, message)
+
+
+def test_a_rebuild_resolves_each_selector_at_once() -> None:
+    """L calls 600 times, every six seconds from 08:00; one entity sends
+    it by 600 modifications, each naming a stop_sequence L never has. Its
+    rebuild resolves each selector by looking it up among L's calls, read
+    once -- not by reading them all again, 600 times 600.
+    """
+    calls = 600
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,L,Long\n",
+        stop_times=_HEADER
+        + "".join(
+            f"L,{_clock(8 * 3600 + 6 * n)},{_clock(8 * 3600 + 6 * n)},"
+            f"S{n % 4},{n + 1}\n"
+            for n in range(calls)
+        ),
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("L")
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for n in range(calls):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = calls + n + 1
+        modification.propagated_modification_delay = 60
+    seven = _MIDNIGHT + timedelta(hours=7)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        return [_arrival(row) for row in board]
+
+    async def lazily(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    # About 260,000 steps; each selector resolved by reading every call,
+    # 1,600,000.
+    steps_taken(
+        lambda: _run(_build_index_from_files(files), lazily, message),
+        budget=600_000,
+    )
+    assert [row[0] for row in found[0]] == ["L"]
+    _run(_build_index_from_files(files), up_front, message)
+
+
+@pytest.mark.parametrize("by", ["stop_sequence", "stop_id"])
+def test_a_detour_moves_a_run_where_a_board_finds_it(by: str) -> None:
+    """A detour holds P three hours from S0 on, its start naming S0 by
+    stop_sequence or by stop_id alone: S1's board from 11:00 finds P at
+    11:10, where the detour moves it -- each selector bounds how far it
+    can, as with every run built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    modification = selection.modifications.add()
+    if by == "stop_id":
+        modification.start_stop_selector.stop_id = "S0"
+    else:
+        modification.start_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 3 * 3600
+    eleven = _MIDNIGHT + timedelta(hours=11)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=None)],
+            start=eleven,
+            end=eleven + timedelta(minutes=30),
+        )
+        return [_arrival(row) for row in board]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    _run(_build_index_from_files(files), body, message)
+    [(trip, stop, *_rest)] = found[0]
+    assert (trip, stop) == ("P", "S1")
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no
@@ -884,6 +1571,62 @@ def test_a_detour_on_a_day_its_trip_does_not_run_hides_nothing() -> None:
     _run(_build_index_from_files(files), body, message)
 
 
+def test_a_later_entity_changing_nothing_leaves_the_run_it_names_scheduled() -> None:
+    """One entity holds every run of F a minute from S0 on; a later one
+    names the 08:30 run by start, with a modification naming no call of
+    F. That run is the later entity's, which changes nothing: it shows
+    its schedule, S2 at 08:50, not the first entity's minute -- built up
+    front or as the board reaches it.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,09:00:00,600,1\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for entity_id, start_time, stop_sequence in (
+        ("every", None, 1),
+        ("one", "08:30:00", 99),
+    ):
+        selection = message.entity.add(id=entity_id).trip_modifications
+        selection.selected_trips.add().trip_ids.append("F")
+        selection.service_dates.append("20260730")
+        if start_time is not None:
+            selection.start_times.append(start_time)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = stop_sequence
+        modification.propagated_modification_delay = 60
+
+    async def board(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=_MIDNIGHT + timedelta(hours=8),
+            end=_MIDNIGHT + timedelta(hours=10),
+        )
+        return [(row[0], row[4] - _MIDNIGHT, row[6]) for row in map(_arrival, rows)]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await board(handle)
+        assert lazy == [
+            (
+                f"F#{start}",
+                timedelta(seconds=start + 1200 + (0 if start == 30600 else 60)),
+                start != 30600,
+            )
+            for start in range(28800, 32400, 600)
+        ]
+        _up_front(handle)
+        assert await board(handle) == lazy
+
+    _run(_build_index_from_files(files), body, message)
+
+
 def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
     """One entity whose two SelectedTrips groups both name P delays it a
     minute from S0 on, once: P reaches S2 at 00:21, not 00:22.
@@ -917,6 +1660,59 @@ def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
         ] == [("P", _MIDNIGHT + timedelta(minutes=21), True)]
 
     _run(_build_index_from_files(files), body, message)
+
+
+# -- which entity a run takes -------------------------------------------------
+
+_OWNER_DAYS = [date(2026, 1, 1) + timedelta(days=n) for n in range(3)]
+# An entity: its trips, its days, and its starts -- none (every run), some
+# that parse to none (no run), or a few in 0..99, where runs' slots are
+# each ten seconds wide.
+_OWNER_ENTITY = st.tuples(
+    st.sets(st.sampled_from(["a", "b"]), min_size=1),
+    st.sets(st.sampled_from(_OWNER_DAYS), min_size=1),
+    st.one_of(
+        st.none(),
+        st.just(()),
+        st.lists(st.integers(0, 99), min_size=1, max_size=6).map(
+            lambda starts: tuple(sorted(set(starts)))
+        ),
+    ),
+)
+
+
+@settings(max_examples=1000, deadline=None)
+@given(st.lists(_OWNER_ENTITY, min_size=1, max_size=8), st.randoms())
+def test_a_run_takes_the_last_entity_naming_it_however_asked(
+    entities: list[tuple[set[str], set[date], tuple[int, ...] | None]],
+    rng: Any,
+) -> None:
+    """Whichever order its runs ask in, and however often -- so both before
+    and after a day's entities' starts are indexed -- each run takes the
+    last entity in feed order that names its trip, its day and, by start
+    in its slot, the run: as found by asking every entity in turn.
+    """
+    owners = transit_module._Owners(
+        [
+            transit_module.TripModifications(
+                frozenset(trips), frozenset(days), starts, []
+            )
+            for trips, days, starts in entities
+        ]
+    )
+    asked: list[tuple[str, date, tuple[int, int] | None]] = [
+        (trip, day, slot)
+        for trip in ("a", "b")
+        for day in _OWNER_DAYS
+        for slot in [None, *((lo, lo + 10) for lo in range(0, 100, 10))]
+    ] * 2
+    rng.shuffle(asked)
+    for trip, day, slot in asked:
+        last = None
+        for claim in owners.claims:
+            if trip in claim.trip_ids and day in claim.days and claim.names(slot):
+                last = claim
+        assert owners.owner(trip, day, slot) is last, (trip, day, slot)
 
 
 # -- a dwell a run starts in ---------------------------------------------------
