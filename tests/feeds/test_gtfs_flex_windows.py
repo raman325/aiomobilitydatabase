@@ -22,7 +22,12 @@ from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.geo import Circle
 from aiomobilitydatabase.feeds.models import BookingType, Frequency, OnDemandWindow
-from aiomobilitydatabase.feeds.static_index import DatableCall, StaticIndex
+from aiomobilitydatabase.feeds.static_index import (
+    DatableCall,
+    StaticIndex,
+    _FrequencyRow,
+    _RowIndex,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
@@ -440,8 +445,7 @@ def test_a_start_on_datetimes_last_day_dates_nothing_and_never_overflows(
                 row.end_window_secs,
                 None,
                 None,
-                tuple((f.start, f.end, f.headway) for f in row.frequencies),
-                row.template_departure_secs,
+                row.repetitions,
             )
             for row in rows
             if row.start_window_secs is not None and row.end_window_secs is not None
@@ -747,6 +751,85 @@ def test_a_repetitions_window_is_its_call_moved_to_its_start(tmp_path: Path) -> 
         ("T#41400", True, 11),
     ]
     assert [w.service for w in windows] == expanded(services)  # type: ignore[arg-type]
+
+
+def _clock(secs: int) -> str:
+    return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+
+
+def _many_rows_feed(rows: int, calls: int = 1) -> dict[str, str]:
+    """Trip T calling ``calls`` times at zone Z, repeated by ``rows`` rows
+    of one start each, five seconds apart from midnight."""
+    feed = _feed(
+        stop_times=_REPEATED_ZONE_CALL
+        + "".join(f"T,,,,Z,08:05:00,09:00:00,{n},2,2\n" for n in range(2, calls + 1)),
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        + "".join(f"T,{_clock(n * 5)},{_clock(n * 5 + 1)},60,1\n" for n in range(rows)),
+    )
+    feed["locations.geojson"] = _ZONE
+    return feed
+
+
+def test_each_dated_repetition_finds_its_row_by_lookup(tmp_path: Path) -> None:
+    """A window's repetition takes the exact_times of the row making its
+    start, found in the trip's row index: one row read per window, however
+    many rows the trip has before it."""
+    index = _build(tmp_path, _many_rows_feed(4000))
+    holds = _FrequencyRow.holds
+    with patch.object(
+        _FrequencyRow, "holds", autospec=True, side_effect=holds
+    ) as looked_at:
+        windows = _windows(index, _AT_Z, start=_JULY_30 + timedelta(hours=5), limit=100)
+    assert len(windows) == 100
+    assert all(w.service.exact_times is True for w in windows)
+    assert looked_at.call_count <= len(windows)
+
+
+def test_a_trips_rows_are_indexed_once_for_every_query(tmp_path: Path) -> None:
+    """The row index a frequency trip's calls are dated by is the one the
+    index made when it first read the trip: queries reuse it."""
+    index = _build(tmp_path, _many_rows_feed(50))
+    init = _RowIndex.__init__
+
+    async def body(handle: TransitFeedHandle) -> list[int]:
+        return [
+            len(await handle.get_on_demand_windows(_AT_Z, start=_JULY_30, limit=5))
+            for _ in range(3)
+        ]
+
+    with patch.object(_RowIndex, "__init__", autospec=True, side_effect=init) as made:
+        assert _run(index, body) == [5, 5, 5]
+    assert made.call_count == 1
+
+
+def test_a_trips_rows_are_read_as_often_for_many_calls_as_for_one(
+    tmp_path: Path,
+) -> None:
+    """Listing a frequency trip's calls reads its rows' exact_times as
+    often for three calls as for one: the calls share their trip's rows,
+    and the exactness they state together, each made once."""
+
+    def reads(calls: int) -> int:
+        (folder := tmp_path / str(calls)).mkdir()
+        index = _build(folder, _many_rows_feed(50, calls))
+        count = 0
+
+        def exact_times(row: _FrequencyRow) -> int | None:
+            nonlocal count
+            count += 1
+            return tuple.__getitem__(row, 3)  # type: ignore[no-any-return]
+
+        async def body(handle: TransitFeedHandle) -> list[object]:
+            return list(await handle.get_on_demand_services(_AT_Z))
+
+        with patch.object(_FrequencyRow, "exact_times", property(exact_times)):
+            services = _run(index, body)
+        assert [(s.stop_sequence, s.exact_times) for s in services] == [  # type: ignore[attr-defined]
+            (n, True) for n in range(1, calls + 1)
+        ]
+        return count
+
+    assert reads(3) == reads(1) > 0
 
 
 @given(case=_flex_feeds(), days=st.integers(0, 3), more=st.integers(1, 3))

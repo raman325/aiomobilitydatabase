@@ -1461,15 +1461,25 @@ class _Repetitions:
     - anchor``. Nothing is ever listed whole unless asked for: each
     question is arithmetic on the rows reaching it (see :class:`_RowIndex`),
     or a walk over the starts in the range asked about.
+
+    ``exact_times`` is the one every row states, None when they differ:
+    the call's own exactness (see :meth:`StaticIndex.on_demand_rows`).
+    Both it and the index are made once, with the trip's cached rows (see
+    :meth:`StaticIndex._frequency_trips_of`), and every query reuses them.
     """
 
     trip_id: str
     anchor: int
     rows: tuple[_FrequencyRow, ...]
     _index: _RowIndex = dataclass_field(init=False, repr=False, compare=False)
+    exact_times: int | None = dataclass_field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_index", _RowIndex(self.rows))
+        exact = {row.exact_times for row in self.rows}
+        object.__setattr__(
+            self, "exact_times", exact.pop() if len(exact) == 1 else None
+        )
 
     def row_of(self, secs: int) -> _FrequencyRow | None:
         """Return the row making the repetition at ``secs``; None if none."""
@@ -1845,10 +1855,19 @@ class OnDemandRow(NamedTuple):
     drop_off_booking_rule_id: str | None
     wheelchair_accessible: WheelchairAccess | None
     exact_times: bool | None
-    # A frequency trip's call: its rows, and the template time a start
-    # stands for (see _Repetitions); the windows are the template's.
-    frequencies: tuple[_FrequencyRow, ...] = ()
-    template_departure_secs: int | None = None
+    # A frequency trip's call: its trip's repetitions, the index's own
+    # (see _Repetitions); the windows are the template's.
+    repetitions: _Repetitions | None = None
+
+    @property
+    def frequencies(self) -> tuple[_FrequencyRow, ...]:
+        """Return a frequency trip's rows, in file order; () on any other."""
+        return () if self.repetitions is None else self.repetitions.rows
+
+    @property
+    def template_departure_secs(self) -> int | None:
+        """Return the template time a start stands for; None if none repeats."""
+        return None if self.repetitions is None else self.repetitions.anchor
 
 
 class _ServicePattern(NamedTuple):
@@ -1863,9 +1882,9 @@ class DatableCall(NamedTuple):
     """One on-demand call to date: its service, window and booking rules.
 
     ``trip_id`` and ``stop_sequence`` order windows starting together. A
-    frequency trip's call carries its rows and ``template_departure_secs``
-    (see :class:`OnDemandRow`): its windows are the template's, dated on
-    each repetition.
+    frequency trip's call carries its trip's ``repetitions`` (see
+    :class:`OnDemandRow`): its windows are the template's, dated on each
+    repetition.
     """
 
     trip_id: str
@@ -1875,9 +1894,7 @@ class DatableCall(NamedTuple):
     end_window_secs: int
     pickup_booking_rule: BookingRule | None
     drop_off_booking_rule: BookingRule | None
-    # Each frequencies.txt row's (start, end, headway), in file order.
-    frequencies: tuple[tuple[int, int, int], ...] = ()
-    template_departure_secs: int | None = None
+    repetitions: _Repetitions | None = None
 
 
 # A window queued by on_demand_windows: (window_start, trip id,
@@ -4092,9 +4109,9 @@ class StaticIndex:
         stop's window by ``stop_id``; each row once, even one naming two of
         them (which the spec forbids, and the row keeps as stated). A
         frequency trip's call is one row too, its windows the template's,
-        carrying the trip's frequencies.txt rows and the template time a
-        start stands for: the rows read are the feed's, never one per
-        repetition.
+        carrying its trip's repetitions -- the index's own, read once and
+        reused by every query (see :meth:`_frequency_trips_of`): the rows
+        read are the feed's, never one per repetition.
         """
         found: dict[tuple[str, int], OnDemandRow] = {}
         sql = (
@@ -4129,14 +4146,9 @@ class StaticIndex:
             trips = self._frequency_trips_of(row[1] for row in templates)
             for rowid, trip_id, *row, _exact_times in templates:
                 repetitions = trips[trip_id]
-                exact = {row.exact_times for row in repetitions.rows}
                 found["template_flex_stop_times", rowid] = self._on_demand_row(
-                    [trip_id, *row],
-                    exact.pop() if len(exact) == 1 else None,
-                )._replace(
-                    frequencies=repetitions.rows,
-                    template_departure_secs=repetitions.anchor,
-                )
+                    [trip_id, *row], repetitions.exact_times
+                )._replace(repetitions=repetitions)
         return list(found.values())
 
     @staticmethod
@@ -5992,16 +6004,9 @@ class _OnDemandDating:
         index._load_patterns(call.service_id for call in calls)
         self._heap: list[_DatingEntry] = []
         self._repetitions = {
-            n: _Repetitions(
-                call.trip_id,
-                call.template_departure_secs,
-                tuple(
-                    _FrequencyRow(row_start, row_end, headway, None)
-                    for row_start, row_end, headway in call.frequencies
-                ),
-            )
+            n: call.repetitions
             for n, call in enumerate(calls)
-            if call.frequencies and call.template_departure_secs is not None
+            if call.repetitions is not None
         }
 
     def runs(self, service_id: str, day: date) -> bool:

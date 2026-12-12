@@ -2889,11 +2889,7 @@ def _datable(service: OnDemandService, row: OnDemandRow) -> DatableCall:
         end_window_secs=row.end_window_secs,
         pickup_booking_rule=service.pickup_booking_rule,
         drop_off_booking_rule=service.drop_off_booking_rule,
-        frequencies=tuple(
-            (frequency.start, frequency.end, frequency.headway)
-            for frequency in row.frequencies
-        ),
-        template_departure_secs=row.template_departure_secs,
+        repetitions=row.repetitions,
     )
 
 
@@ -2904,13 +2900,13 @@ def _repetition(
 
     The call moved by the start less the template's departure (see
     :class:`OnDemandService`), with the exact_times of the first row making
-    that start.
+    that start: looked up in the trip's row index, never scanned for.
     """
-    assert row.template_departure_secs is not None
-    shift = start_secs - row.template_departure_secs
-    frequency = next(
-        frequency for frequency in row.frequencies if frequency.holds(start_secs)
-    )
+    repetitions = row.repetitions
+    assert repetitions is not None
+    shift = start_secs - repetitions.anchor
+    frequency = repetitions.row_of(start_secs)
+    assert frequency is not None
     return replace(
         service,
         trip_id=repetition_trip_id(row.trip_id, start_secs),
@@ -7110,6 +7106,26 @@ class TransitFeedHandle:
         by_location = {location.id: location for location in flex.locations}
         by_group = {group.id: group for group in flex.location_groups}
         rules = {rule.id: rule for rule in flex.booking_rules}
+        # A frequency trip's rows, made once per trip: every call of it
+        # shares them.
+        made: dict[str, tuple[Frequency, ...]] = {}
+
+        def frequencies(row: OnDemandRow) -> tuple[Frequency, ...]:
+            if row.repetitions is None:
+                return ()
+            if row.trip_id not in made:
+                made[row.trip_id] = tuple(
+                    Frequency(
+                        start_time=gtfs_time_offset(frequency.start),
+                        end_time=gtfs_time_offset(frequency.end),
+                        headway_secs=frequency.headway,
+                        exact_times=None
+                        if frequency.exact_times is None
+                        else frequency.exact_times == 1,
+                    )
+                    for frequency in row.repetitions.rows
+                )
+            return made[row.trip_id]
 
         services = [
             (
@@ -7139,17 +7155,7 @@ class TransitFeedHandle:
                     drop_off_booking_rule=rules.get(row.drop_off_booking_rule_id or ""),
                     wheelchair_accessible=row.wheelchair_accessible,
                     exact_times=row.exact_times,
-                    frequencies=tuple(
-                        Frequency(
-                            start_time=gtfs_time_offset(frequency.start),
-                            end_time=gtfs_time_offset(frequency.end),
-                            headway_secs=frequency.headway,
-                            exact_times=None
-                            if frequency.exact_times is None
-                            else frequency.exact_times == 1,
-                        )
-                        for frequency in row.frequencies
-                    ),
+                    frequencies=frequencies(row),
                     template_departure=gtfs_time_offset(row.template_departure_secs),
                 ),
                 row,
