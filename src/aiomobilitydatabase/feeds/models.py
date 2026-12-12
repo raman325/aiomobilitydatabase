@@ -838,12 +838,12 @@ class VehiclePosition:
     vehicle's own can't be read (listed in ``unreadable_fields``).
     ``congestion_level`` is None when unset (its protobuf default,
     UNKNOWN_CONGESTION_LEVEL, carries no information to synthesize);
-    ``license_plate`` is the vehicle descriptor's verbatim plate.
+    ``license_plate`` is the vehicle descriptor's plate.
 
     ``route``/``stop`` are the whole static records, matching
-    :class:`StopArrival`; ``route_id``/``stop_id`` stay as the raw ids the
-    producer sent, which may name something the static dataset does not
-    have (leaving the record None).
+    :class:`StopArrival`; ``route_id``/``stop_id`` are the ids the
+    producer sent (read trimmed, as a static cell is), which may name
+    something the static dataset does not have (leaving the record None).
 
     ``trip_start_date``/``trip_start_time`` are the parsed
     ``TripDescriptor.start_date``/``start_time`` (a GTFS time: since the

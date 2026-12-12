@@ -203,7 +203,8 @@ def _version_key(version: str | None) -> tuple[tuple[int, ...], int, str, int]:
     also reads other scripts' digits, spaces and ``_`` grouping, so a
     corrupt "\uff13.0" would sort as 3.0.
     """
-    match = _VERSION.fullmatch(version) if isinstance(version, str) else None
+    text = plain_text(version)  # read as every value is: trimmed
+    match = _VERSION.fullmatch(text) if text is not None else None
     if match is None:
         return _NO_VERSION
     numbers, label, number = match.groups()
@@ -223,13 +224,19 @@ def _rental_uris(value: Any) -> Mapping[str, str] | None:
 
     Identical shape in 2.x and 3.x (``android``/``ios``/``web`` keys on
     station_information rows and free_bike_status/vehicle_status rows).
-    Keys are kept as provided; non-string and blank URI values are dropped
-    rather than coerced, and anything that isn't a non-empty object
-    (absent, null, wrong type, or no usable URI left) is None.
+    Keys and URIs are read as every value is (:func:`_plain_text`:
+    trimmed); a pair with a blank key or a non-string or blank URI is
+    dropped rather than coerced, and anything that isn't a non-empty
+    object (absent, null, wrong type, or no usable URI left) is None.
     """
     if not isinstance(value, dict):
         return None
-    uris = {str(key): uri for key, uri in value.items() if _plain_text(uri) is not None}
+    uris = {
+        name: text
+        for key, uri in value.items()
+        if (name := _plain_text(key)) is not None
+        and (text := _plain_text(uri)) is not None
+    }
     return FrozenDict(uris) if uris else None
 
 
@@ -343,7 +350,8 @@ def _reported_at(value: Any) -> datetime | None:
             return datetime.fromtimestamp(value, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(value, str) and (match := _RFC3339.fullmatch(value)) is not None:
+    text = plain_text(value)  # read as every value is: trimmed
+    if text is not None and (match := _RFC3339.fullmatch(text)) is not None:
         day, clock, fraction, offset = match.groups()
         if clock.endswith(":60"):
             clock = clock[:-2] + "59"
@@ -373,11 +381,13 @@ def _iso_date(value: Any) -> date | None:
     """Parse a GBFS ``YYYY-MM-DD`` cell, degrading to None on anything else.
 
     Only that form: ISO 8601's basic (``20260115``) and week dates aren't.
+    Read trimmed, as every value is (:func:`_plain_text`).
     """
-    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+    text = plain_text(value)
+    if text is None or not _ISO_DATE.fullmatch(text):
         return None
     try:
-        return date.fromisoformat(value)
+        return date.fromisoformat(text)
     except ValueError:
         return None
 
@@ -396,12 +406,14 @@ def _languages(data: Mapping[str, Any]) -> list[str]:
 
 
 def _plain_text(value: Any) -> str | None:
-    """Return a verbatim string cell; blank or non-string degrades to None.
+    """Return a string value, trimmed; blank or non-string degrades to None.
 
-    Blank is empty or spaces only: a name, address or URL of nothing
-    but spaces is no text (as a blank GTFS stop name is no name; the one
-    rule for every feed, :func:`~._text.plain_text`). Text with content
-    is kept as the feed gives it, spacing included.
+    The one rule for every feed (:func:`~._text.plain_text`), as a static
+    cell is read: the spaces around a value are no part of it, so an id,
+    a date or a URL reads as without them and a name keeps only the
+    spacing inside it. Blank is empty or spaces only: a name, address or
+    URL of nothing but spaces is no text, as a blank GTFS stop name is no
+    name.
     """
     return plain_text(value)
 
@@ -706,7 +718,7 @@ class GbfsFeedHandle:
                 table = tables.setdefault(endpoint.language, {})
                 _add_endpoint(table, endpoint.name, endpoint.url)
             if endpoints := _one_language(tables):
-                text = version.version if isinstance(version.version, str) else ""
+                text = plain_text(version.version) or ""
                 rank = (_version_key(version.version), text, sorted(endpoints.items()))
                 ranked.append((rank, endpoints))
         best = max(ranked, key=lambda item: item[0])[1] if ranked else {}

@@ -21,7 +21,7 @@ from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
 from ._realtime_sources import key_applies, key_refusal
 from ._redirects import get_withholding, network, refused
-from ._text import plain_text, trimmed_text
+from ._text import plain_text
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
 from .exceptions import FeedParseError, SourceConnectionError
@@ -534,7 +534,7 @@ _RT_BOARDING = {
 }
 
 
-def _stop_from_rt(stop: Any) -> Stop:
+def _stop_from_rt(stop_id: str, stop: Any) -> Stop:
     """Return a GTFS-RT Stop entity as the model a static stop uses.
 
     A replacement stop may be one the static feed has never heard of, so
@@ -544,14 +544,15 @@ def _stop_from_rt(stop: Any) -> Stop:
     stops, and the handle applies it. Its TranslatedString fields read as
     every alert text does (:func:`_first_translation`). Its coordinates
     are read as every point is (``_geo._position``): a pair that is
-    no place, or half a pair, is no position, both None.
+    no place, or half a pair, is no position, both None. ``stop_id`` is
+    its id as read (:func:`stops_from_message`).
     """
     latitude, longitude = _position(
         stop.stop_lat if stop.HasField("stop_lat") else None,
         stop.stop_lon if stop.HasField("stop_lon") else None,
     ) or (None, None)
     return Stop(
-        id=stop.stop_id,
+        id=stop_id,
         name=_first_translation(stop.stop_name),
         latitude=latitude,
         longitude=longitude,
@@ -574,11 +575,14 @@ def _stop_from_rt(stop: Any) -> Stop:
 
 
 def stops_from_message(message: gtfs_realtime_pb2.FeedMessage) -> dict[str, Stop]:
-    """RT-added stops, keyed by id; rows without an id are not stops."""
+    """RT-added stops, keyed by id; rows without an id are not stops.
+
+    The id is read as every id is (:func:`~._text.plain_text`): trimmed.
+    """
     return {
-        entity.stop.stop_id: _stop_from_rt(entity.stop)
+        stop_id: _stop_from_rt(stop_id, entity.stop)
         for entity in message.entity
-        if entity.HasField("stop") and plain_text(entity.stop.stop_id)
+        if entity.HasField("stop") and (stop_id := plain_text(entity.stop.stop_id))
     }
 
 
@@ -685,12 +689,12 @@ def trip_modifications_from_message(
 def _lenient_service_date(raw: str) -> date | None:
     """YYYYMMDD to a date; anything else is "not a day this applies to".
 
-    Exactly eight ASCII digits naming a real day, once the whitespace
-    around them is trimmed (:func:`~._text.trimmed_text`, as a start_time
-    is): ``strptime`` would read ``2026111`` as 2026-11-01 and apply a
-    detour to the wrong day. Blank is None.
+    Exactly eight ASCII digits naming a real day, read trimmed as every
+    value is (:func:`~._text.plain_text`): ``strptime`` would read
+    ``2026111`` as 2026-11-01 and apply a detour to the wrong day. Blank
+    is None.
     """
-    raw = trimmed_text(raw) or ""
+    raw = plain_text(raw) or ""
     if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
         return None
     try:
@@ -706,10 +710,9 @@ def _lenient_start_secs(raw: str) -> int | None:
     timedelta, :func:`gtfs_time`) holds: about 24 billion hours, which
     no service day reaches. Such a start, like any other that doesn't
     parse, degrades to None (blank is none) rather than overflowing.
-    Whitespace around it is trimmed (:func:`~._text.trimmed_text`), as
-    around a date.
+    Read trimmed, as every value is (:func:`~._text.plain_text`).
     """
-    if (text := trimmed_text(raw)) is None:
+    if (text := plain_text(raw)) is None:
         return None
     try:
         secs = parse_gtfs_time(text)
@@ -831,12 +834,12 @@ def _alert_images(
     """Every localized variant of an alert image that names a url."""
     return tuple(
         AlertImage(
-            url=localized.url,
+            url=url,
             media_type=plain_text(localized.media_type),
             language=language_tag(localized.language),
         )
         for localized in image.localized_image
-        if plain_text(localized.url)
+        if (url := plain_text(localized.url))
     )
 
 
@@ -1788,9 +1791,9 @@ def _first_translation(translated: object) -> str | None:
     for GBFS (:func:`~._language.is_preferred_language`: "en-US" is
     English; a tag is read trimmed, and a blank one is unspecified:
     :func:`~._language.language_tag`). A translation without text is no
-    translation. Where none
-    of those exist, the first translation with text: some text over none,
-    as for GBFS. None when there is none.
+    translation. Where none of those exist, the first translation with
+    text: some text over none, as for GBFS. None when there is none. The
+    text is read as every value is (:func:`~._text.plain_text`): trimmed.
 
     Text that isn't text is no text either: a message the library parses
     has none (:func:`_parse_feed_message`), but upb hands a proto2
@@ -1798,17 +1801,17 @@ def _first_translation(translated: object) -> str | None:
     itself, and ``str()`` would make the bytes' repr of it.
     """
     usable = [
-        candidate
+        (text, candidate.language)
         for candidate in getattr(translated, "translation", ())
-        if plain_text(candidate.text)
+        if (text := plain_text(candidate.text))
     ]
-    for candidate in usable:
-        if is_preferred_language(candidate.language):
-            return str(candidate.text)
-    for candidate in usable:
-        if language_tag(candidate.language) is None:
-            return str(candidate.text)
-    return str(usable[0].text) if usable else None
+    for text, language in usable:
+        if is_preferred_language(language):
+            return text
+    for text, language in usable:
+        if language_tag(language) is None:
+            return text
+    return usable[0][0] if usable else None
 
 
 _NOT_YET = datetime.max.replace(tzinfo=UTC) - timedelta(days=2)
@@ -1917,7 +1920,7 @@ def alerts_from_message(message: gtfs_realtime_pb2.FeedMessage) -> list[ServiceA
         alert = entity.alert
         alerts.append(
             ServiceAlert(
-                id=entity.id,
+                id=plain_text(entity.id) or "",
                 header=_first_translation(alert.header_text),
                 description=_first_translation(alert.description_text),
                 tts_header=_first_translation(alert.tts_header_text),

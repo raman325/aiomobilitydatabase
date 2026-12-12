@@ -8,11 +8,14 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from aiomobilitydatabase.feeds._vocab import vocab_or_none
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import FeedParseError, SourceConnectionError
 from aiomobilitydatabase.feeds.gbfs import (
     GbfsFeedHandle,
+    _datetime,
     _document_lifetime,
+    _endpoints_from_discovery,
     _iso_date,
     _localized,
     _plain_text,
@@ -23,6 +26,7 @@ from aiomobilitydatabase.feeds.gbfs import (
     _version_key,
 )
 from aiomobilitydatabase.feeds.geo import Circle
+from aiomobilitydatabase.feeds.models import GbfsFormFactor
 
 from tests.feeds.fixtures import GBFS_FEED, TOKEN_RESPONSE, with_base
 from tests.mock_server import MockApi
@@ -552,8 +556,8 @@ async def test_a_discovery_url_aiohttp_cannot_parse_is_a_connection_error(
         chr(0xFF13) + ".0",
         "٣.0",
         "3_0.1",
-        " 3.0",
-        "3.0 ",
+        "\u00a03.0",  # only spaces at or below U+0020 are trimmed
+        "3.0\u3000",
         "3..0",
         "",
         "v3",
@@ -768,15 +772,47 @@ def test_blank_text_is_none(blank: str) -> None:
 def test_other_unicode_whitespace_is_text(text: str) -> None:
     """Blank is the static reader's: characters at or below U+0020 only.
     Other Unicode whitespace is a value, as it is in stops.txt."""
-    assert _plain_text(text) == text
-    assert _localized([{"text": text, "language": "en"}]) == text
-    assert _record_id(text) == text
+    read = text.strip(" ")  # the spaces at or below U+0020 around it go
+    assert _plain_text(text) == read
+    assert _localized([{"text": text, "language": "en"}]) == read
+    assert _record_id(text) == read
 
 
-def test_text_with_content_is_kept_verbatim() -> None:
-    """Only a blank value is dropped: text with content keeps its spacing."""
-    assert _plain_text(" Dock A ") == " Dock A "
-    assert _localized([{"text": " Vélos", "language": "fr"}]) == " Vélos"
+def test_text_loses_only_the_spaces_around_it() -> None:
+    """A value is read trimmed, as a static cell is: free text keeps the
+    spacing inside it and loses the spaces around it."""
+    assert _plain_text(" Dock  A\t") == "Dock  A"
+    assert _localized([{"text": " Vélos", "language": "fr"}]) == "Vélos"
+    assert _rental_uris({"web": " https://e.com/r\n"}) == {"web": "https://e.com/r"}
+
+
+@pytest.mark.parametrize("pad", [" ", "\t\n", "\x01"])
+def test_a_token_reads_the_same_with_spaces_around_it(pad: str) -> None:
+    """Dates, datetimes, versions, vocabulary values, numbers and ids are
+    one token each, read trimmed like every value: the spaces around one
+    are not part of it, as around a static cell."""
+    instant = datetime(2024, 1, 1, tzinfo=UTC)
+    assert _iso_date(f"{pad}2024-01-01{pad}") == date(2024, 1, 1)
+    assert _datetime(f"{pad}2024-01-01T00:00:00Z{pad}") == instant
+    assert _reported_at(f"{pad}2024-01-01T00:00:00Z{pad}") == instant
+    assert _version_key(f"{pad}2.3{pad}") == _version_key("2.3")
+    assert _ttl_seconds(f"{pad}60{pad}") == 60
+    assert vocab_or_none(GbfsFormFactor, f"{pad}bicycle{pad}") is GbfsFormFactor.BICYCLE
+    assert _record_id(f"{pad}S1{pad}") == "S1"
+    feeds = [{"name": f"{pad}system_information{pad}", "url": f"{pad}https://e/s"}]
+    assert _endpoints_from_discovery({"data": {"feeds": feeds}}) == {
+        "system_information": "https://e/s"
+    }
+
+
+@pytest.mark.parametrize("pad", ["\u00a0", "\u3000"])
+def test_other_unicode_whitespace_around_a_token_is_the_tokens(pad: str) -> None:
+    """Only characters at or below U+0020 are trimmed: U+00A0 after a date
+    is the value's, which then is no date."""
+    assert _iso_date(f"2024-01-01{pad}") is None
+    assert _version_key(f"2.3{pad}") == _version_key(None)
+    assert vocab_or_none(GbfsFormFactor, f"bicycle{pad}") is None
+    assert _record_id(f"{pad}S1") == f"{pad}S1"
 
 
 def test_a_padded_preferred_tag_is_the_preferred_language() -> None:
@@ -836,7 +872,7 @@ def test_a_blank_id_is_no_id(blank: str) -> None:
     """A blank id collides across records as an empty one does: neither
     is an id."""
     assert _record_id(blank) is None
-    assert _record_id(f" {blank}s1") == f" {blank}s1"  # content keeps its spacing
+    assert _record_id(f"s{blank}1") == f"s{blank}1"  # its inner spacing is kept
 
 
 @pytest.mark.parametrize("blank", ["", "  "])

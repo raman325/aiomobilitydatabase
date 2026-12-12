@@ -584,12 +584,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fields pick English (`en-US` counts), else a translation without a
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
-- **A blank realtime field is an absent one**: as in `stops.txt` and
-  GBFS, a GTFS-RT string of nothing but spaces -- the static reader's:
-  characters at or below U+0020, never other Unicode whitespace, so an
-  id of U+3000 is an id here as in `stops.txt` -- reads as empty
-  wherever it is read (alerts, vehicles, TripUpdates, trip
-  modifications, realtime stops). A blank id names nothing (a blank
+- **A realtime value is read as a static cell is**: trimmed, and absent
+  when blank. The spaces around a GTFS-RT string -- the static reader's:
+  characters at or below U+0020, never other Unicode whitespace -- are
+  no part of it, wherever it is read (alerts, vehicles, TripUpdates,
+  trip modifications, realtime stops): an id (` T1` names the static
+  trip `T1`, as a padded `trips.txt` cell does), a token (a start date
+  or time, a language tag, an image's media type or URL) and free text
+  (a header keeps only its inner spacing) alike. A string of nothing
+  but spaces reads as empty; an id of U+3000 is an id here as in
+  `stops.txt`. A blank id names nothing (a blank
   `route_id` gives way to the trip's route, a blank `stop_id` in a
   selector leaves the selector the rest of its fields), a blank
   `start_time` or `start_date` is none rather than malformed (an alert
@@ -681,11 +685,15 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   a zone places it at its station), and a
   `GbfsSystemInfo` with the operator's contact, licensing, and terms URLs.
   A flag (`is_renting`, `is_installed`, ...) is JSON `true`/`false`, or
-  `1`/`0`; any other value is `None` (unknown), never `True`. Text
-  (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
-  it, but blank text (empty, or characters at or below U+0020 only, as
-  in a static cell) is `None`, as a blank GTFS stop name is no name; a blank localized entry gives way to the
-  next usable one. A blank id is no id, as an empty one is: a station
+  `1`/`0`; any other value is `None` (unknown), never `True`. Every
+  string is read as a static cell is: the spaces around it (characters
+  at or below U+0020) are no part of it, so an id, a date or Datetime, a
+  version, a vocabulary value (`form_factor`, ...), a numeric `ttl`, an
+  endpoint name or URL and a `rental_uris` key or link read as without
+  them, and text (names, addresses) keeps only its inner spacing. Blank
+  text (empty, or those characters only) is `None`, as a blank GTFS stop
+  name is no name; a blank localized entry gives way to the next usable
+  one. A blank id is no id, as an empty one is: a station
   or vehicle row with one is skipped, and a `system_information` with
   one raises `FeedParseError`. An endpoint with a blank name or URL is
   not listed, and a catalog version listing no other has no endpoints.

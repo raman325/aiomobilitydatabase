@@ -16,30 +16,25 @@ def _trim(text: str) -> str:
 
 
 def plain_text(value: object) -> str | None:
-    """Return a string value as written, or None when it is no text.
+    """Return a string value as read: trimmed, or None when it is no text.
 
-    Blank is no text: a value of nothing but characters at or below
-    U+0020 (:func:`_trim`'s, controls included) means what an empty or
-    absent one does -- no name, no id, no parent station, no start time
-    -- in GTFS, GTFS-RT and GBFS alike, as a static cell of them reads
-    empty. GTFS asks producers to remove extra spaces because "many
-    parsers consider the spaces to be part of the value"; read as a
-    value, spaces alone would be one that names nothing, yet is not
-    missing. Other Unicode whitespace (U+00A0, U+3000) is the value's, as
-    in a static cell. A value that isn't a string (``None``; ``bytes`` upb
-    hands back for a proto2 string that isn't UTF-8) is no text either.
-    Text with content is kept as the feed gives it, spacing included.
+    The one reading of a text value in GTFS, GTFS-RT and GBFS alike, the
+    static reader's: the characters at or below U+0020 around a value
+    (:func:`_trim`'s, controls included) are no part of it -- GTFS asks
+    producers to remove extra spaces because "many parsers consider the
+    spaces to be part of the value, which may cause errors" -- so a
+    realtime ``" S1"`` names the static stop ``"S1"``. That holds for
+    every value: an id, a token (a date, a time, a version, a vocabulary
+    value, a language tag, a media type) and free text alike, which
+    keeps the spacing inside it.
+
+    Blank is no text: a value of nothing but those characters means what
+    an empty or absent one does -- no name, no id, no parent station, no
+    start time -- as a static cell of them reads empty. Other Unicode
+    whitespace (U+00A0, U+3000) is the value's, as in a static cell. A
+    value that isn't a string (``None``; ``bytes`` upb hands back for a
+    proto2 string that isn't UTF-8) is no text either.
     """
-    return value if isinstance(value, str) and _trim(value) else None
-
-
-def trimmed_text(value: object) -> str | None:
-    """Return the text :func:`plain_text` keeps, without what is trimmed around it.
-
-    For a value read as one token -- a date, a time -- where characters at
-    or below U+0020 around it are no part of it, as around a static cell:
-    the same ones :func:`plain_text` calls blank, so a blank value is None
-    here too.
-    """
-    text = plain_text(value)
-    return None if text is None else _trim(text)
+    if not isinstance(value, str):
+        return None
+    return _trim(value) or None

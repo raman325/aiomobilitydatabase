@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from ._text import trimmed_text
+from ._text import plain_text
 from .const import GBFS_LANGUAGE_PREFERENCE
 
 
 def language_tag(value: object) -> str | None:
     """Return a language tag as read, wherever one is: trimmed, or None.
 
-    A tag is one token, so it is read trimmed by the shared rule
-    (:func:`~._text.trimmed_text`): " en" is "en", and a blank tag is no
-    tag (None), as an absent one.
+    A tag is read as every value is (:func:`~._text.plain_text`):
+    " en" is "en", and a blank tag is no tag (None), as an absent one.
     """
-    return trimmed_text(value)
+    return plain_text(value)
 
 
 def is_preferred_language(tag: object) -> bool:
