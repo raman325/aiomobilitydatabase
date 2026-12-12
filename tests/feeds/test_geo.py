@@ -728,10 +728,23 @@ def test_the_sweep_line_keeps_its_edges_in_order_in_bounded_blocks() -> None:
     blocks = line._blocks
     assert all(len(block) <= 2 * geo._BLOCK for block in blocks)
     assert [edge.key for block in blocks for edge in block] == list(range(count))
-    assert line.before(geo._right_of((2 * 100 + 1, 1))) == edges[100]
     for x in order:
         line.remove(edges[x])
     assert line._blocks == []
+
+
+def test_a_hole_out_of_place_only_along_a_flat_run_cuts_the_interior() -> None:
+    """The hole spans the exterior's notch: only its bottom edge, flat,
+    lies outside the exterior, so no edge the sweep reads is out of place.
+    The run reaches the exterior at both ends, at vertices both rings
+    have, so they cut the interior apart, and the zone is refused."""
+    exterior = [(1, 4), (4, 3), (5, 1), (4, 0), (3, 1), (2, 0), (1, 1), (0, 1)]
+    exterior += [(0, 2), (1, 2), (1, 4)]
+    hole = [(2, 2), (4, 2), (4, 0), (2, 0), (2, 2)]
+    rings = _exact_rings([exterior, hole])
+    assert not geo._holes_misplaced(rings)  # its flat edge is not read
+    assert _interior_disconnected(rings)
+    assert not polygon_is_valid([exterior, hole])
 
 
 def test_holes_overlapping_between_shared_vertices_overlap() -> None:
@@ -1043,6 +1056,11 @@ _EXTERIORS = [
     [(0, 0), (6, 0), (0, 6), (0, 0)],
     [(0, 0), (6, 0), (6, 3), (3, 3), (3, 6), (0, 6), (0, 0)],
     [(0, 0), (6, 0), (6, 6), (4, 6), (4, 2), (2, 2), (2, 6), (0, 6), (0, 0)],
+    # A notch up from the bottom, to (3, 1): a hole over it spans it flat.
+    [
+        *((1, 4), (4, 3), (5, 1), (4, 0), (3, 1), (2, 0)),
+        *((1, 1), (0, 1), (0, 2), (1, 2), (1, 4)),
+    ],
 ]
 _GRID = st.tuples(st.integers(0, 6), st.integers(0, 6))
 
@@ -1074,6 +1092,12 @@ _HOLES = st.one_of(
     reverse=st.booleans(),
     holes=st.lists(_HOLES, min_size=1, max_size=4),
     flips=st.lists(st.booleans(), min_size=4, max_size=4),
+)
+@example(  # a hole out of place only along its horizontal bottom edge
+    exterior=_EXTERIORS[4],
+    reverse=False,
+    holes=[_box_hole(2, 0, 2, 2, 4)],
+    flips=[True, False, False, False],
 )
 @example(  # a hole inside another, both inside the exterior
     exterior=_EXTERIORS[0],

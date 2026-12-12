@@ -1105,11 +1105,6 @@ def _sweep_order(e: _SweepEdge, f: _SweepEdge) -> int:
     return -1 if _left_of(e, f) else 1
 
 
-def _right_of(point: _IntPoint) -> Callable[[_SweepEdge], bool]:
-    """Return a test of whether an edge passes right of ``point``."""
-    return lambda edge: _orientation(edge.low, edge.high, point) > 0
-
-
 _BLOCK = 256
 
 
@@ -1151,10 +1146,6 @@ class _SweepLine:
         if index:
             return self._blocks[block][index - 1]
         return self._blocks[block - 1][-1] if block else None
-
-    def before(self, right: Callable[[_SweepEdge], bool]) -> _SweepEdge | None:
-        """Return the last edge ``right`` doesn't hold for, if any."""
-        return self._previous(*self._first(right))
 
     def insert(self, edge: _SweepEdge) -> _SweepEdge | None:
         """Insert ``edge`` in its place; return the edge left of it, if any."""
@@ -1199,18 +1190,26 @@ def _holes_misplaced(rings: list[list[_IntPoint]]) -> bool:
     so that side is in one region of the other rings, and the hole's own
     weight there is 0.)
 
+    Only the edges that aren't horizontal are read. A horizontal edge out
+    of place changes no answer of :func:`polygon_is_valid`: its hole's
+    straight horizontal run through it lies, from the edge each way, in
+    the region the edge is wrongly in -- outside the exterior, or inside
+    another hole -- until it meets that ring, at a vertex both have (rings
+    meet nowhere else), or turns, where its next edge isn't horizontal and
+    is out of place too (each stretch between vertices shared with other
+    rings lies on one side of each). Meeting it both ways, the hole and
+    that ring share two vertices, which cut the interior apart
+    (:func:`_interior_disconnected`).
+
     One sweep upward finds the number beside every edge. The rings don't
     cross, so the edges a horizontal line meets keep their order as it
     moves; the number just left of an edge is the number just right of
     the edge before it (0 with none), and crossing an edge rightward takes
-    its weight off. A horizontal edge reads the number just above its
-    middle from the edge before that point. O(n log n) for n edges: each
-    edge is placed among the others once, by bisection.
+    its weight off. O(n log n) for n edges: each edge is placed among the
+    others once, by bisection.
     """
     starts: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
     ends: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
-    # A horizontal hole edge: its middle, and whether its hole is above it.
-    flats: defaultdict[int, list[tuple[_IntPoint, bool]]] = defaultdict(list)
     # A hole's other edge, and whether its side away from the hole is -x.
     beside: list[tuple[_SweepEdge, bool]] = []
     count = 0  # edges keyed so far
@@ -1219,10 +1218,7 @@ def _holes_misplaced(rings: list[list[_IntPoint]]) -> bool:
         weight = (1 if anticlockwise else -1) * (1 if r == 0 else -1)
         for a, b in itertools.pairwise(ring):
             if a[1] == b[1]:
-                if r:  # the left of an edge heading +x is above it
-                    middle = ((a[0] + b[0]) // 2, a[1])
-                    flats[a[1]].append((middle, (b[0] > a[0]) == anticlockwise))
-                continue
+                continue  # crossed by no line the sweep reads (see above)
             up = b[1] > a[1]
             low, high = (a, b) if up else (b, a)
             edge = _SweepEdge(low, high, weight if up else -weight, count)
@@ -1234,19 +1230,13 @@ def _holes_misplaced(rings: list[list[_IntPoint]]) -> bool:
                 beside.append((edge, anticlockwise != up))
     left_number = [0] * count  # the number just -x of each edge
     line = _SweepLine()
-    for y in sorted(starts.keys() | ends.keys() | flats.keys()):
+    for y in sorted(starts.keys() | ends.keys()):
         for edge in ends.get(y, ()):
             line.remove(edge)
         for edge in sorted(starts.get(y, ()), key=functools.cmp_to_key(_sweep_order)):
             before = line.insert(edge)
             if before is not None:
                 left_number[edge.key] = left_number[before.key] - before.weight
-        for middle, hole_above in flats.get(y, ()):
-            # No edge passes through the middle of another: it is off them.
-            before = line.before(_right_of(middle))
-            above = 0 if before is None else left_number[before.key] - before.weight
-            if above + hole_above != 1:  # less the hole's own -1 above
-                return True
     return any(
         (left_number[edge.key] if minus_x else left_number[edge.key] - edge.weight) != 1
         for edge, minus_x in beside
