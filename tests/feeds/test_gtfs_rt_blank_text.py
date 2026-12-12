@@ -143,7 +143,7 @@ def test_a_start_reads_the_same_with_whitespace_around_it(pad: str) -> None:
     [found] = trip_modifications_from_message(message)
     assert (found.service_dates, found.start_secs) == (
         frozenset({date(2026, 7, 30)}),
-        frozenset({21_600}),
+        (21_600,),
     )
 
 
