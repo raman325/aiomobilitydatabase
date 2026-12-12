@@ -3692,7 +3692,7 @@ def test_an_alert_scope_finds_no_day_of_a_service_by_arithmetic() -> None:
     range, not by reading each day.
     """
     _services_detoured(40, saturdays=True, every=7)
-    # About 245,000 steps, doubling with n; 3,900,000 when each service
+    # About 270,000 steps, doubling with n; 3,900,000 when each service
     # read every day, quadrupling.
     assert _services_detoured(400, saturdays=True, every=7) < 400_000
 
@@ -3761,7 +3761,7 @@ def test_an_entity_s_rivals_are_read_once_for_every_list_they_share() -> None:
     alone, read once, their shared days once -- not once per trip.
     """
     _rivals_of_many_trips(40, 40)
-    # About 1,110,000 steps, linear in trips and days; 4,290,000 when each
+    # About 1,135,000 steps, linear in trips and days; 4,290,000 when each
     # trip's list read A and B's shared days again (1,900,000 when only
     # the answer was kept, not the days): trips times days.
     assert _rivals_of_many_trips(400, 2000) < 1_400_000
@@ -3857,6 +3857,7 @@ def test_a_list_of_later_entities_costs_the_runs_they_name(listed: bool) -> None
     every run or lists their starts.
     """
     _runs_left_by_many(40, dwell=False, unnamed=True, listed=listed)
-    # About 505,000 steps, linear in days and runs; 16,900,000 when each
-    # list walked every run A names: lists times runs.
+    # About 545,000 steps (665,000 by start), linear in days and runs;
+    # 16,900,000 (28,000,000) when each list walked every run A names:
+    # lists times runs.
     assert _runs_left_by_many(400, dwell=False, unnamed=True, listed=listed) < 1_000_000
