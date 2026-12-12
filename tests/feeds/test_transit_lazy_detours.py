@@ -1144,6 +1144,136 @@ def test_an_alert_scope_reads_the_latest_run_taken_at_the_start(
     assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
 
 
+_INT32_MAX = 2**31 - 1
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "a replacement stop nothing defines",
+        "a delay with no call after it",
+        "a selector naming no call",
+        "a delay of a later call",
+    ],
+)
+def test_a_detour_reaches_only_the_runs_its_moves_place_there(
+    move: str, monkeypatch: Any
+) -> None:
+    """One entity skips S1 on 120 trips over 60 days; another modification
+    of its moves a time by an int32 of seconds, 68 years -- one no run
+    makes (a stop nothing defines, a delay of no call, a selector naming
+    none), or a delay of S1 alone. A two-hour board at S0 on the last day
+    rebuilds that day's runs, not every day's: S0 keeps its time on every
+    run, and nothing lands there from 68 years away. Nor does the scan of
+    an open-ended board read on 68 years for a time no run has.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    message = _naming_many([("S1", date(2026, 6, 1), None)])
+    selection = message.entity[1].trip_modifications
+    del selection.service_dates[60:]
+    skip = selection.modifications[0]
+    del skip.replacement_stops[:]
+    if move == "a replacement stop nothing defines":
+        extra = selection.modifications.add()
+        extra.start_stop_selector.stop_sequence = 1
+        replacement = extra.replacement_stops.add()
+        replacement.stop_id = "NOWHERE"
+        replacement.travel_time_to_stop = _INT32_MAX
+    elif move == "a delay with no call after it":
+        skip.propagated_modification_delay = _INT32_MAX
+    elif move == "a selector naming no call":
+        extra = selection.modifications.add()
+        extra.start_stop_selector.stop_sequence = 99
+        extra.propagated_modification_delay = _INT32_MAX
+    else:  # S1 held 68 years, nothing skipped
+        skip.ClearField("end_stop_selector")
+        skip.start_stop_selector.stop_sequence = 1
+        skip.propagated_modification_delay = _INT32_MAX
+    rebuilt: list[str] = []
+    ceilings: list[datetime] = []
+    original_run = transit_module._rebuilt_run
+    original_ceiling = transit_module._Family.ceiling
+
+    def counting(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        rebuilt.append(instance.trip_id)
+        return original_run(instance, *args, **kwargs)
+
+    def ceiling(family: Any) -> datetime:
+        ceilings.append(original_ceiling(family))
+        return ceilings[-1]
+
+    monkeypatch.setattr(transit_module, "_rebuilt_run", counting)
+    monkeypatch.setattr(transit_module._Family, "ceiling", ceiling)
+    seven = datetime(2026, 7, 30, 7, tzinfo=UTC)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=None)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        assert len(board) == _MANY
+        assert len(rebuilt) <= 2 * _MANY, len(rebuilt)
+        await handle.get_arrivals([ArrivalsQuery(["S0"], limit=_MANY)], start=seven)
+        assert ceilings
+        if move == "a delay of a later call":  # S1 really calls 68 years on
+            assert max(ceilings) > datetime(2094, 1, 1, tzinfo=UTC)
+        else:
+            assert max(ceilings) < datetime(2026, 8, 1, tzinfo=UTC)
+
+    _run(index, body, message)
+
+
+def test_a_detour_leaving_a_run_no_time_hides_it_and_shows_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A detour replaces both of P's calls by POPUP, with no travel time:
+    an untimed replacement is no call, so P's rebuilt run keeps no time
+    at all. S0's board hides P's scheduled departure, and POPUP's
+    open-ended board, which no run can reach, has no ceiling to read to
+    and ends empty -- as with every run built up front.
+    """
+    ceilings: list[datetime | None] = []
+    original_ceiling = transit_module._Family.ceiling
+
+    def ceiling(family: Any) -> datetime | None:
+        ceilings.append(original_ceiling(family))
+        return ceilings[-1]
+
+    monkeypatch.setattr(transit_module._Family, "ceiling", ceiling)
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar=_CALENDAR,
+    )
+    message = _popup_then_delay([("P", ["30"])], [])
+    first = message.entity[1].trip_modifications.modifications[0]
+    first.start_stop_selector.stop_sequence = 1
+    first.replacement_stops[0].ClearField("travel_time_to_stop")
+    seven = _MIDNIGHT + timedelta(hours=7)
+
+    async def answers(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        boards = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=None), ArrivalsQuery(["POPUP"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        [popup] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=1)], start=seven
+        )
+        return [[_arrival(row) for row in board] for board in [*boards, popup]]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        lazy = await answers(handle)
+        assert lazy == [[], [], []]
+        assert ceilings == [None] * len(ceilings) != []
+        _up_front(handle)
+        assert await answers(handle) == lazy
+
+    _run(_build_index_from_files(files), body, message)
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no
