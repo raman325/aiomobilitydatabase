@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .._json import loads as json_loads
 from ._booking import booking_window
-from ._numbers import ascii_number, exact_number
+from ._numbers import ascii_number, exact_number, past_limit
 from ._static_validators import DatasetValidators
 from ._text import _trim
 from .exceptions import FeedParseError
@@ -444,7 +444,7 @@ class _RefusedError(ValueError):
     """A cell or row the library refused, in the library's own words."""
 
 
-def _coordinate(value: str, field: str, limit: float) -> float | None:
+def _coordinate(value: str, field: str, limit: int) -> float | None:
     """Parse a stop_lat/stop_lon cell: None when blank.
 
     Anything else that is not a finite ASCII decimal within ``[-limit,
@@ -453,36 +453,16 @@ def _coordinate(value: str, field: str, limit: float) -> float | None:
     always has: a spelling float() alone would accept is no more a
     coordinate than ``abc``, nor is latitude 200 a place. The range is
     the value as written, not its double: ``90.000000000000001`` is past
-    the pole, though its double is 90.0 (see :func:`_past_limit`).
+    the pole, though its double is 90.0 (see :func:`._numbers.past_limit`).
     """
     if not _trim(value):
         return None
     parsed = ascii_number(value)  # trimmed (see _trim): no Unicode strip
     if parsed is None:
         raise _RefusedError(f"{field} is not a finite decimal number: {value!r}")
-    if _past_limit(parsed, limit, lambda: exact_number(value)):
+    if past_limit(parsed, limit, lambda: exact_number(value)):
         raise _RefusedError(f"{field} is outside -{limit} to {limit}: {value!r}")
     return parsed
-
-
-def _past_limit(
-    double: float, limit: float, written: Callable[[], Decimal | None]
-) -> bool:
-    """Report whether a number is past ``[-limit, limit]`` as written.
-
-    ``double`` is its nearest double, and ``written()`` its exact value.
-    Rounding to a double never crosses a number a double holds exactly, as
-    the limits are: a double inside the range is a number inside it, and
-    one outside a number outside. Only a double ON a limit can be either
-    (90.000000000000001 and 89.99999999999999999 both round to 90.0), so
-    only then is the exact value read -- a Decimal per number would cost
-    a large zones file several times its parse.
-    """
-    if abs(double) != limit:
-        return not -limit <= double <= limit
-    exact = written()
-    assert exact is not None  # the double came from the same spelling
-    return exact.copy_abs() > limit  # abs() would round to the context
 
 
 def _ascii_digits(value: str) -> bool:
@@ -907,7 +887,7 @@ def _json_member(archive: zipfile.ZipFile, filename: str) -> object:
     would fail the whole file over one Feature's value (it is out of
     range, and the Feature is skipped) -- except one whose double lands
     exactly on a WGS84 limit, kept as the exact Decimal it spells: its
-    range is the value as written (see :func:`_past_limit`). RecursionError
+    range is the value as written (see :func:`._numbers.past_limit`). RecursionError
     too: json raises it for arrays nested deeper than the interpreter's
     stack, which a hostile file can do in a few kilobytes.
     """
@@ -939,7 +919,7 @@ def _json_number(text: str) -> float | Decimal:
 _RING_MIN_POSITIONS = 4
 _MAX_LATITUDE = 90
 _MAX_LONGITUDE = 180
-# The doubles a coordinate can round onto a limit at (see _past_limit).
+# The doubles a coordinate can round onto a limit at (see _numbers.past_limit).
 _LIMITS = frozenset({float(_MAX_LATITUDE), float(_MAX_LONGITUDE)})
 
 type _Ring = list[list[float]]
