@@ -3584,3 +3584,73 @@ def test_an_alert_scope_finds_no_day_of_a_service_by_arithmetic() -> None:
     # About 245,000 steps, doubling with n; 3,900,000 when each service
     # read every day, quadrupling.
     assert _services_detoured(400, saturdays=True, every=7) < 400_000
+
+
+def _rivals_of_many_trips(n: int, m: int) -> int:
+    """Steps POPUP's alert scope takes: A sends n trips by POPUP on m days;
+    B names the same trips and days but no run (its start names none);
+    and each trip has an entity of its own on another day -- so n lists of
+    entities naming a trip, every one with A, B and its own. Up to 50, the
+    scope is also the one built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(n)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(n)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20200101,20401231\n",
+    )
+    first = date(2026, 1, 1)
+    days = [first + timedelta(days=d) for d in range(m)]
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", days)
+    _popup_on(message, "b", days)
+    for name in ("a", "b"):
+        selection = next(e for e in message.entity if e.id == name).trip_modifications
+        del selection.selected_trips[0].trip_ids[:]
+        selection.selected_trips[0].trip_ids.extend(f"P{k}" for k in range(n))
+    b = next(e for e in message.entity if e.id == "b").trip_modifications
+    b.start_times.append("08:00:01")
+    for k in range(n):
+        _popup_on(message, f"c{k}", [first + timedelta(days=m + 5)])
+        own = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+        own[0] = f"P{k}"
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    if n <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = scopes
+        assert lazy == built
+    return taken
+
+
+def test_an_entity_s_rivals_are_read_once_for_every_list_they_share() -> None:
+    """A and B name the same 400 trips on the same 2,000 days, and each
+    trip has an entity of its own besides: A's rivals on every trip are B
+    alone, read once, their shared days once -- not once per trip.
+    """
+    _rivals_of_many_trips(40, 40)
+    # About 1,110,000 steps, linear in trips and days; 4,290,000 when each
+    # trip's list read A and B's shared days again (1,900,000 when only
+    # the answer was kept, not the days): trips times days.
+    assert _rivals_of_many_trips(400, 2000) < 1_400_000

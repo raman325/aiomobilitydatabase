@@ -1914,7 +1914,10 @@ class _Owners:
                 self.groups.append(tuple(claims))
             self.group_of[trip_id] = n
         self._rivals: dict[tuple[int, int], _Rivals] = {}
-        self._meet: dict[tuple[int, int], bool] = {}
+        # Each pair of entities' shared days, ascending, read once; and an
+        # entity's rivals, once per list of later entities meeting it.
+        self._shared: dict[tuple[int, int], tuple[date, ...]] = {}
+        self._met: dict[tuple[int, tuple[int, ...]], _Rivals] = {}
 
     def rivals(self, claim: _Claim, trip_id: str) -> _Rivals:
         """Return the later entities naming ``trip_id`` on ``claim``'s days.
@@ -1922,9 +1925,11 @@ class _Owners:
         Found once per entity and list of entities naming a trip -- every
         trip the same entities name shares them -- from the later of those
         or from the entities listing its days, whichever are fewer (as
-        :meth:`day` finds a day's): each pair of entities meeting on a day
-        asked once, so never per trip and day, however many of either an
-        entity names, nor every later entity per entity where each lists
+        :meth:`day` finds a day's). Each pair of entities' shared days are
+        read once (:meth:`_shared_days`), and the answer built once per
+        entity and list of later entities meeting it, however many trips
+        share that list: so never per trip and day, however many of either
+        an entity names, nor every later entity per entity where each lists
         days of its own. Where none is found, as the spec has it ("a trip
         MUST NOT be assigned to more than one TripModifications object" on
         a day), that is all.
@@ -1932,28 +1937,42 @@ class _Owners:
         key = (claim.order, self.group_of[trip_id])
         if (found := self._rivals.get(key)) is None:
             group = self.groups[key[1]]
-            later = group[bisect.bisect_right(group, claim.order, key=_order) :]
-            listing: dict[date, list[int]] = {}
-            if self._listed_within(claim, len(later)):
-                for day in claim.dates:
-                    for rival in self.by_date[day]:
-                        if rival.order > claim.order and trip_id in rival.trip_ids:
-                            listing.setdefault(day, []).append(rival.order)
-                orders = sorted({o for listed in listing.values() for o in listed})
+            first = bisect.bisect_right(group, claim.order, key=_order)
+            if self._listed_within(claim, len(group) - first):
+                met = sorted(
+                    {
+                        rival.order
+                        for day in claim.dates
+                        for rival in self.by_date[day]
+                        if rival.order > claim.order and trip_id in rival.trip_ids
+                    }
+                )
             else:
-                orders = []
-                for rival in later:
-                    pair = (claim.order, rival.order)
-                    if pair not in self._meet:
-                        self._meet[pair] = not claim.days.isdisjoint(rival.days)
-                    if self._meet[pair]:
-                        orders.append(rival.order)
-                        for day in claim.days & rival.days:
-                            listing.setdefault(day, []).append(rival.order)
-            days = {day: tuple(listed) for day, listed in listing.items()}
-            found = _Rivals(tuple(orders), days, frozenset(days.values()))
+                met = [
+                    rival.order
+                    for rival in itertools.islice(group, first, None)
+                    if self._shared_days(claim, rival)
+                ]
+            if (found := self._met.get((claim.order, tuple(met)))) is None:
+                listing: dict[date, list[int]] = {}
+                for order in met:
+                    for day in self._shared_days(claim, self.claims[order]):
+                        listing.setdefault(day, []).append(order)
+                days = {day: tuple(listed) for day, listed in listing.items()}
+                found = _Rivals(tuple(met), days, frozenset(days.values()))
+                self._met[claim.order, tuple(met)] = found
             self._rivals[key] = found
         return found
+
+    def _shared_days(self, claim: _Claim, rival: _Claim) -> tuple[date, ...]:
+        """Return the days both entities list, ascending: read once a pair."""
+        pair = (claim.order, rival.order)
+        if (shared := self._shared.get(pair)) is None:
+            fewer, more = sorted((claim.days, rival.days), key=len)
+            shared = self._shared[pair] = tuple(
+                sorted(day for day in fewer if day in more)
+            )
+        return shared
 
     def _listed_within(self, claim: _Claim, most: int) -> bool:
         """Whether the entities listing ``claim``'s days number ``most`` at most.
