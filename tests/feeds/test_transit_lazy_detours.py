@@ -953,6 +953,62 @@ def _naming_many(
     return message
 
 
+def test_an_addressed_run_its_detour_leaves_alone_keeps_its_schedule() -> None:
+    """A TripUpdate delays P's run of 07-30 a minute from S1; an entity
+    names that run with a modification naming no call of P (stop_sequence
+    9), so it changes nothing. The run, built up front as the update
+    addresses it, is no detoured run: S2's board shows it as with no
+    entity at all, scheduled and predicted.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER
+        + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n"
+        + "P,08:20:00,08:20:00,S2,3\n",
+        calendar=_CALENDAR,
+    )
+
+    def message(entity: bool) -> gtfs_realtime_pb2.FeedMessage:
+        sent = gtfs_realtime_pb2.FeedMessage()
+        sent.header.gtfs_realtime_version = "2.0"
+        if entity:
+            selection = sent.entity.add(id="mod").trip_modifications
+            selection.selected_trips.add().trip_ids.append("P")
+            selection.service_dates.append("20260730")
+            modification = selection.modifications.add()
+            modification.start_stop_selector.stop_sequence = 9
+            modification.propagated_modification_delay = 60
+        trip_update = sent.entity.add(id="tu").trip_update
+        trip_update.trip.trip_id = "P"
+        trip_update.trip.start_date = "20260730"
+        stop_update = trip_update.stop_time_update.add(stop_sequence=2)
+        stop_update.departure.delay = 60
+        return sent
+
+    boards = []
+    for entity in (True, False):
+
+        async def body(handle: TransitFeedHandle) -> None:
+            [rows] = await handle.get_arrivals(
+                [ArrivalsQuery(["S2"], limit=None)],
+                start=_MIDNIGHT + timedelta(hours=7),
+                end=_MIDNIGHT + timedelta(hours=10),
+            )
+            boards.append([_arrival(row) for row in rows])
+
+        _run(_build_index_from_files(files), body, message(entity))
+    with_entity, without = boards
+    assert with_entity == without
+    assert [(row[4], row[5], row[6]) for row in with_entity] == [
+        (
+            _MIDNIGHT + timedelta(hours=8, minutes=20),
+            _MIDNIGHT + timedelta(hours=8, minutes=21),
+            True,
+        )
+    ]
+
+
 def test_a_detour_of_a_trip_whose_service_never_runs_rebuilds_nothing() -> None:
     """P's service runs on no day at all; an entity sends it by POPUP on
     07-30: it detours no run, so POPUP's board is empty and in no alert
