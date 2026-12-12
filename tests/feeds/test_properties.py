@@ -866,11 +866,11 @@ def test_localized_is_total(value: object) -> None:
 
 @given(
     entries=st.lists(
-        _localized_entry(st.sampled_from(["de", "fr", "es"])),
+        _localized_entry(st.sampled_from(["de", "fr", "es", " de", " "])),
         min_size=1,
         max_size=4,
     ),
-    en_entry=_localized_entry(st.just("en")),
+    en_entry=_localized_entry(st.sampled_from(["en", " en", "en-US\t"])),
     include_en=st.booleans(),
 )
 def test_localized_prefers_en_else_first(
@@ -4182,8 +4182,10 @@ def test_great_circle_along_a_meridian_equals_arc_length(
 @given(
     entries=st.lists(
         st.tuples(
-            st.sampled_from(["", "Bonjour", "Hello", "Hallo"]),
-            st.sampled_from(["de", "fr", "en", "EN", "en-US", "eng", ""]),
+            st.sampled_from(["", " \x1b", "Bonjour", "Hello", "Hallo", "\u3000"]),
+            st.sampled_from(
+                ["de", "fr", "en", "EN", "en-US", "en_GB", " en\t", "eng", "", " "]
+            ),
         ),
         max_size=5,
     )
@@ -4194,16 +4196,24 @@ def test_first_translation_follows_the_spec_order(
     """TranslatedString: the (default UI language) English translation --
     any tag whose primary subtag is "en" -- else "If some translation has
     an unspecified language code, that translation is picked", else the
-    first; a translation without text is none, and none at all is None.
-    "eng" is not English's BCP 47 primary subtag.
+    first; a translation without text (blank: at or below U+0020 only)
+    is none, and none at all is None. A tag is read trimmed, so " " is
+    unspecified and " en\t" English. "eng" is not English's BCP 47
+    primary subtag.
     """
     translated = gtfs_realtime_pb2.TranslatedString()
     for text, language in entries:
         entry = translated.translation.add()
         entry.text = text
         entry.language = language
-    usable = [(text, language) for text, language in entries if text]
-    english = [t for t, lang in usable if lang.split("-")[0].casefold() == "en"]
+    usable = [
+        (text, trim(language)) for text, language in entries if not is_blank(text)
+    ]
+    english = [
+        t
+        for t, lang in usable
+        if lang.replace("_", "-").split("-")[0].casefold() == "en"
+    ]
     unspecified = [t for t, lang in usable if not lang]
     expected = (english or unspecified or [t for t, _ in usable] or [None])[0]
     assert _first_translation(translated) == expected
