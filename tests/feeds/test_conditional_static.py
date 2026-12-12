@@ -1828,6 +1828,14 @@ async def test_an_off_loop_close_is_seen_by_the_publish_or_waits_for_it(
         assert snapshot.closer is not None
         await asyncio.to_thread(snapshot.closer.join, 5)
     assert published is (handle._index is new_index)
-    for index in (old_index, new_index):
-        with pytest.raises(sqlite3.ProgrammingError):
-            index._conn.execute("SELECT 1")
+    # A close the read lock defers runs on a thread of its own (no loop
+    # where close() was called): wait for it, then probe in turn on the
+    # read lock -- a connection used while another thread closes it can
+    # crash the interpreter.
+    for closing in threading.enumerate():
+        if closing.name == "aiomobilitydatabase-index-close":
+            await asyncio.to_thread(closing.join, 5)
+    with handle._read_lock:
+        for index in (old_index, new_index):
+            with pytest.raises(sqlite3.ProgrammingError):
+                index._conn.execute("SELECT 1")
