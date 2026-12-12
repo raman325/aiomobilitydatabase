@@ -9,6 +9,8 @@ from aiomobilitydatabase import feeds
 from aiomobilitydatabase.feeds import group_stations
 from aiomobilitydatabase.feeds.models import StationGroup, Stop, StopLocationType
 
+from tests.feeds._blank import is_blank
+
 
 def _stop(
     stop_id: str,
@@ -251,9 +253,9 @@ def test_groups_follow_parent_station_alone(stops: list[Stop]) -> None:
     for group in group_stations(stops):
         for stop_id in group.stop_ids:
             parent = by_id[stop_id].parent_station
-            assert ((parent if parent and parent.strip() else None) or stop_id) == (
-                group.id
-            )
+            assert (
+                (parent if parent and not is_blank(parent) else None) or stop_id
+            ) == (group.id)
 
 
 def test_group_stations_is_exported_and_keeps_its_old_path() -> None:

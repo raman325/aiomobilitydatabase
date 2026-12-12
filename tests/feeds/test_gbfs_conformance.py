@@ -748,13 +748,22 @@ async def test_file_names_of_a_catalog_handle_without_endpoints_are_none(
 # -- Blank text is no text --------------------------------------------------------
 
 
-@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\u00a0", "\u3000"])
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\x01", "\x1f "])
 def test_blank_text_is_none(blank: str) -> None:
     """Empty or whitespace-only text -- a 2.x string or a 3.0 localized
     entry -- is no text, as a blank GTFS stop name is no name."""
     assert _plain_text(blank) is None
     assert _localized(blank) is None
     assert _localized([{"text": blank, "language": "en"}]) is None
+
+
+@pytest.mark.parametrize("text", ["\u00a0", "\u3000", " \u2028 "])
+def test_other_unicode_whitespace_is_text(text: str) -> None:
+    """Blank is the static reader's: characters at or below U+0020 only.
+    Other Unicode whitespace is a value, as it is in stops.txt."""
+    assert _plain_text(text) == text
+    assert _localized([{"text": text, "language": "en"}]) == text
+    assert _record_id(text) == text
 
 
 def test_text_with_content_is_kept_verbatim() -> None:
@@ -809,7 +818,7 @@ async def test_blank_station_text_reads_as_none(
 # -- Blank ids and endpoint URLs are none ---------------------------------------
 
 
-@pytest.mark.parametrize("blank", ["", " ", "\t", "\u00a0"])
+@pytest.mark.parametrize("blank", ["", " ", "\t", "\x00"])
 def test_a_blank_id_is_no_id(blank: str) -> None:
     """A blank id collides across records as an empty one does: neither
     is an id."""

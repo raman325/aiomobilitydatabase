@@ -150,7 +150,7 @@ def _record_id(value: Any) -> str | None:
     ``str(value)`` would synthesize the literal id ``"None"`` for an
     id-less record — and those synthetic ids COLLIDE across records,
     corrupting any consumer that keys on them (an entity registry, say).
-    A blank id (empty or whitespace only) collides identically, so it is
+    A blank id (empty or spaces only) collides identically, so it is
     None too (:func:`~._text.plain_text`). Same motivation as
     :func:`_localized`: never surface a stringified None. GBFS ids are
     strings; a number is read as one -- JSON has one number type, so
@@ -374,7 +374,7 @@ def _languages(data: Mapping[str, Any]) -> list[str]:
 def _plain_text(value: Any) -> str | None:
     """Return a verbatim string cell; blank or non-string degrades to None.
 
-    Blank is empty or whitespace only: a name, address or URL of nothing
+    Blank is empty or spaces only: a name, address or URL of nothing
     but spaces is no text (as a blank GTFS stop name is no name; the one
     rule for every feed, :func:`~._text.plain_text`). Text with content
     is kept as the feed gives it, spacing included.
@@ -478,7 +478,7 @@ def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str
     """Name the fields ``row`` states but that were read as None.
 
     A field the row leaves out, sets to JSON null or gives as blank text
-    (empty or whitespace only: :func:`~._text.plain_text`) is absent, not
+    (empty or spaces only: :func:`~._text.plain_text`) is absent, not
     unreadable: only a value present yet unknown to this library -- an
     enumeration value a newer GBFS adds, a Datetime naming no instant, or
     no string at all -- is listed.

@@ -215,7 +215,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
   alone: two stops that only share a name stay apart. A blank
-  `parent_station` (whitespace only) is an empty one: `Stop.parent_station`
+  `parent_station` (spaces only) is an empty one: `Stop.parent_station`
   is None and the stop is a station of its own. A station is named
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
@@ -223,7 +223,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   no stop, or a stop that isn't a station, leaves the name of the
   station's first platform with a name in the dataset (by name, then
   id), inside the zone or not, else the parent id, as does a parent
-  station with a blank `stop_name` (empty or whitespace only: a blank
+  station with a blank `stop_name` (empty or spaces only: a blank
   name is no name, for a platform too).
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
@@ -567,7 +567,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
 - **A blank realtime field is an absent one**: as in `stops.txt` and
-  GBFS, a GTFS-RT string of nothing but whitespace reads as empty
+  GBFS, a GTFS-RT string of nothing but spaces -- the static reader's:
+  characters at or below U+0020, never other Unicode whitespace, so an
+  id of U+3000 is an id here as in `stops.txt` -- reads as empty
   wherever it is read (alerts, vehicles, TripUpdates, trip
   modifications, realtime stops). A blank id names nothing (a blank
   `route_id` gives way to the trip's route, a blank `stop_id` in a
@@ -580,10 +582,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **An unreadable start names no run**: a TripDescriptor whose
   `start_time` or `start_date` is stated but can't be read (not blank,
   and not a time or a date: `8:00`, `20261332`) names no run, wherever
-  it is read. Whitespace around either is trimmed first -- the same
-  whitespace that makes a value blank -- so ` 20260730` and ` 06:00:00`
-  read as their trimmed values do, as does a trip modification's service
-  date. GTFS-RT: a descriptor that "does not resolve to a single
+  it is read. Spaces around either are trimmed first -- the same
+  characters that make a value blank, at or below U+0020, as around a
+  static cell -- so ` 20260730` and ` 06:00:00` read as their trimmed
+  values do, as does a trip modification's service date; U+00A0 around
+  one is the value's, which then doesn't read. GTFS-RT: a descriptor that "does not resolve to a single
   trip instance ... is considered an error and the entity containing the
   erroneous TripDescriptor may be discarded by consumers". So it never
   falls back to the run an absent start would name, nor to every run: a
@@ -660,8 +663,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   A flag (`is_renting`, `is_installed`, ...) is JSON `true`/`false`, or
   `1`/`0`; any other value is `None` (unknown), never `True`. Text
   (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
-  it, but blank text (empty or whitespace only) is `None`, as a blank
-  GTFS stop name is no name; a blank localized entry gives way to the
+  it, but blank text (empty, or characters at or below U+0020 only, as
+  in a static cell) is `None`, as a blank GTFS stop name is no name; a blank localized entry gives way to the
   next usable one. A blank id is no id, as an empty one is: a station
   or vehicle row with one is skipped, and a `system_information` with
   one raises `FeedParseError`. An endpoint with a blank name or URL is

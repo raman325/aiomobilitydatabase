@@ -31,6 +31,7 @@ from aiomobilitydatabase.feeds.rt import stated_copy_calls, trip_updates_from_me
 from aiomobilitydatabase.feeds.static_index import StaticIndex, TripCall
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _run_calls
 
+from tests.feeds._blank import is_blank
 from tests.feeds.on_demand import repeated_rows
 from tests.feeds.repetitions import concrete_trip_ids
 from tests.feeds.test_gtfs_rt_conformance import _detour, _run_feeds
@@ -662,7 +663,7 @@ def _flex_row(
 
 def _stored_flex(row: dict[str, str]) -> tuple[object, ...] | None:
     """The flex_stop_times record a drawn row should become, if any."""
-    stop_id = row.get("stop_id", "").strip() and row["stop_id"]
+    stop_id = not is_blank(row.get("stop_id", "")) and row["stop_id"]
     flex = any(
         row[column]
         for column in (
@@ -799,7 +800,7 @@ def test_flex_rows_change_no_fixed_route_answer(
     stored_calls = [
         (row["trip_id"], int(row["stop_sequence"]))
         for row in fixed
-        if row["stop_id"].strip()
+        if not is_blank(row["stop_id"])
     ] + [call[:2] for row in flex if (call := _stored_flex(row)) is not None]
     repeats = len(stored_calls) != len(set(stored_calls))
     event(f"a stop_sequence repeats: {repeats}")

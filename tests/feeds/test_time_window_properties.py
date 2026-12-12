@@ -49,6 +49,7 @@ from aiomobilitydatabase.feeds.transit import (
     _horizons,
 )
 
+from tests.feeds._blank import trim
 from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_properties import _index_from_zip_bytes, _random_gtfs_zip
 
@@ -1067,7 +1068,7 @@ def test_runs_tied_on_every_sorted_field_keep_the_earlier_run_first() -> None:
 
 def _secs(cell: str) -> int | None:
     """An independent GTFS time parser: H:MM:SS, hours past 24 allowed."""
-    parts = cell.strip().split(":")
+    parts = trim(cell).split(":")
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
         return None
     hours, minutes, seconds = (int(part) for part in parts)

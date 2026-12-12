@@ -93,13 +93,13 @@ def test_a_trip_update_whose_start_is_unreadable_names_no_run(
     assert trip_update_records(message) == []
 
 
-_PADS = [" ", "\t", "\u3000", "\n "]
+_PADS = [" ", "\t", "\x00", "\x01", "\n "]
 
 
 @pytest.mark.parametrize("pad", _PADS)
 def test_a_start_reads_the_same_with_whitespace_around_it(pad: str) -> None:
-    """Whitespace around a start_date or start_time is trimmed, the same
-    whitespace plain_text calls blank, so both read as they do without it
+    """Characters at or below U+0020 around a start_date or start_time are
+    trimmed, the ones plain_text calls blank, so both read as without them
     -- in a TripUpdate, a vehicle, an alert selector and a trip
     modification's service_dates and start_times."""
     date_cell, time_cell = f"{pad}20260730{pad}", f"{pad}06:00:00{pad}"
@@ -145,6 +145,35 @@ def test_a_start_reads_the_same_with_whitespace_around_it(pad: str) -> None:
         frozenset({date(2026, 7, 30)}),
         (21_600,),
     )
+
+
+@pytest.mark.parametrize("pad", ["\u00a0", "\u3000"])
+@pytest.mark.parametrize("field", ["start_date", "start_time"])
+def test_other_unicode_whitespace_around_a_start_is_the_starts(
+    pad: str, field: str
+) -> None:
+    """Only characters at or below U+0020 are trimmed, as in a static
+    cell: other whitespace is part of the value, which then doesn't read
+    as a date or a time, and the update names no run."""
+    message = _message()
+    update = message.entity.add(id="u").trip_update
+    update.trip.trip_id = "T"
+    value = {"start_date": "20260730", "start_time": "06:00:00"}[field]
+    setattr(update.trip, field, f"{value}{pad}")
+    assert trip_update_records(message) == []
+
+
+def test_an_id_of_other_unicode_whitespace_is_an_id() -> None:
+    """U+3000 alone is a stop or trip id in stops.txt, so it is one here
+    too: the realtime reading can name it."""
+    message = _message()
+    update = message.entity.add(id="u").trip_update
+    update.trip.trip_id = "\u3000"
+    update.stop_time_update.add(stop_id="\u3000")
+    [record] = trip_update_records(message)
+    assert record.trip_id == "\u3000"
+    [read] = record.entry.stop_updates
+    assert read.stop_id == "\u3000"
 
 
 def test_blank_modification_ids_are_absent() -> None:

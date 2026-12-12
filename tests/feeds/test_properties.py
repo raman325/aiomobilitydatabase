@@ -94,6 +94,7 @@ from aiomobilitydatabase.feeds.transit import (
     group_stations,
 )
 
+from tests.feeds._blank import is_blank
 from tests.feeds.fixtures import (
     _FILES,
     GTFS_FEED,
@@ -884,7 +885,7 @@ def test_localized_prefers_en_else_first(
 
     def usable(entry: dict) -> str | None:
         text = entry.get("text")
-        return text if isinstance(text, str) and text.strip() else None
+        return text if isinstance(text, str) and not is_blank(text) else None
 
     expected = (usable(en_entry) if include_en else None) or next(
         (text for entry in payload if (text := usable(entry))), None
@@ -1132,8 +1133,8 @@ def test_station_merge_invariants(
         }
     )
     stations = asyncio.run(handle.get_stations())
-    # A blank id (whitespace only) is no id: its row is skipped.
-    usable_ids = [sid for sid in info_ids if sid.strip()]
+    # A blank id (characters at or below U+0020 only) is no id: skipped.
+    usable_ids = [sid for sid in info_ids if not is_blank(sid)]
     assert {s.id for s in stations} == set(usable_ids)
     by_id = {s.id: s for s in stations}
     for sid in usable_ids:
@@ -1298,8 +1299,8 @@ def _maybe_fill_trip_update_entity(
             stu.arrival.time = data.draw(st.integers(0, 2_000_000_000))
         if data.draw(st.booleans()):
             stu.departure.delay = data.draw(st.integers(-3600, 3600))
-    # A blank trip_id (whitespace only) is the absent one, "".
-    trip_id = trip_id if trip_id.strip() else ""
+    # A blank trip_id (characters at or below U+0020 only) is the absent "".
+    trip_id = trip_id if not is_blank(trip_id) else ""
     key = (trip_id, start_date, start_secs)
     descriptor = gtfs_realtime_pb2.TripDescriptor
     by_relationship = {
@@ -1342,7 +1343,7 @@ def _maybe_fill_alert_entity(
         informed_trip = entity.alert.informed_entity.add()
         trip_id = data.draw(st.text(max_size=6))
         informed_trip.trip.trip_id = trip_id
-        if trip_id.strip():  # a blank one is none: the selector names no run
+        if not is_blank(trip_id):  # a blank one is none: it names no run
             trip_ids.add(trip_id)
     if data.draw(st.booleans()):
         entity.alert.cause = data.draw(
@@ -4049,9 +4050,11 @@ def test_gbfs_stations_zone_filter_and_merge_law(data: st.DataObject) -> None:
             _zone_row("station_id"), max_size=6, unique_by=lambda row: row["station_id"]
         )
     )
-    # A blank id (whitespace only, "\x85" included) is no id: skipped.
+    # A blank id (characters at or below U+0020 only) is no id: skipped.
     station_ids = [
-        str(row["station_id"]) for row in info_rows if str(row["station_id"]).strip()
+        str(row["station_id"])
+        for row in info_rows
+        if not is_blank(str(row["station_id"]))
     ]
     covered = data.draw(
         st.lists(st.booleans(), min_size=len(station_ids), max_size=len(station_ids))
@@ -5816,7 +5819,7 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
                         station_names.get(key),
                         *(stop.name for stop in stops),
                     )
-                    if name and name.strip()
+                    if name and not is_blank(name)
                 ),
                 key,
             ),
