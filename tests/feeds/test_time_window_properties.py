@@ -198,67 +198,8 @@ async def _uncapped[T](
     def no_long_reach(*_a: object) -> set[date]:
         return set()
 
-    async def naive_detours(
-        updates: Any,
-        modifications: Sequence[Any],
-        *,
-        rt_stops: Any,
-        stops_by_id: Any,
-        wanted_stops: Any,
-        window: Any,
-    ) -> tuple[list[Any], list[Any]]:
-        # Every named run, rebuilt on its own day: no relevance filter, no
-        # template, no shifting -- and every repetition of a trip a detour
-        # names with no start, all up front: nothing left to rebuild lazily.
-        if not modifications:
-            return [], []
-        removed = (
-            updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
-        )
-        source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
-        concrete = concrete_trip_ids(index, source_ids)
-        plain_starts = index.plain_trip_starts(source_ids)
-        slots = start_slots(index, source_ids)
-        runs = {
-            (trip_id, service_date)
-            for mod in modifications
-            for source_id in mod.trip_ids
-            for trip_id in concrete.get(source_id, ())
-            for service_date in mod.service_dates
-        }
-        no_update = TripUpdateEntry(
-            stop_updates=(), delay_seconds=None, vehicle_id=None
-        )
-        trips: list[Any] = []
-        for instance in index.instance_trip_calls(sorted(runs)):
-            source = instance.source_trip_id
-            applicable = transit_module._applicable(
-                modifications,
-                source,
-                instance.service_date,
-                run_slot(slots, plain_starts, source, instance.start_secs),
-            )
-            run = (source, instance.service_date, instance.start_secs)
-            if not applicable or run in removed:
-                continue  # a removed or replaced run is not rebuilt
-            calls = transit_module._modified_calls(
-                instance, applicable, rt_stops, stops_by_id
-            )
-            if calls == instance.calls:
-                continue
-            if not transit_module._run_reaches(calls, window):
-                # Outside the window it shows no call, but it still stands
-                # in place of its schedule.
-                calls = []
-            trips.append(
-                transit_module._detoured_run(
-                    instance, calls, updates.trips.pop(run, no_update)
-                )
-            )
-        return trips, []
-
     handle._addressed_runs = nothing_up_front  # type: ignore[method-assign]
-    handle._detoured_runs = naive_detours  # type: ignore[method-assign]
+    naive_detoured_runs(handle)
     index._scan_start = generous_look_back  # type: ignore[method-assign]
     index._scan_end = to_the_window_s_end  # type: ignore[method-assign]
     index._long_reach_days = no_long_reach  # type: ignore[method-assign]
@@ -270,9 +211,113 @@ async def _uncapped[T](
         transit_module._horizons = _horizons
         del handle._addressed_runs
         del handle._detoured_runs
+        del handle._detours
         del index._scan_start
         del index._scan_end
         del index._long_reach_days
+
+
+def naive_detoured_runs(handle: TransitFeedHandle) -> None:
+    """Make ``handle`` build every detoured run up front, naively.
+
+    Every run a detour names, rebuilt on its own day: no relevance filter,
+    no reference run, no search by date -- each entity's trips times its
+    dates, walked, every repetition of a trip listed, and each run's
+    entity found by scanning them all for the last naming it. Nothing is
+    left to rebuild as a query goes, so a lazy rebuild must answer the
+    same. The families (what scopes read, see :meth:`_Detours.every_run`)
+    come from the real method, which must then find no detoured run
+    TripUpdates address that this one missed; and a query may rebuild no
+    detoured run this one missed either (each lazily rebuilt run must
+    change nothing), so the lazy path adds nothing to the answer.
+    Undone by deleting ``handle._detoured_runs`` and ``handle._detours``.
+    """
+    index = handle._index
+    original = TransitFeedHandle._detoured_runs.__get__(handle)
+    original_detours = TransitFeedHandle._detours.__get__(handle)
+
+    async def every_run(
+        updates: Any,
+        owners: Any,
+        *,
+        rt_stops: Any,
+        stops_by_id: Any,
+        wanted_stops: Any,
+        window: Any,
+    ) -> tuple[dict[Any, Any], list[Any]]:
+        claims = owners.claims
+        removed = (
+            updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
+        )
+        source_ids = sorted({trip for claim in claims for trip in claim.trip_ids})
+        concrete = concrete_trip_ids(index, source_ids)
+        plain_starts = index.plain_trip_starts(source_ids)
+        slots = start_slots(index, source_ids)
+        runs = {
+            (trip_id, service_date)
+            for claim in claims
+            for source_id in claim.trip_ids
+            for trip_id in concrete.get(source_id, ())
+            for service_date in claim.dates
+        }
+        no_update = TripUpdateEntry(
+            stop_updates=(), delay_seconds=None, vehicle_id=None
+        )
+        built: dict[Any, Any] = {}
+        for instance in index.instance_trip_calls(sorted(runs)):
+            source = instance.source_trip_id
+            day = instance.service_date
+            slot = run_slot(slots, plain_starts, source, instance.start_secs)
+            owner = None
+            for claim in claims:
+                if source in claim.trip_ids and day in claim.days and claim.names(slot):
+                    owner = claim
+            run = (source, day, instance.start_secs)
+            if owner is None or run in removed:
+                continue  # a removed or replaced run is not rebuilt
+            calls = transit_module._modified_calls(
+                instance, owner.modifications, rt_stops, stops_by_id
+            )
+            if calls == instance.calls:
+                continue
+            if not transit_module._run_reaches(calls, window):
+                # Outside the window it shows no call, but it still stands
+                # in place of its schedule.
+                calls = []
+            built[run] = transit_module._detoured_run(
+                instance, calls, updates.trips.pop(run, no_update)
+            )
+        found, families = await original(
+            updates,
+            owners,
+            rt_stops=rt_stops,
+            stops_by_id=stops_by_id,
+            wanted_stops=wanted_stops,
+            window=window,
+        )
+        missed = {key for key, trip in found.items() if trip is not None}
+        assert not missed, missed
+        return built, families
+
+    async def detours(*args: Any, **kwargs: Any) -> Any:
+        found = await original_detours(*args, **kwargs)
+        lazy_build = found._build
+
+        async def build(todo: Any) -> None:
+            before = set(found.built)
+            await lazy_build(todo)
+            missed = {
+                key
+                for key in found.built.keys() - before
+                if found.built[key] is not None
+            }
+            assert not missed, missed
+
+        found._build = build
+        return found
+
+    handle._detoured_runs = every_run  # type: ignore[method-assign]
+    handle._detours = detours  # type: ignore[method-assign]
 
 
 def _trip_ids(index: StaticIndex) -> list[str]:

@@ -30,13 +30,11 @@ from aiomobilitydatabase.feeds.models import (
     TripQuery,
     UpcomingTrip,
 )
-from aiomobilitydatabase.feeds.rt import TripUpdateEntry
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
-from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
-from tests.feeds.test_time_window_properties import _run
+from tests.feeds.test_time_window_properties import _run, naive_detoured_runs
 
 _DAY = date(2026, 7, 30)
 _MIDNIGHT = datetime(2026, 7, 30, tzinfo=UTC)
@@ -307,65 +305,10 @@ def _up_front(handle: TransitFeedHandle) -> None:
 
     Each named run rebuilt on its own day -- every repetition of a trip a
     detour names with no start among them -- and nothing left to rebuild
-    as a query goes: the answer a lazy rebuild must give.
+    as a query goes: the answer a lazy rebuild must give (see
+    :func:`naive_detoured_runs`).
     """
-    index = handle._index
-
-    async def every_run(
-        updates: Any,
-        modifications: Sequence[Any],
-        *,
-        rt_stops: Any,
-        stops_by_id: Any,
-        wanted_stops: Any,
-        window: Any,
-    ) -> tuple[list[Any], list[Any]]:
-        if not modifications:
-            return [], []
-        removed = (
-            updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
-        )
-        source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
-        concrete = concrete_trip_ids(index, source_ids)
-        plain_starts = index.plain_trip_starts(source_ids)
-        slots = start_slots(index, source_ids)
-        runs = {
-            (trip_id, service_date)
-            for mod in modifications
-            for source_id in mod.trip_ids
-            for trip_id in concrete.get(source_id, ())
-            for service_date in mod.service_dates
-        }
-        no_update = TripUpdateEntry(
-            stop_updates=(), delay_seconds=None, vehicle_id=None
-        )
-        trips: list[Any] = []
-        for instance in index.instance_trip_calls(sorted(runs)):
-            source = instance.source_trip_id
-            applicable = transit_module._applicable(
-                modifications,
-                source,
-                instance.service_date,
-                run_slot(slots, plain_starts, source, instance.start_secs),
-            )
-            run = (source, instance.service_date, instance.start_secs)
-            if not applicable or run in removed:
-                continue
-            calls = transit_module._modified_calls(
-                instance, applicable, rt_stops, stops_by_id
-            )
-            if calls == instance.calls:
-                continue
-            if not transit_module._run_reaches(calls, window):
-                calls = []
-            trips.append(
-                transit_module._detoured_run(
-                    instance, calls, updates.trips.pop(run, no_update)
-                )
-            )
-        return trips, []
-
-    handle._detoured_runs = every_run  # type: ignore[method-assign]
+    naive_detoured_runs(handle)
 
 
 def _arrival(row: StopArrival) -> tuple[object, ...]:
@@ -642,11 +585,13 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
     } == {}
 
 
-def test_a_run_another_detour_undoes_keeps_its_schedule() -> None:
-    """One entity delays every repetition a minute from S1 on; another,
-    naming the 08:30 run by start, takes the minute back. That run is not
-    detoured -- its schedule stands, read as ever -- though every run
-    around it is, and their schedule is left unread.
+def test_a_run_two_detours_select_takes_only_the_later_one_s() -> None:
+    """One entity delays every repetition a minute from S1 on; a later
+    one, naming the 08:30 run by start, moves it a minute early. A trip
+    "MUST NOT" be assigned to two on one date; where a feed does, the run
+    takes the later's detour alone -- a minute early, not the two summed
+    -- as the later of two TripUpdates for a run wins. Every run around
+    it takes the first's, their schedule left unread.
     """
     files = _feed(
         stops=_STOPS,
@@ -685,11 +630,13 @@ def test_a_run_another_detour_undoes_keeps_its_schedule() -> None:
 
     async def body(handle: TransitFeedHandle) -> None:
         lazy = await board(handle)
-        undone = [row for row in lazy if row[0] == "F#30600"]
-        assert [(row[4], row[6]) for row in undone] == [
-            (_MIDNIGHT + timedelta(hours=8, minutes=50), False)
+        named = [row for row in lazy if row[0] == "F#30600"]
+        assert [(row[4], row[6]) for row in named] == [
+            (_MIDNIGHT + timedelta(hours=8, minutes=49), True)
         ]
-        assert sum(row[6] for row in lazy) == 5  # the rest, a minute late
+        late = [row for row in lazy if row[0] != "F#30600"]
+        assert all(row[4].minute % 10 == 1 and row[6] for row in late), late
+        assert len(late) == 5
         _up_front(handle)
         assert await board(handle) == lazy
 
@@ -1634,5 +1581,161 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
         assert "S1" not in {row.stop_id for row in rows}
         assert {row.trip_id for row in rows} == {"F#28800", "F#29400", "F#30000", "P"}
         assert _CountedStarts.reads < 200  # a walk per trip reads 2,001,000
+
+    _run(index, body, message)
+
+
+class _CountedTrips(frozenset[str]):
+    """An entity's trips, counting each question asked of them."""
+
+    asked = 0
+
+    def __contains__(self, trip_id: object) -> bool:
+        _CountedTrips.asked += 1
+        return super().__contains__(trip_id)
+
+
+def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2,000 entities detour other trips on the day F's runs are read, and
+    one detours F, whose every run a TripUpdate names by a start inside its
+    headway slot: each run finds its entity among those naming F, not by
+    asking all 2,001 whether they name it.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,24:00:00,60,0\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for n in range(1440):
+        update = message.entity.add(id=f"tu{n}").trip_update
+        update.trip.trip_id = "F"
+        update.trip.start_date = "20260730"
+        update.trip.start_time = _clock(n * 60 + 30)
+        update.stop_time_update.add(stop_sequence=3).departure.delay = 0
+    for n in range(2001):
+        selection = message.entity.add(id=f"mod{n}").trip_modifications
+        selection.selected_trips.add().trip_ids.append("F" if n == 2000 else f"X{n}")
+        selection.service_dates.append("20260730")
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.stop_sequence = 2
+    parse = transit_module.trip_modifications_from_message
+
+    def counted(found: Any) -> list[Any]:
+        return [
+            dataclasses.replace(entity, trip_ids=_CountedTrips(entity.trip_ids))
+            for entity in parse(found)
+        ]
+
+    monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
+    _CountedTrips.asked = 0
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0", "S1", "S2"], limit=None)],
+            start=_MIDNIGHT + timedelta(hours=8),
+            end=_MIDNIGHT + timedelta(hours=9),
+        )
+        assert "S1" not in {row.stop_id for row in rows}
+        assert len({row.trip_id for row in rows}) > 60
+        assert _CountedTrips.asked < 1000  # every entity per run: 2,880,000
+
+    _run(_build_index_from_files(files), body, message)
+
+
+# -- work bounded by the window, not by the message's dates -------------------
+
+
+def test_a_detour_of_many_trips_on_many_days_rebuilds_only_what_a_window_shows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity naming forty plain trips and a repeating one on 400 days:
+    a board over one hour rebuilds the runs that hour can show (and one
+    run per trip to learn what the detour does to it), and asks the
+    schedule about no other day -- never every trip on every day.
+    """
+    trips = [f"T{n}" for n in range(40)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n"
+        + "".join(f"R,S,{trip},Plain\n" for trip in trips),
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n"
+        + "".join(
+            f"{trip},{_clock(at)},{_clock(at)},S{k},{k + 1}\n"
+            for n, trip in enumerate(trips)
+            for k, at in enumerate((n * 60, n * 60 + 600, n * 60 + 1200))
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260101,20271231\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,24:00:00,600,1\n",
+    )
+    index = _build_index_from_files(files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(["F", *trips])
+    first = date(2026, 3, 1)
+    selection.service_dates.extend(
+        (first + timedelta(days=n)).strftime("%Y%m%d") for n in range(400)
+    )
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    modification.propagated_modification_delay = 60
+    rebuilds: list[str] = []
+    asked: list[tuple[str, date]] = []
+    original = transit_module._modified_calls
+    calls_of = index.instance_trip_calls
+    days_of = index.run_days
+
+    def counting(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        rebuilds.append(instance.trip_id)
+        return original(instance, *args, **kwargs)
+
+    def instance_calls(instances: Any) -> Any:
+        instances = list(instances)
+        asked.extend(instances)
+        return calls_of(instances)
+
+    def run_days(instances: Any) -> Any:
+        instances = list(instances)
+        asked.extend(instances)
+        return days_of(instances)
+
+    monkeypatch.setattr(index, "instance_trip_calls", instance_calls)
+    monkeypatch.setattr(index, "run_days", run_days)
+    start = datetime(2026, 7, 30, 0, 30, tzinfo=UTC)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        monkeypatch.setattr(transit_module, "_modified_calls", counting)
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S2"], limit=None)],
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+        # S1 replaced on every run, S2 a minute late on each: F every ten
+        # minutes, and each plain trip once.
+        assert rows
+        assert all(row.realtime for row in rows)
+        # The window's days, and the one before and after where the feed's
+        # day could start.
+        days = {day for _trip, day in asked}
+        assert days <= {date(2026, 7, 28) + timedelta(days=n) for n in range(4)}, (
+            sorted(days)[:5],
+            len(days),
+        )
+        assert len(rebuilds) < 200, len(rebuilds)
 
     _run(index, body, message)
