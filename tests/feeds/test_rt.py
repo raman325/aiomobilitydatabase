@@ -57,6 +57,7 @@ from aiomobilitydatabase.feeds.rt import (
 )
 from aiomobilitydatabase.feeds.static_index import TripCall
 
+from tests.feeds._blank import as_read
 from tests.feeds.fixtures import (
     ALERTS,
     ALERTS_TRIP_SCOPED,
@@ -2021,8 +2022,8 @@ def test_translated_text_is_the_text_its_octets_spell_or_none(raw: bytes) -> Non
         expected: str | None = raw.decode("utf-8")
     except UnicodeDecodeError:
         expected = None
-    if expected is not None and all(ord(char) <= 0x20 for char in expected):
-        expected = None
+    if expected is not None:
+        expected = as_read(expected)  # trimmed, and None when blank
     message = _message_with_text(raw)
     assert stops_from_message(message)["S1"].name == expected
     [alert] = alerts_from_message(message)

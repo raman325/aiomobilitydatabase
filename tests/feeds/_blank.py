@@ -13,3 +13,8 @@ def is_blank(text: str) -> bool:
 def trim(text: str) -> str:
     """``text`` without the characters at or below U+0020 around it."""
     return text.strip(_AT_OR_BELOW_SPACE)
+
+
+def as_read(text: str) -> str | None:
+    """``text`` as every feed reads a value: trimmed, and None when blank."""
+    return None if is_blank(text) else trim(text)

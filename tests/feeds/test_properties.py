@@ -94,7 +94,7 @@ from aiomobilitydatabase.feeds.transit import (
     group_stations,
 )
 
-from tests.feeds._blank import is_blank, trim
+from tests.feeds._blank import as_read, trim
 from tests.feeds.fixtures import (
     _FILES,
     GTFS_FEED,
@@ -885,7 +885,7 @@ def test_localized_prefers_en_else_first(
 
     def usable(entry: dict) -> str | None:
         text = entry.get("text")
-        return text if isinstance(text, str) and not is_blank(text) else None
+        return as_read(text) if isinstance(text, str) else None
 
     expected = (usable(en_entry) if include_en else None) or next(
         (text for entry in payload if (text := usable(entry))), None
@@ -1073,18 +1073,29 @@ def test_create_picks_the_same_version_whatever_the_catalog_order(
     assert resolve(shuffled) == resolve(versions) == resolve(versions[::-1])
 
 
-@given(
-    info_ids=st.lists(st.text(min_size=1, max_size=6), max_size=5, unique=True),
-    status_ids=st.lists(st.text(min_size=1, max_size=6), max_size=5, unique=True),
-    data=st.data(),
+# Text at the edge of the blank rule, drawn often so every run meets it:
+# characters at or below U+0020 alone are blank (U+001B among them); other
+# Unicode whitespace is the value's; a padded id reads trimmed.
+_EDGE_TEXT = ["\x1b", " \t", "\x00", "\u3000", "\xa0", " S1"]
+
+
+# Station ids distinct as read (trimmed): two rows naming one station are a
+# different property's concern.
+_STATION_IDS = st.lists(
+    st.text(min_size=1, max_size=6) | st.sampled_from(_EDGE_TEXT),
+    max_size=5,
+    unique_by=trim,
 )
+
+
+@given(info_ids=_STATION_IDS, status_ids=_STATION_IDS, data=st.data())
 @settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_station_merge_invariants(
     info_ids: list[str], status_ids: list[str], data: st.DataObject
 ) -> None:
-    """Merged stations: ids come only from information (a blank one is no
-    id); never raises; every shared id carries EXACTLY the drawn status-row
-    values -- including the
+    """Merged stations: ids come only from information, read trimmed (a
+    blank one is no id); never raises; every shared id carries EXACTLY the
+    drawn status-row values -- including the
     2.x ``num_bikes_available`` vs 3.x ``num_vehicles_available`` fallback
     (a present-but-null num_bikes_available key must NOT fall through).
     """
@@ -1122,7 +1133,7 @@ def test_station_merge_invariants(
             if bikes_keys == "vehicles"
             else None
         )
-        expected_status[sid] = (
+        expected_status[as_read(sid) or ""] = (
             expected_bikes,
             None if renting is None else bool(renting),
         )
@@ -1133,8 +1144,8 @@ def test_station_merge_invariants(
         }
     )
     stations = asyncio.run(handle.get_stations())
-    # A blank id (characters at or below U+0020 only) is no id: skipped.
-    usable_ids = [sid for sid in info_ids if not is_blank(sid)]
+    # An id is read trimmed; a blank one is no id: skipped.
+    usable_ids = [read for sid in info_ids if (read := as_read(sid)) is not None]
     assert {s.id for s in stations} == set(usable_ids)
     by_id = {s.id: s for s in stations}
     for sid in usable_ids:
@@ -1147,12 +1158,6 @@ def test_station_merge_invariants(
             # No status row at all: everything status-derived is unknown.
             assert station.bikes_available is None
             assert station.is_renting is None
-
-
-# Text at the edge of the blank rule, drawn often so every run meets it:
-# characters at or below U+0020 alone are blank (U+001B among them); other
-# Unicode whitespace is the value's.
-_EDGE_TEXT = ["\x1b", " \t", "\x00", "\u3000", "\xa0", " S1"]
 
 
 def _maybe_fill_vehicle_entity(
@@ -1227,12 +1232,10 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        # A blank id or plate (characters at or below U+0020 only) is none.
-        "stop_id": stop_id if stop_id and not is_blank(stop_id) else None,
+        # An id or plate is read trimmed, and a blank one is none.
+        "stop_id": None if stop_id is None else as_read(stop_id),
         "current_stop_sequence": stop_sequence,
-        "license_plate": (
-            license_plate if license_plate and not is_blank(license_plate) else None
-        ),
+        "license_plate": None if license_plate is None else as_read(license_plate),
     }
 
 
@@ -1309,8 +1312,8 @@ def _maybe_fill_trip_update_entity(
             stu.arrival.time = data.draw(st.integers(0, 2_000_000_000))
         if data.draw(st.booleans()):
             stu.departure.delay = data.draw(st.integers(-3600, 3600))
-    # A blank trip_id (characters at or below U+0020 only) is the absent "".
-    trip_id = trip_id if not is_blank(trip_id) else ""
+    # A trip_id is read trimmed; a blank one is the absent "".
+    trip_id = as_read(trip_id) or ""
     key = (trip_id, start_date, start_secs)
     descriptor = gtfs_realtime_pb2.TripDescriptor
     by_relationship = {
@@ -1353,8 +1356,8 @@ def _maybe_fill_alert_entity(
         informed_trip = entity.alert.informed_entity.add()
         trip_id = data.draw(st.text(max_size=6))
         informed_trip.trip.trip_id = trip_id
-        if not is_blank(trip_id):  # a blank one is none: it names no run
-            trip_ids.add(trip_id)
+        if (read := as_read(trip_id)) is not None:  # a blank one names no run
+            trip_ids.add(read)
     if data.draw(st.booleans()):
         entity.alert.cause = data.draw(
             st.sampled_from(list(gtfs_realtime_pb2.Alert.Cause.values()))
@@ -3973,7 +3976,7 @@ def _gbfs_id_text(max_size: int) -> st.SearchStrategy[str]:
     filtered so no draw is rejected.
     """
     return st.text(min_size=1, max_size=max_size).map(
-        lambda value: "id" if value in _STRINGIFIED else value
+        lambda value: "id" if trim(value) in _STRINGIFIED else value  # as read
     )
 
 
@@ -4057,14 +4060,14 @@ def test_gbfs_stations_zone_filter_and_merge_law(data: st.DataObject) -> None:
     """
     info_rows = data.draw(
         st.lists(
-            _zone_row("station_id"), max_size=6, unique_by=lambda row: row["station_id"]
+            _zone_row("station_id"),
+            max_size=6,
+            unique_by=lambda row: trim(str(row["station_id"])),  # distinct as read
         )
     )
-    # A blank id (characters at or below U+0020 only) is no id: skipped.
+    # An id is read trimmed; a blank one is no id: skipped.
     station_ids = [
-        str(row["station_id"])
-        for row in info_rows
-        if not is_blank(str(row["station_id"]))
+        read for row in info_rows if (read := as_read(str(row["station_id"])))
     ]
     covered = data.draw(
         st.lists(st.booleans(), min_size=len(station_ids), max_size=len(station_ids))
@@ -4182,7 +4185,7 @@ def test_great_circle_along_a_meridian_equals_arc_length(
 @given(
     entries=st.lists(
         st.tuples(
-            st.sampled_from(["", " \x1b", "Bonjour", "Hello", "Hallo", "\u3000"]),
+            st.sampled_from(["", " \x1b", "Bonjour", " Hello\t", "Hallo", "\u3000"]),
             st.sampled_from(
                 ["de", "fr", "en", "EN", "en-US", "en_GB", " en\t", "eng", "", " "]
             ),
@@ -4207,7 +4210,9 @@ def test_first_translation_follows_the_spec_order(
         entry.text = text
         entry.language = language
     usable = [
-        (text, trim(language)) for text, language in entries if not is_blank(text)
+        (read, trim(language))
+        for text, language in entries
+        if (read := as_read(text)) is not None
     ]
     english = [
         t
@@ -5834,12 +5839,12 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
         key: (
             next(
                 (
-                    name
+                    read  # a name is read trimmed; a blank one is none
                     for name in (
                         station_names.get(key),
                         *(stop.name for stop in stops),
                     )
-                    if name and not is_blank(name)
+                    if name and (read := as_read(name))
                 ),
                 key,
             ),
@@ -6139,7 +6144,7 @@ _USABLE_FEED: st.SearchStrategy[object] = st.fixed_dictionaries(
             ]
         ),
         "url": st.sampled_from(
-            ["https://e.com/a", "https://e.com/b", "https://e.com/c"]
+            ["https://e.com/a", "https://e.com/b", " https://e.com/c\t"]
         ),
     }
 )
@@ -6207,16 +6212,16 @@ def _draw_language_blocks(data: st.DataObject) -> dict[str, object]:
 
 
 def _usable(feeds: list[object]) -> dict[str, str]:
-    """A feeds list's name -> url table: both text, neither blank; the
-    last listing of a name wins."""
+    """A feeds list's name -> url table: both text, read trimmed, neither
+    blank; the last listing of a name wins."""
     return {
-        feed["name"]: feed["url"]
+        name: url
         for feed in feeds
         if isinstance(feed, dict)
         and isinstance(feed.get("name"), str)
-        and not is_blank(feed["name"])
+        and (name := as_read(feed["name"])) is not None
         and isinstance(feed.get("url"), str)
-        and not is_blank(feed["url"])
+        and (url := as_read(feed["url"])) is not None
     }
 
 

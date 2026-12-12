@@ -13,6 +13,7 @@ from google.transit import gtfs_realtime_pb2
 
 from aiomobilitydatabase.feeds.rt import (
     alerts_from_message,
+    stops_from_message,
     trip_modifications_from_message,
     trip_update_records,
     vehicles_from_message,
@@ -174,6 +175,65 @@ def test_an_id_of_other_unicode_whitespace_is_an_id() -> None:
     assert record.trip_id == "\u3000"
     [read] = record.entry.stop_updates
     assert read.stop_id == "\u3000"
+
+
+@pytest.mark.parametrize("pad", _PADS)
+def test_an_id_reads_the_same_with_spaces_around_it(pad: str) -> None:
+    """A realtime id is read trimmed, as a static cell is, so " T1" names
+    the static trip "T1": in a TripUpdate, a vehicle, an alert's informed
+    entity (and the alert's own entity id) and a realtime stop."""
+    message = _message()
+    update = message.entity.add(id="u").trip_update
+    update.trip.trip_id = f"{pad}T1{pad}"
+    update.trip.route_id = f"{pad}R1"
+    update.vehicle.id = f"V1{pad}"
+    stu = update.stop_time_update.add(stop_id=f"{pad}S1{pad}")
+    stu.stop_time_properties.assigned_stop_id = f"{pad}S2"
+    vehicle = message.entity.add(id="v").vehicle
+    vehicle.trip.trip_id = f"{pad}T1{pad}"
+    vehicle.stop_id = f"{pad}S1"
+    vehicle.vehicle.id = f"{pad}V1"
+    vehicle.vehicle.license_plate = f"{pad}AB 12{pad}"
+    informed = message.entity.add(id=f"{pad}A1").alert.informed_entity.add()
+    informed.route_id = f"{pad}R1{pad}"
+    informed.stop_id = f"S1{pad}"
+    message.entity.add(id="s").stop.stop_id = f"{pad}S9{pad}"
+
+    [record] = trip_update_records(message)
+    assert (record.trip_id, record.route_id, record.entry.vehicle_id) == (
+        "T1",
+        "R1",
+        "V1",
+    )
+    [read] = record.entry.stop_updates
+    assert (read.stop_id, read.assigned_stop_id) == ("S1", "S2")
+    [found] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={"T1": "R1"}
+    )
+    assert (found.trip_id, found.route_id, found.stop_id) == ("T1", "R1", "S1")
+    assert (found.vehicle_id, found.license_plate) == ("V1", "AB 12")
+    [alert] = alerts_from_message(message)
+    assert alert.id == "A1"
+    [selector] = alert.informed_entities
+    assert (selector.route_id, selector.stop_id) == ("R1", "S1")
+    [(stop_id, stop)] = stops_from_message(message).items()
+    assert stop_id == stop.id == "S9"
+
+
+def test_realtime_text_loses_only_the_spaces_around_it() -> None:
+    """Free text keeps the spacing inside it and loses the spaces around
+    it, as a static cell does; an image's URL and media type are one token
+    each."""
+    message = _message()
+    alert = message.entity.add(id="a").alert
+    alert.header_text.translation.add(text=" Detour  ahead\n", language="en")
+    alert.image.localized_image.add(
+        url=" https://e.com/i.png\t", media_type="\x01image/png ", language="en"
+    )
+    [read] = alerts_from_message(message)
+    assert read.header == "Detour  ahead"
+    [image] = read.images
+    assert (image.url, image.media_type) == ("https://e.com/i.png", "image/png")
 
 
 def test_blank_modification_ids_are_absent() -> None:
