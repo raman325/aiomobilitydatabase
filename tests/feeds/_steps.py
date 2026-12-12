@@ -25,9 +25,10 @@ _LIBRARY = str(Path(aiomobilitydatabase.__file__).parent) + os.sep
 class OverBudgetError(BaseException):
     """A call took more steps than its budget allows.
 
-    Raised in the library's own code at the step past the budget, and at
-    every step after, so no ``except Exception`` there stops it: work that
-    would run for hours fails at once instead.
+    Raised once, in the library's own code at the step past the budget, so
+    no ``except Exception`` there stops it: work that would run for hours
+    fails at once instead. Counting stops with it, so the library's cleanup
+    on the way out runs unmetered.
     """
 
 
@@ -46,8 +47,9 @@ def steps_taken[T](call: Callable[[], T], budget: int) -> tuple[T, int]:
     def step(code: types.CodeType, *_where: int) -> object:  # pragma: no cover
         if not code.co_filename.startswith(_LIBRARY):
             return monitoring.DISABLE
-        taken = next(counter)
-        if taken > budget:
+        # Only one step, in whichever thread, is the one past the budget.
+        if next(counter) == budget + 1:
+            monitoring.set_events(tool, 0)
             raise OverBudgetError(f"past {budget} steps")
         return None
 
@@ -59,5 +61,9 @@ def steps_taken[T](call: Callable[[], T], budget: int) -> tuple[T, int]:
         monitoring.set_events(tool, events)
         result = call()
     finally:
+        # Before 3.14, freeing an id leaves its events and callbacks live.
+        monitoring.set_events(tool, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.register_callback(tool, monitoring.events.JUMP, None)
         monitoring.free_tool_id(tool)
     return result, next(counter) - 1
