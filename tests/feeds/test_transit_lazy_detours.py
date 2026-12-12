@@ -485,25 +485,27 @@ def _drawn(
     return seen
 
 
-# The least number of the 150 examples each kind must reach: well under
-# the least any of a dozen seeds reached, so none falls short by luck.
-_COVERAGE = {
-    "regime 2026": 3,
-    "regime year 9999": 3,
-    "regime year 1": 3,
-    "update cancel": 5,
-    "update delete": 5,
-    "update replace": 5,
-    "update delay": 5,
-    "window on the grid": 15,
-    "window at a slice edge": 10,
-    "listed starts": 20,
-    "update on a detoured day's run": 4,
-    "realtime rows shown": 10,
-    "prediction for a lazily detoured exact run": 10,
-    "window edged on a named run's call": 10,
-    "window edged on a named run's call, before its dwell ends": 5,
-}
+# Every kind the 150 examples must reach at least once. A random run's
+# counts vary widely (one fell to 3 where a dozen seeds gave 20 or more),
+# so a higher floor would fail by luck; missing a kind outright means the
+# generator lost it.
+_COVERAGE = (
+    "regime 2026",
+    "regime year 9999",
+    "regime year 1",
+    "update cancel",
+    "update delete",
+    "update replace",
+    "update delay",
+    "window on the grid",
+    "window at a slice edge",
+    "listed starts",
+    "update on a detoured day's run",
+    "realtime rows shown",
+    "prediction for a lazily detoured exact run",
+    "window edged on a named run's call",
+    "window edged on a named run's call, before its dwell ends",
+)
 # One more entity, naming one of F's first runs by its start (the last,
 # so the run is its): it adds POPUP, timed from S0 (from its own call, or
 # the next one's reference stop), in place of that call or before it --
@@ -631,9 +633,7 @@ def test_a_lazy_detour_answers_as_one_built_up_front() -> None:
         seen.update(set(drawn))
 
     check()
-    assert {
-        name: seen[name] for name in _COVERAGE if seen[name] < _COVERAGE[name]
-    } == {}
+    assert [name for name in _COVERAGE if not seen[name]] == []
 
 
 def test_a_run_two_detours_select_takes_only_the_later_one_s() -> None:
