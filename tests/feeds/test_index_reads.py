@@ -94,21 +94,24 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
 
 # Services and their days, against the ends of datetime too: weekdays of
 # June 2026 less a removal, plus an addition; a date both added and removed
-# (removal wins); additions alone; and the first and last days there are.
+# (removal wins); additions alone; the first and last days there are; a
+# calendar row with no dates, and additions on the first and last days.
+_SERVICES = ("W", "X", "N", "E", "L", "U", "A")
 _SERVICE_DAYS = _feed(
     trips="route_id,service_id,trip_id,trip_headsign\n"
-    + "".join(f"R,{service},{service}T,X\n" for service in ("W", "X", "N", "E", "L")),
+    + "".join(f"R,{service},{service}T,X\n" for service in _SERVICES),
     stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
     + "".join(
         f"{service}T,08:00:00,08:00:00,S0,1\n{service}T,08:10:00,08:10:00,S1,2\n"
-        for service in ("W", "X", "N", "E", "L")
+        for service in _SERVICES
     ),
     calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
     "sunday,start_date,end_date\nW,1,1,1,1,1,0,0,20260601,20260630\n"
     "N,0,0,0,0,0,0,0,20260601,20260630\nE,1,1,1,1,1,1,1,00010101,00010105\n"
-    "L,1,1,1,1,1,1,1,99991227,99991231\n",
+    "L,1,1,1,1,1,1,1,99991227,99991231\nU,1,1,1,1,1,1,1,,\n",
     calendar_dates="service_id,date,exception_type\nW,20260603,2\nW,20260606,1\n"
-    "W,20260610,1\nW,20260610,2\nX,20260615,1\nX,20260620,1\nN,20260620,1\n",
+    "W,20260610,1\nW,20260610,2\nX,20260615,1\nX,20260620,1\nN,20260620,1\n"
+    "U,20260612,1\nA,00010101,1\nA,00010103,1\nA,99991229,1\nA,99991231,1\n",
 )
 _SERVICE_PROBES = [
     *(date(1, 1, 1) + timedelta(days=n) for n in range(6)),
@@ -138,7 +141,7 @@ def test_a_service_s_every_day_is_read_alone_and_from_each_on(
     trip exists (:meth:`StaticIndex.run_days`)."""
     index = service_days
     every = index.run_day_index(_SERVICE_PROBES)
-    for service in ("W", "X", "N", "E", "L", "none"):
+    for service in (*_SERVICES, "none"):
         running = [
             n
             for n, day in enumerate(_SERVICE_PROBES)
@@ -172,7 +175,7 @@ def test_a_service_s_first_day_is_the_first_it_runs_on(
     day whose start can't be dated -- past an end of datetime, in one
     zone or the other. From any of them on, the same of those left."""
     index = service_days
-    service = data.draw(st.sampled_from(["W", "X", "N", "E", "L", "none"]))
+    service = data.draw(st.sampled_from([*_SERVICES, "none"]))
     days = sorted(data.draw(st.sets(st.sampled_from(_SERVICE_PROBES), max_size=40)))
     start = data.draw(st.integers(0, len(days)))
     expected = next(
