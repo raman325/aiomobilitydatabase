@@ -1280,6 +1280,199 @@ def test_a_detour_leaving_a_run_no_time_hides_it_and_shows_nothing(
     _run(_build_index_from_files(files), body, message)
 
 
+# Many plain trips, Q0.. each S0 every four minutes of the day from
+# midnight, then S1 ten minutes on: each calling at its own stop_sequence
+# there, so no two call alike. One entity names them all, with one
+# modification each, sending S1's call by POPUP.
+_SHAPES = 360
+_SHAPES_FILES = _feed(
+    stops=_STOPS,
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,S,Q{n},Plain\n" for n in range(_SHAPES)),
+    stop_times=_HEADER
+    + "".join(
+        f"Q{n},{_clock(240 * n)},{_clock(240 * n)},S0,1\n"
+        f"Q{n},{_clock(240 * n + 600)},{_clock(240 * n + 600)},S1,{n + 2}\n"
+        for n in range(_SHAPES)
+    ),
+    calendar=_CALENDAR,
+)
+
+
+def _shapes_message() -> gtfs_realtime_pb2.FeedMessage:
+    """The entity naming every trip of _SHAPES_FILES on _DAY."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(f"Q{n}" for n in range(_SHAPES))
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for n in range(_SHAPES):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = n + 2
+        modification.end_stop_selector.stop_sequence = n + 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = "POPUP"
+        replacement.travel_time_to_stop = 300
+    return message
+
+
+def test_a_one_row_board_reads_the_moves_only_of_trips_it_can_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity names 360 trips, no two calling alike, with 360
+    modifications. A board of S0's next departure from 07:00, to 09:00 or
+    open-ended, reads how the detour moves the times only of the trips
+    whose runs can call by then -- each bounded first by how far any of
+    the entity's modifications moves a time -- not every trip times
+    every modification; and answers as with every run built up front.
+    """
+    index = _build_index_from_files(_SHAPES_FILES)
+    message = _shapes_message()
+    seven = _MIDNIGHT + timedelta(hours=7)
+    read: list[str] = []
+    original_moves = transit_module._moves
+
+    def moves(instance: Any, *args: Any) -> Any:
+        read.append(instance.trip_id)
+        return original_moves(instance, *args)
+
+    monkeypatch.setattr(transit_module, "_moves", moves)
+
+    async def answers(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        [bounded] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        [open_ended] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=1)], start=seven
+        )
+        return [[_arrival(row) for row in board] for board in [bounded, open_ended]]
+
+    found: list[list[list[tuple[object, ...]]]] = []
+
+    async def lazily(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    # About 1,200,000 steps (2,300,000 with twice the trips and
+    # modifications); the moves of every trip read up front, 6,000,000
+    # (22,000,000).
+    steps_taken(lambda: _run(index, lazily, message), budget=2_000_000)
+    assert [len(board) for board in found[0]] == [1, 1]
+    # For each board, those of the trips calling from about 05:00 to 09:00,
+    # and the open-ended one's latest few: 104 of the 720 read up front.
+    assert len(read) < 2 * _SHAPES // 4, len(read)
+    _run(_build_index_from_files(_SHAPES_FILES), up_front, message)
+
+
+def test_a_rebuild_resolves_each_selector_at_once() -> None:
+    """L calls 600 times, every six seconds from 08:00; one entity sends
+    it by 600 modifications, each naming a stop_sequence L never has. Its
+    rebuild resolves each selector by looking it up among L's calls, read
+    once -- not by reading them all again, 600 times 600.
+    """
+    calls = 600
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,L,Long\n",
+        stop_times=_HEADER
+        + "".join(
+            f"L,{_clock(8 * 3600 + 6 * n)},{_clock(8 * 3600 + 6 * n)},"
+            f"S{n % 4},{n + 1}\n"
+            for n in range(calls)
+        ),
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("L")
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for n in range(calls):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = calls + n + 1
+        modification.propagated_modification_delay = 60
+    seven = _MIDNIGHT + timedelta(hours=7)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=1)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        return [_arrival(row) for row in board]
+
+    async def lazily(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    # About 260,000 steps; each selector resolved by reading every call,
+    # 1,600,000.
+    steps_taken(
+        lambda: _run(_build_index_from_files(files), lazily, message),
+        budget=600_000,
+    )
+    assert [row[0] for row in found[0]] == ["L"]
+    _run(_build_index_from_files(files), up_front, message)
+
+
+@pytest.mark.parametrize("by", ["stop_sequence", "stop_id"])
+def test_a_detour_moves_a_run_where_a_board_finds_it(by: str) -> None:
+    """A detour holds P three hours from S0 on, its start naming S0 by
+    stop_sequence or by stop_id alone: S1's board from 11:00 finds P at
+    11:10, where the detour moves it -- each selector bounds how far it
+    can, as with every run built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    modification = selection.modifications.add()
+    if by == "stop_id":
+        modification.start_stop_selector.stop_id = "S0"
+    else:
+        modification.start_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 3 * 3600
+    eleven = _MIDNIGHT + timedelta(hours=11)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=None)],
+            start=eleven,
+            end=eleven + timedelta(minutes=30),
+        )
+        return [_arrival(row) for row in board]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    _run(_build_index_from_files(files), body, message)
+    [(trip, stop, *_rest)] = found[0]
+    assert (trip, stop) == ("P", "S1")
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no
