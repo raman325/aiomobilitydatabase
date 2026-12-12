@@ -88,7 +88,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (timezone-less) or unrepresentable `start`/`end`, a window opening where
   service days can't be dated (`start - grace` before 0001-01-03 00:00
   UTC, or `start` at or after 9999-12-01 00:00 UTC), and a negative
-  `grace`.
+  `grace`. No row of any kind -- scheduled, detoured or realtime-only --
+  is shown after 9999-12-01 00:00 UTC (one at that instant is): an `end`
+  past it reads up to it, as an open-ended query does.
   `end` bounds scheduled times (a realtime-only trip's `scheduled_time`,
   or its predicted time where it gives none); a delayed trip predicted
   past it still shows.
