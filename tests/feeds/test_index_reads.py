@@ -161,15 +161,18 @@ def test_a_service_s_first_day_is_the_first_it_runs_on(
     first a run of its trip exists on (:meth:`StaticIndex.run_days`):
     its calendar's weekdays in range, additions, removals winning, and
     no day whose start can't be dated -- past an end of datetime, in one
-    zone or the other."""
+    zone or the other. From any of them on, the same of those left."""
     index = service_days
     service = data.draw(st.sampled_from(["W", "X", "N", "E", "L", "none"]))
     days = data.draw(st.lists(st.sampled_from(_SERVICE_PROBES), max_size=40))
+    start = data.draw(st.integers(0, len(days)))
     expected = next(
-        (day for day in days if index.run_days([(f"{service}T", day)])), None
+        (day for day in days[start:] if index.run_days([(f"{service}T", day)])),
+        None,
     )
-    assert index.first_run_day(service, days) == expected
+    assert index.first_run_day(service, days, start) == expected
     event(f"found: {expected is not None}")
+    event(f"from the first: {start == 0}")
 
 
 def test_a_frequency_template_is_read_among_many_ids() -> None:
