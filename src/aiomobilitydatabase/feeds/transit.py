@@ -2418,6 +2418,10 @@ def _shown_calls(
 # its date's midnight, UTC, than the widest UTC offset (+14 hours, or -12)
 # and the widest daylight-saving shift (2 hours) together.
 _DAY_START_SPREAD = 16 * 3600
+_ONE_DAY_SECS = 86_400
+# Datetime's last whole second, in seconds from its first instant.
+_LAST_SECOND = date.max.toordinal() * _ONE_DAY_SECS - 1
+_LATEST_DATETIME = datetime.max.replace(tzinfo=UTC)
 
 
 def _date_near(when: datetime, seconds: int) -> date:
@@ -2562,6 +2566,24 @@ class _Family:
         if self.template is None:
             return (None, self.first)
         return (self.template.repetitions.rows, None)
+
+    def within(self, shift: tuple[int, int]) -> tuple[int, int]:
+        """Return the first and last day every run of which stays in datetime.
+
+        As ordinals: on every day from the first to the last, each run's
+        every scheduled time, moved by up to ``shift`` (earlier, later), has
+        an instant -- give or take where a day starts (see
+        ``_DAY_START_SPREAD``). With no shift, those on which every run
+        exists (a run with a time past an end has none); with the entity's
+        (see :func:`_claim`), those on which every run calls as the
+        reference does (see :meth:`_Detours.every_run`).
+        """
+        first, last = self.starts()
+        least = first + self.static[0] + shift[0] - _DAY_START_SPREAD
+        most = last + self.static[1] + shift[1] + _DAY_START_SPREAD
+        # A day's midnight, UTC, is (ordinal - 1) days after datetime's first
+        # instant; its last whole second is _LAST_SECOND after that.
+        return 1 - least // _ONE_DAY_SECS, 1 + (_LAST_SECOND - most) // _ONE_DAY_SECS
 
     def ceiling(self) -> datetime:
         """Return the latest a call of one of its runs can depart.
@@ -3035,18 +3057,34 @@ class _Detours:
             default=None,
         )
 
-    def _runs_named(self, family: _Family) -> Iterator[int | None]:
-        """Yield the runs of a day ``family``'s entity names, earliest first.
+    def _runs_named(
+        self, family: _Family, *, latest_first: bool = False, upto: int | None = None
+    ) -> Iterator[int | None]:
+        """Yield the runs of a day ``family``'s entity names, as asked.
 
-        Each by its start (None: a plain trip's one run), as asked.
+        Each by its start (None: a plain trip's one run, starting at 0),
+        earliest first or latest; with ``upto``, only those starting by it.
         """
         claim = family.claim
         if family.template is None:
-            yield None
-        elif claim.start_secs is not None:
-            yield from family.template.repetitions.named_by(claim.start_secs)
+            if upto is None or upto >= 0:
+                yield None
+            return
+        repetitions = family.template.repetitions
+        if claim.start_secs is not None:
+            named = repetitions.named_by(claim.start_secs, None, upto)
+            # Each one a start it lists names: as many as it lists, at most.
+            yield from reversed(list(named)) if latest_first else named
+        elif latest_first:
+            start = repetitions.latest_by(upto)
+            while start is not None:
+                yield start
+                start = repetitions.latest_by(start - 1)
         else:
-            yield from _from_earliest(family.template)
+            for start in _from_earliest(family.template):
+                if upto is not None and start > upto:
+                    return
+                yield start
 
     def _none_left(self, family: _Family, listing: tuple[int, ...]) -> bool:
         """Whether ``family``'s entity takes none of its trip's runs on a day.
@@ -3073,14 +3111,14 @@ class _Detours:
 
         On its dates at ``at`` (indices into them), in that order: the
         first day the trip's service runs on and a run it names is left it
-        -- one no later entity takes (see :class:`_Owners`) and realtime
-        doesn't remove -- and the first such run that day. Which days
-        later entities leave it none of, :meth:`_Owners.rivals` and
-        :meth:`_none_left` say, and every trip of one service sharing those
-        asks the index once (:meth:`StaticIndex.first_run_day`): so the work
-        is the entity's trips and the days it lists, never their product,
-        plus a day for each one on which realtime removes every run it is
-        left.
+        -- one no later entity takes (see :class:`_Owners`), realtime
+        doesn't remove, and that exists -- and that day's first such run,
+        or last where ``at`` runs backwards. Which days later entities
+        leave it none of, :meth:`_Owners.rivals` and :meth:`_none_left`
+        say, and every trip of one service sharing those asks the index
+        once (:meth:`StaticIndex.first_run_day`): so the work is the
+        entity's trips and the days it lists, never their product, plus a
+        day for each one on which realtime removes every run it is left.
         """
         claim, source = family.claim, family.source
         if self._none_left(family, ()):
@@ -3108,22 +3146,49 @@ class _Detours:
             day = self._first_days[key]
             if day is None:
                 return None
-            if (run := self._first_taken(family, day)) is not None:
+            run = self._first_taken(
+                family,
+                day,
+                latest_first=at.step < 0,
+                upto=await self._last_start(family, day),
+            )
+            if run is not None:
                 return run
             # Realtime removes every run left it that day: on from the next.
             at = at[at.index(bisect.bisect_left(dates, day)) + 1 :]
         return None
 
-    def _first_taken(self, family: _Family, day: date) -> TripUpdateKey | None:
-        """Return the first of its trip's runs ``family``'s entity takes on ``day``.
+    async def _last_start(self, family: _Family, day: date) -> int | None:
+        """Return the latest start of a run of ``family``'s trip on ``day``.
 
-        Of those it names, the first neither a later entity names nor
-        realtime removes: each passed over is one of those, so the search
-        is bounded by them. None if none.
+        None where every run of the day exists (:meth:`_Family.within`);
+        else read from the day's start: one starting later has a time past
+        datetime, so no run, as :meth:`StaticIndex.instance_trip_calls`
+        has it -- a plain trip's none at all where that is before 0.
+        """
+        if day.toordinal() <= family.within((0, 0))[1]:
+            return None
+        [day_start] = (await self._day_starts([(family.source, day)])).values()
+        return (_LATEST_DATETIME - day_start) // _SECOND - family.static[1]
+
+    def _first_taken(
+        self,
+        family: _Family,
+        day: date,
+        *,
+        latest_first: bool = False,
+        upto: int | None = None,
+    ) -> TripUpdateKey | None:
+        """Return the first run of its trip ``family``'s entity takes on ``day``.
+
+        Of those it names (starting by ``upto``, earliest first or latest),
+        the first neither a later entity names nor realtime removes: each
+        passed over is one of those, so the search is bounded by them.
+        None if none.
         """
         claim, source = family.claim, family.source
         claims = self.owners.day(source, day)
-        for start in self._runs_named(family):
+        for start in self._runs_named(family, latest_first=latest_first, upto=upto):
             _named, slot = family.slot(start)
             if (
                 claims.owner(slot) is claim
@@ -3138,26 +3203,44 @@ class _Detours:
         For a question about where detoured runs call, not when (see
         :meth:`TransitFeedHandle.get_board_alerts`) -- as the schedule's
         part of the answer is where its trips call, whichever days they
-        run: each trip's reference run rebuilt (see :class:`_Family`), by
-        each entity that rebuilds one of its runs (see
-        :meth:`_first_taken_run`). An entity a later one overrides wherever
-        it names the trip rebuilds none, and is no part of the answer.
+        run: where the runs each entity rebuilds (see
+        :meth:`_first_taken_run`) call. Each run on a day clear of both ends
+        of datetime (:meth:`_Family.within`) calls where the trip's
+        reference run rebuilt does, so one such run is read as the
+        reference. A run nearer an end calls only where it keeps a time --
+        the nearer, the fewer: a time moved past the end is lost, and a
+        replacement timed from it with it -- so with no clear one, the
+        runs read are those nearest clear each side, each rebuilt on its
+        own day. An entity a later one overrides wherever it names the
+        trip rebuilds none, and is no part of the answer.
         """
         no_update = TripUpdateEntry(
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
-        found = []
+        read: list[tuple[_Family, TripUpdateKey | None]] = []
         for family in self.families:
             dates = family.claim.dates
-            last = bisect.bisect_right(dates, family.last)
-            if await self._first_taken_run(family, range(last)) is None:
+            lo, hi = family.within(family.claim.shift)
+            stop = bisect.bisect_right(dates, family.last)
+            start = min(bisect.bisect_left(dates, lo, key=date.toordinal), stop)
+            run = await self._first_taken_run(family, range(start, stop))
+            if run is not None and run[1] is not None and run[1].toordinal() <= hi:
+                clear = lo <= family.reference.service_date.toordinal() <= hi
+                read.append((family, None if clear else run))
                 continue
-            reference = family.reference
+            if run is not None:
+                read.append((family, run))  # the earliest past the last clear day
+            if run := await self._first_taken_run(family, range(start - 1, -1, -1)):
+                read.append((family, run))  # the latest before the first
+        instances = await self._instances(run for _family, run in read if run)
+        found = []
+        for family, run in read:
+            instance = family.reference if run is None else instances[run]
             calls = _modified_calls(
-                reference, family.claim.modifications, self.rt_stops, self.stops_by_id
+                instance, family.claim.modifications, self.rt_stops, self.stops_by_id
             )
-            if calls != reference.calls:
-                found.append(_detoured_run(reference, calls, no_update))
+            if calls != instance.calls:
+                found.append(_detoured_run(instance, calls, no_update))
         return found
 
 

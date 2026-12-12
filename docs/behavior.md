@@ -651,7 +651,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   any of its days: where the detour has a trip call, as the schedule's
   calls are where its trips call, whichever days they run; a detour only
   where it rebuilds a run, so not where a later entity takes every run it
-  names) -- read as `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  names, and only where those runs call, so not where a run so near an end
+  of datetime that a time moves past it would) -- read as `get_arrivals`
+  reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the
   call's `direction_id` -- at the stop and at the stop's parent station (a
   stop only realtime defines takes its parent from realtime, as rows do).

@@ -947,6 +947,203 @@ def test_an_entity_a_later_one_overrides_everywhere_is_asked_once() -> None:
     steps_taken(lambda: _run(index, body, message), budget=400_000)
 
 
+@pytest.mark.parametrize(
+    ("days", "popup", "s3"),
+    [
+        (["00010101"], False, True),
+        (["99991231"], True, False),
+        (["00010101", "99991231"], True, True),
+        (["00010101", "20260730", "99991231"], True, True),
+        (["00010102", "00010101"], True, True),
+    ],
+    ids=["first day", "last day", "both ends", "and between", "first two"],
+)
+def test_an_alert_scope_reads_where_the_runs_taken_call(
+    days: list[str], popup: bool, s3: bool
+) -> None:
+    """P runs every day there is: S0 at 01:00, S1 at 23:30, S2 at 23:40.
+    One entity sends it by POPUP two hours before S0, in S0's place, and
+    by S3 two hours after S1, in S2's: on the first day there is POPUP's
+    time falls before datetime -- no call -- and on the last S3's falls
+    after it. A board's alert scope holds where the runs taken call, as
+    if each were rebuilt on its own day: never a stop only a run it
+    doesn't take calls at.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,01:00:00,01:00:00,S0,1\n"
+        "P,23:30:00,23:30:00,S1,2\nP,23:40:00,23:40:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,99991231\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.extend(days)
+    for sequence, replacement_stop, travel in ((1, "POPUP", -7200), (3, "S3", 7200)):
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = sequence
+        modification.end_stop_selector.stop_sequence = sequence
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = replacement_stop
+        replacement.travel_time_to_stop = travel
+    boards = [(("POPUP",), ("R",)), (("S3",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    lazy, up_front = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert [
+        any(entry[1:] == ("R", 3, None, stop) for entry in scope)
+        for scope, stop in zip(lazy, ["POPUP", "S3"], strict=True)
+    ] == [popup, s3]
+
+
+@pytest.mark.parametrize(
+    ("days", "popup"),
+    [(["99991231"], False), (["99991230", "99991231"], True)],
+    ids=["no run", "the day before"],
+)
+def test_an_alert_scope_holds_no_run_past_datetime(
+    days: list[str], popup: bool
+) -> None:
+    """Q leaves S0 at 23:00 and reaches S1 at 25:00, so on the last day
+    there is it has no run: a detour sending it by POPUP that day alone
+    rebuilds none, and POPUP is in no alert scope; one naming the day
+    before too rebuilds that day's run.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,Q,Late\n",
+        stop_times=_HEADER + "Q,23:00:00,23:00:00,S0,1\n"
+        "Q,25:00:00,25:00:00,S1,2\nQ,25:10:00,25:10:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991201,99991231\n",
+    )
+    message = _popup_then_delay([("Q", [])], [])
+    del message.entity[1].trip_modifications.service_dates[:]
+    message.entity[1].trip_modifications.service_dates.extend(days)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
+@pytest.mark.parametrize(
+    ("later", "popup"),
+    [
+        (["22:00:00", "22:30:00", "23:00:00", "23:30:00"], False),
+        (["22:00:00", "22:30:00", "23:00:00"], True),
+    ],
+    ids=["every run there is", "all but one"],
+)
+def test_an_alert_scope_holds_no_repetition_past_datetime(
+    later: list[str], popup: bool
+) -> None:
+    """F repeats every half hour from 22:00 to 26:00, reaching S1 ten
+    minutes on: on the last day there is, the runs from 24:00 have no
+    instant, so none. One entity sends every run that day by POPUP; a
+    later one names some by start. Where it names every run there is,
+    the first rebuilds none, and POPUP is in no alert scope.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Late\n",
+        stop_times=_HEADER + "F,00:00:00,00:00:00,S0,1\n"
+        "F,00:10:00,00:10:00,S1,2\nF,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,99991201,99991231\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,22:00:00,26:00:00,1800,1\n",
+    )
+    message = _popup_then_delay([("F", [])], [("F", [])])
+    for entity in message.entity[1:]:
+        entity.trip_modifications.service_dates.append("99991231")
+    message.entity[2].trip_modifications.start_times.extend(later)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
+@pytest.mark.parametrize(
+    ("later", "popup"),
+    [
+        (["03:30:00"], True),
+        (["02:00:00", "02:30:00", "03:00:00", "03:30:00"], False),
+    ],
+    ids=["the last", "every one from 02:00"],
+)
+def test_an_alert_scope_reads_the_latest_run_taken_at_the_start(
+    later: list[str], popup: bool
+) -> None:
+    """F repeats every half hour from 00:00 to 04:00 on the first day there
+    is. One entity sends every run by POPUP two hours before S0, in S0's
+    place: before datetime, so no call, on the runs before 02:00. A later
+    entity names some runs by start. Where it names every run from 02:00,
+    the first keeps only runs that never reach POPUP, and POPUP is in no
+    alert scope.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,00010101,00010101\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,04:00:00,1800,1\n",
+    )
+    message = _popup_then_delay([("F", [])], [("F", [])])
+    for entity in message.entity[1:]:
+        entity.trip_modifications.service_dates.append("00010101")
+    first = message.entity[1].trip_modifications.modifications[0]
+    first.start_stop_selector.stop_sequence = 1
+    first.end_stop_selector.stop_sequence = 1
+    first.replacement_stops[0].travel_time_to_stop = -7200
+    message.entity[2].trip_modifications.start_times.extend(later)
+    boards = [(("POPUP",), ("R",))]
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        scopes.append(await handle._board_scopes(boards, [message]))
+        _up_front(handle)
+        scopes.append(await handle._board_scopes(boards, [message]))
+
+    _run(_build_index_from_files(files), body, message)
+    [[lazy], [up_front]] = ([scope.entries for scope in found] for found in scopes)
+    assert lazy == up_front
+    assert any(entry[1:] == ("R", 3, None, "POPUP") for entry in lazy) is popup
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no
