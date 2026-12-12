@@ -833,7 +833,12 @@ async def test_a_query_auth_feed_is_revalidated_conditionally(
         pytest.param("?a=1", "k", "v", "a=1&k=v", id="absent"),
         pytest.param("", "k", "v", "k=v", id="no-query"),
         pytest.param("?a=1&", "k", "v", "a=1&k=v", id="trailing-separator"),
-        # Every other part goes byte for byte, as the producer wrote it.
+        # Every other part goes as yarl parsed the URL, not rewritten again:
+        # yarl's own normalization (an escaped unreserved character decoded,
+        # a stray % escaped) is all that changes it.
+        pytest.param(
+            "?a=%7e&b=%zz&k=PH", "k", "v", "a=~&b=%25zz&k=v", id="yarl-normalized"
+        ),
         pytest.param("?flag&k=PH", "k", "v", "flag&k=v", id="flag-without-value"),
         pytest.param("?a=b%20c&d=e+f&k=PH", "k", "v", "a=b%20c&d=e+f&k=v", id="space"),
         pytest.param("?a=1;b=2&k=PH", "k", "v", "a=1;b=2&k=v", id="semicolon"),

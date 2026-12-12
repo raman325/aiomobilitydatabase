@@ -877,7 +877,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   The key replaces whatever the producer URL already gives its name (a
   placeholder query parameter, or a custom header in any casing): the
   request carries one value, the key, in the place of the first, and the
-  rest of the producer URL's query exactly as written.
+  rest of the producer URL's query as yarl normalizes it (an escaped
+  unreserved character decoded, `%7e` as `~`; a stray `%` escaped, `%zz`
+  as `%25zz`), not otherwise rewritten.
   A blank `api_key_parameter_name`, like an absent one, names no place
   for the key: the request goes without it (`takes_api_key()` is False).
   The one key goes to every GTFS-RT feed the catalog links to the handle and
