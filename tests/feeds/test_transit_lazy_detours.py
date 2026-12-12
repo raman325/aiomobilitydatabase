@@ -953,6 +953,41 @@ def _naming_many(
     return message
 
 
+def test_a_detour_of_a_trip_whose_service_never_runs_rebuilds_nothing() -> None:
+    """P's service runs on no day at all; an entity sends it by POPUP on
+    07-30: it detours no run, so POPUP's board is empty and in no alert
+    scope of route R's, as when built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,0,0,0,0,0,0,0,20260101,20261231\n",
+    )
+    message = _popup_then_delay([("P", ["30"])], [])
+    window = {
+        "start": _MIDNIGHT + timedelta(hours=7),
+        "end": _MIDNIGHT + timedelta(hours=10),
+    }
+
+    async def answers(handle: TransitFeedHandle) -> tuple[object, ...]:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=None)], **window
+        )
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        return [_arrival(row) for row in rows], scope.entries
+
+    async def body(handle: TransitFeedHandle) -> None:
+        rows, entries = await answers(handle)
+        assert rows == []
+        assert not any(entry[1:] == ("R", 3, None, "POPUP") for entry in entries)
+        _up_front(handle)
+        assert await answers(handle) == (rows, entries)
+
+    _run(_build_index_from_files(files), body, message)
+
+
 def test_a_detour_on_days_its_trips_never_run_asks_each_service_once() -> None:
     """One entity names 120 trips on 120 days, none of which their service
     runs on (it starts after the last): it takes no run, so POPUP is in no

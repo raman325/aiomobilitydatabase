@@ -3551,28 +3551,24 @@ class _Detours:
     ) -> dict[TripUpdateKey, _Claim]:
         """Return ``family``'s runs on ``day`` that may show a wanted call there.
 
-        With their modifications: each run whose times at the stops wanted,
-        moved as far as its entity's detour can (``bound``, see
-        :meth:`_Family.bound`), can fall in ``[lo, hi]`` (see
-        :meth:`_Family.reach`) -- to be rebuilt, which says what it shows -- but of a
-        repeating trip's runs an entity rebuilds whole, only those whose
-        rebuild shows a call ``wants`` does (see :meth:`_starts_showing`).
+        On a day one of its runs can (:meth:`_Family.meets`, which
+        :meth:`cover` asks first). With their modifications: each run whose
+        times at the stops wanted, moved as far as its entity's detour can
+        (``bound``, see :meth:`_Family.bound`), can fall in ``[lo, hi]``
+        (see :meth:`_Family.reach`) -- to be rebuilt, which says what it
+        shows -- but of a repeating trip's runs an entity rebuilds whole,
+        only those whose rebuild shows a call ``wants`` does (see
+        :meth:`_starts_showing`).
         """
         claim = family.claim
         source = family.source
-        reach = family.reach(day_start, lo, hi, bound)
         if family.template is None:
+            # Its one run starts at 0, which meets says can show there.
             _named, slot = family.slot(None)
-            if (
-                any(first <= 0 <= last for first, last in reach)
-                and self.owners.owner(source, day, slot) is claim
-            ):
+            if self.owners.owner(source, day, slot) is claim:
                 return {(source, day, None): claim}
             return {}
         if claim.start_secs is None:
-            least, latest = family.starts()
-            if all(max(first, least) > min(last, latest) for first, last in reach):
-                return {}
             unit = self._unit(family, day, day_start)
             if unit is None:
                 return {}
@@ -3581,7 +3577,7 @@ class _Detours:
                 for start in await self._starts_showing(unit, lo, hi, wants)
             }
         found: dict[TripUpdateKey, _Claim] = {}
-        for first, last in reach:
+        for first, last in family.reach(day_start, lo, hi, bound):
             for start in family.template.repetitions.named_by(
                 claim.start_secs, first, last
             ):
