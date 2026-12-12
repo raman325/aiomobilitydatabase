@@ -3510,3 +3510,77 @@ def test_families_share_an_entity_s_replacement_stops(
     assert len(families) == n
     assert sum(len(family.stops) for family in families) == 2 * n
     assert len({id(family.claim.stops) for family in families}) == 1
+
+
+def _services_detoured(n: int, *, saturdays: bool, every: int) -> int:
+    """Steps POPUP's alert scope takes: one entity sends n trips, each of
+    its own service, by POPUP on n days ``every`` days apart from Monday
+    2026-01-05 -- services running every day, or Saturdays only (so on
+    none of the days, where ``every`` is 7). Up to 50, the scope is also
+    the one built up front.
+    """
+    week = "0,0,0,0,0,1,0" if saturdays else "1,1,1,1,1,1,1"
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(n)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(n)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\n"
+        + "".join(f"S{k},{week},20200101,20401231\n" for k in range(n)),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    _popup_on(
+        message, "mod", [date(2026, 1, 5) + timedelta(days=every * d) for d in range(n)]
+    )
+    selection = message.entity[0].trip_modifications
+    selection.selected_trips[0].trip_ids.extend(f"P{k}" for k in range(n))
+    del selection.selected_trips[0].trip_ids[0]  # _popup_on's own P
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    if n <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = scopes
+        assert lazy == built
+    return taken
+
+
+def test_an_alert_scope_lists_an_entity_s_days_once_for_every_service() -> None:
+    """One entity names 400 trips, each of its own service, on 400 days:
+    the days its rivals leave it are listed and indexed once, not once per
+    service.
+    """
+    _services_detoured(40, saturdays=False, every=1)
+    # About 465,000 steps, doubling with n; 1,100,000 when each service
+    # listed the days again, quadrupling.
+    assert _services_detoured(400, saturdays=False, every=1) < 700_000
+
+
+def test_an_alert_scope_finds_no_day_of_a_service_by_arithmetic() -> None:
+    """400 trips of Saturday-only services, detoured on 400 Mondays: each
+    service finds it runs on none of them by its calendar's weekdays and
+    range, not by reading each day.
+    """
+    _services_detoured(40, saturdays=True, every=7)
+    # About 245,000 steps, doubling with n; 3,900,000 when each service
+    # read every day, quadrupling.
+    assert _services_detoured(400, saturdays=True, every=7) < 400_000

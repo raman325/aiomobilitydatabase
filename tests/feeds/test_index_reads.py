@@ -111,8 +111,8 @@ _SERVICE_DAYS = _feed(
     "W,20260610,1\nW,20260610,2\nX,20260615,1\nX,20260620,1\nN,20260620,1\n",
 )
 _SERVICE_PROBES = [
-    *(date(2026, 5, 30) + timedelta(days=n) for n in range(35)),
     *(date(1, 1, 1) + timedelta(days=n) for n in range(6)),
+    *(date(2026, 5, 30) + timedelta(days=n) for n in range(35)),
     *(date(9999, 12, 26) + timedelta(days=n) for n in range(6)),
 ]
 
@@ -130,26 +130,35 @@ def service_days(request: pytest.FixtureRequest) -> Iterator[StaticIndex]:
     index.close()
 
 
-def test_a_service_s_every_day_is_read_alone_and_in_order(
+def test_a_service_s_every_day_is_read_alone_and_from_each_on(
     service_days: StaticIndex,
 ) -> None:
-    """Each service on each day alone, and on every day in order and in
-    reverse -- read past the first slices -- runs where a run of its
+    """Each service on each day alone, and from each of every day in
+    order on -- read past the first slices -- runs where a run of its
     trip exists (:meth:`StaticIndex.run_days`)."""
     index = service_days
+    every = index.run_day_index(_SERVICE_PROBES)
     for service in ("W", "X", "N", "E", "L", "none"):
         running = [
-            day for day in _SERVICE_PROBES if index.run_days([(f"{service}T", day)])
+            n
+            for n, day in enumerate(_SERVICE_PROBES)
+            if index.run_days([(f"{service}T", day)])
         ]
-        for day in _SERVICE_PROBES:
-            found = index.first_run_day(service, [day])
-            assert found == (day if day in running else None), (service, day)
-        assert index.first_run_day(service, _SERVICE_PROBES) == next(
-            iter(running), None
-        )
-        assert index.first_run_day(service, _SERVICE_PROBES[::-1]) == next(
-            reversed(running), None
-        )
+        for n, day in enumerate(_SERVICE_PROBES):
+            found = index.run_day_index([day]).first(service)
+            assert found == (0 if n in running else None), (service, day)
+            assert every.first(service, n) == next(
+                (m for m in running if m >= n), None
+            ), (service, day)
+        assert every.first(service, len(_SERVICE_PROBES)) is None
+
+
+def test_a_run_day_index_takes_days_only_ascending(service_days: StaticIndex) -> None:
+    """Its search bisects them: days out of order, or twice, are refused."""
+    first, second = _SERVICE_PROBES[:2]
+    for days in ([second, first], [first, first]):
+        with pytest.raises(ValueError, match="ascend"):
+            service_days.run_day_index(days)
 
 
 @given(data=st.data())
@@ -157,20 +166,24 @@ def test_a_service_s_every_day_is_read_alone_and_in_order(
 def test_a_service_s_first_day_is_the_first_it_runs_on(
     service_days: StaticIndex, data: st.DataObject
 ) -> None:
-    """Of any days, in any order, the first a service runs on is the
-    first a run of its trip exists on (:meth:`StaticIndex.run_days`):
-    its calendar's weekdays in range, additions, removals winning, and
-    no day whose start can't be dated -- past an end of datetime, in one
+    """Of any days, ascending, the first a service runs on is the first a
+    run of its trip exists on (:meth:`StaticIndex.run_days`): its
+    calendar's weekdays in range, additions, removals winning, and no
+    day whose start can't be dated -- past an end of datetime, in one
     zone or the other. From any of them on, the same of those left."""
     index = service_days
     service = data.draw(st.sampled_from(["W", "X", "N", "E", "L", "none"]))
-    days = data.draw(st.lists(st.sampled_from(_SERVICE_PROBES), max_size=40))
+    days = sorted(data.draw(st.sets(st.sampled_from(_SERVICE_PROBES), max_size=40)))
     start = data.draw(st.integers(0, len(days)))
     expected = next(
-        (day for day in days[start:] if index.run_days([(f"{service}T", day)])),
+        (
+            n
+            for n in range(start, len(days))
+            if index.run_days([(f"{service}T", days[n])])
+        ),
         None,
     )
-    assert index.first_run_day(service, days, start) == expected
+    assert index.run_day_index(days).first(service, start) == expected
     event(f"found: {expected is not None}")
     event(f"from the first: {start == 0}")
 
@@ -285,7 +298,7 @@ def _every_read(index: StaticIndex, day: date, now: datetime) -> list[Any]:
     ]
     days = [day + timedelta(days=n) for n in range(-30, 30, 7)]
     return [
-        [index.first_run_day(service, days) for service in services],
+        [index.run_day_index(days).first(service) for service in services],
         index.routes_for_trips(trips),
         index.frequency_templates(trips),
         index.trip_summaries(trips),

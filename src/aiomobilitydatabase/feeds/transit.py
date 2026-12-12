@@ -147,6 +147,7 @@ from .static_index import (
     DatableCall,
     FrequencyTemplate,
     OnDemandRow,
+    RunDayIndex,
     ScheduledDeparture,
     ScheduledTrip,
     SlotRun,
@@ -3160,10 +3161,12 @@ class _Detours:
     _left: dict[tuple[int, tuple[object, ...], tuple[int, ...]], bool] = field(
         default_factory=dict
     )
-    # The days an entity's rivals leave it a run of a trip, in an order;
-    # and where among them, from an index on, one service first runs: see
-    # _taken_runs.
-    _left_days: dict[tuple[object, ...], list[date]] = field(default_factory=dict)
+    # The days an entity's rivals leave it a run of a trip, ascending, and
+    # their index -- whatever the trip's service; and where among them, from
+    # a position on, one service first runs: see _taken_runs.
+    _left_days: dict[tuple[object, ...], tuple[list[date], RunDayIndex]] = field(
+        default_factory=dict
+    )
     _first_days: dict[tuple[object, ...], int | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -3603,12 +3606,12 @@ class _Detours:
         (see :class:`_Owners`), realtime doesn't remove, and that exists --
         and that day's first such run. Which days later entities leave it
         none of, :meth:`_Owners.rivals` and :meth:`_none_left` say; those
-        days left are listed once, and every trip of one service sharing
-        them asks the index where its service runs once
-        (:meth:`StaticIndex.first_run_day`), each search resumed after the
-        last day found: so the work is the entity's trips and the days it
-        lists, never their product, plus the runs passed over on each day
-        yielded -- removed, or another entity's.
+        days left are listed and indexed once (:class:`RunDayIndex`) for
+        every trip they hold for, whatever its service, and each service
+        finds where it runs among them by arithmetic, each search resumed
+        after the last day found: so the work is the entity's trips and
+        the days it lists, never their product, plus the runs passed over
+        on each day yielded -- removed, or another entity's.
         """
         claim, source = family.claim, family.source
         if self._none_left(family, ()):
@@ -3620,22 +3623,27 @@ class _Detours:
             if not self._none_left(family, listing)
         )
         service = family.reference.service_id
-        key = (claim.order, rivals.orders, service, left, at)
-        days = self._left_days.get(key)
-        if days is None:
+        key = (claim.order, rivals.orders, left, at)
+        if key not in self._left_days:
             dates = claim.dates
-            days = self._left_days[key] = [
+            listed = [
                 dates[n]
                 for n in at
                 if (listing := rivals.days.get(dates[n])) is None or listing in left
             ]
+            self._left_days[key] = (
+                listed,
+                await self.read(self.index.run_day_index, listed),
+            )
+        days, running = self._left_days[key]
         since, upto = (None, None) if starts is None else starts
         n = 0
         while n < len(days):
-            if (key, n) not in self._first_days:
-                day = await self.read(self.index.first_run_day, service, days, n)
-                self._first_days[key, n] = None if day is None else days.index(day, n)
-            found = self._first_days[key, n]
+            if (key, service, n) not in self._first_days:
+                self._first_days[key, service, n] = await self.read(
+                    running.first, service, n
+                )
+            found = self._first_days[key, service, n]
             if found is None:
                 return
             day = days[found]
