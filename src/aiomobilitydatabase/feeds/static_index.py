@@ -1026,12 +1026,15 @@ def _polygons(geometry: object) -> list[list[_Ring]] | None:
 
 
 def _geojson_text(value: object) -> str | None:
-    """Read a GeoJSON property as text, like a CSV cell: else None.
+    """Read a GeoJSON id or property as text, as a CSV cell is read: else None.
 
-    A JSON string may escape a lone surrogate (U+D800 with no pair), which
-    is no character and cannot be stored: that is not text either.
+    A string trimmed (see :func:`_trim`), so a padded zone id is the one a
+    ``stop_times.location_id`` cell names; one blank once trimmed is
+    absent. A JSON string may escape a lone surrogate (U+D800 with no
+    pair), which is no character and cannot be stored: that is not text
+    either.
     """
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not (value := _trim(value)):
         return None
     try:
         value.encode("utf-8")
@@ -1052,7 +1055,7 @@ def _location_row(feature: object) -> tuple[str, str | None, str | None, str] | 
     if not isinstance(feature, dict) or feature.get("type") != "Feature":
         return None
     location_id = _geojson_text(feature.get("id"))
-    if location_id is None or not _trim(location_id):
+    if location_id is None:
         return None
     polygons = _polygons(feature.get("geometry"))
     if polygons is None:
@@ -3153,9 +3156,10 @@ class StaticIndex:
         A file that is not one says nothing about any zone, so it fails the
         build as malformed JSON does. Within it, a Feature that cannot name
         a zone is skipped (see :func:`_location_row`). Ids "must be unique";
-        where they are not, the last Feature with the id wins, as the last
-        row does in stops.txt -- even one that names no valid zone, which
-        then leaves none: the earlier Feature may be the one it replaced.
+        where they are not -- once trimmed, as a CSV id is -- the last
+        Feature with the id wins, as the last row does in stops.txt -- even
+        one that names no valid zone, which then leaves none: the earlier
+        Feature may be the one it replaced. A blank id is no id.
         """
         features = document.get("features") if isinstance(document, dict) else None
         if (
