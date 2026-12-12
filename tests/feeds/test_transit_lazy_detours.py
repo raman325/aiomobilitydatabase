@@ -3493,15 +3493,11 @@ def test_an_alert_scope_meets_entities_of_different_days_by_day() -> None:
     _popup_scope_steps(message, budget=2_500_000)
 
 
-def test_families_share_an_entity_s_replacement_stops(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One entity sends 400 trips of two stops each by 400 replacement
-    stops: each trip's family holds its own two stops, the replacements
-    once, on the entity -- not 400 copies of them, 160,000 entries in all
-    -- and the board at a replacement stop still finds the runs there.
-    """
-    n = 400
+def _replaced_by_many(
+    n: int,
+) -> tuple[dict[str, str], gtfs_realtime_pb2.FeedMessage]:
+    """n trips of two stops each, P0.. at 08:00 every day, and one entity
+    sending each on 07-30 by n replacement stops, X0.., in S1's place."""
     files = _feed(
         stops="stop_id,stop_name,stop_lat,stop_lon\nS0,0,0,0\nS1,1,0,0\n",
         trips="route_id,service_id,trip_id,trip_headsign\n"
@@ -3530,6 +3526,19 @@ def test_families_share_an_entity_s_replacement_stops(
         replacement = modification.replacement_stops.add()
         replacement.stop_id = f"X{k}"
         replacement.travel_time_to_stop = 300
+    return files, message
+
+
+def test_families_share_an_entity_s_replacement_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity sends 400 trips of two stops each by 400 replacement
+    stops: each trip's family holds its own two stops, the replacements
+    once, on the entity -- not 400 copies of them, 160,000 entries in all
+    -- and the board at a replacement stop still finds the runs there.
+    """
+    n = 400
+    files, message = _replaced_by_many(n)
     families: list[Any] = []
     original = transit_module._family
 
@@ -3552,6 +3561,66 @@ def test_families_share_an_entity_s_replacement_stops(
     assert len(families) == n
     assert sum(len(family.stops) for family in families) == 2 * n
     assert len({id(family.claim.stops) for family in families}) == 1
+
+
+def _board_before_the_runs(n: int) -> int:
+    """Steps a board at X0 takes, from 07:00 to 07:30 on 07-30, of
+    :func:`_replaced_by_many`: no run is there."""
+    files, message = _replaced_by_many(n)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["X0"], limit=None)],
+            start=_MIDNIGHT + timedelta(hours=7),
+            end=_MIDNIGHT + timedelta(hours=7, minutes=30),
+        )
+        assert rows == []
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    return taken
+
+
+@given(
+    groups=st.lists(
+        st.tuples(
+            st.integers(-3 * 86400, 3 * 86400),
+            st.lists(st.integers(-3 * 86400, 3 * 86400), min_size=1, max_size=8),
+        ),
+        max_size=6,
+    )
+)
+def test_clusters_of_clusters_are_those_of_their_offsets(
+    groups: list[tuple[int, list[int]]],
+) -> None:
+    """A trip's bound joins each scheduled time's clusters of moves, moved
+    by that time: the clusters of every offset, as if read one by one --
+    runs of them no more than a day apart."""
+    expected: list[tuple[int, int]] = []
+    for offset in sorted({shift + move for shift, moves in groups for move in moves}):
+        if expected and offset - expected[-1][1] <= 86400:
+            expected[-1] = (expected[-1][0], offset)
+        else:
+            expected.append((offset, offset))
+    for _shift, moves in groups:
+        assert transit_module._clusters(moves) == transit_module._clusters(moves[::-1])
+    clusters = [
+        (shift + low, shift + high)
+        for shift, moves in groups
+        for low, high in transit_module._clusters(moves)
+    ]
+    assert transit_module._merged(clusters) == tuple(expected)
+
+
+def test_where_a_trip_s_times_can_go_costs_its_times_not_its_replacements() -> None:
+    """400 trips each moved to time 400 replacements: where each trip's
+    times can go is read from where those of the entity can, clustered
+    once -- not every replacement again for every trip.
+    """
+    # About 251,000 steps, linear in trips and replacements; 559,000 when
+    # each trip clustered every replacement's time: trips times
+    # replacements.
+    assert _board_before_the_runs(400) < 350_000
 
 
 def _services_detoured(n: int, *, saturdays: bool, every: int) -> int:

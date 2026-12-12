@@ -2427,14 +2427,17 @@ def _spans(
 class _Placements(NamedTuple):
     """Where a detour can place a trip's times, read from its calls alone.
 
-    ``moves``: each time the trip's rebuild can hold, as the scheduled time
+    ``moves``: each time the trip's rebuild can hold, by the scheduled time
     it comes from (counted as the calls' times are, an arrival before its
-    departure) and the seconds it is moved -- None where the modifications
-    share a start or overlap, so that one's replacements can time another's
-    (see :func:`_placements`). ``spread`` bounds every move either way.
+    departure) and the seconds it is moved, those clustered (see
+    :func:`_clusters`) -- so a trip's bound costs its times and their
+    clusters, however many replacements one is moved to time -- or None
+    where the modifications share a start or overlap, so that one's
+    replacements can time another's (see :func:`_placements`). ``spread``
+    bounds every move either way.
     """
 
-    moves: tuple[tuple[int, int], ...] | None
+    moves: tuple[tuple[int, tuple[tuple[int, int], ...]], ...] | None
     spread: tuple[int, int]
 
 
@@ -2464,9 +2467,8 @@ def _placements(
     time has no instant, holds less, never more. Where they do, one's
     replacement can time another's: only ``spread`` holds, the least and
     greatest sum of one move of each -- no more than each can ever make:
-    none for a
-    replacement whose stop nothing defines or with no travel time (never
-    placed), and no delay where no call follows its span.
+    none for a replacement whose stop nothing defines or with no travel
+    time (never placed), and no delay where no call follows its span.
     """
     spans = _spans(calls, modifications)
 
@@ -2524,7 +2526,13 @@ def _placements(
         delay += delay_from[index]
         if not replaced[index]:
             moves.extend((origin, delay) for origin in origins[index])
-    return _Placements(tuple(moves), spread)
+    by_origin: dict[int, list[int]] = {}
+    for origin, move in moves:
+        by_origin.setdefault(origin, []).append(move)
+    return _Placements(
+        tuple((origin, _clusters(each)) for origin, each in by_origin.items()),
+        spread,
+    )
 
 
 # A trip's calls as a detour's placements read them (see _placements).
@@ -2572,12 +2580,24 @@ def _clusters(offsets: Iterable[int]) -> tuple[tuple[int, int], ...]:
     Each as its least and greatest: together they hold every offset, and
     no gap of more than a day between two of them is spanned.
     """
+    return _merged((offset, offset) for offset in offsets)
+
+
+def _merged(
+    clusters: Iterable[tuple[int, int]],
+) -> tuple[tuple[int, int], ...]:
+    """Return the offsets of ``clusters`` as :func:`_clusters` would.
+
+    Each of ``clusters`` (least, greatest) the clusters of some offsets:
+    those of all of them are theirs, joined where they overlap or lie no
+    more than a day apart -- every gap inside one already no wider.
+    """
     found: list[tuple[int, int]] = []
-    for offset in sorted(set(offsets)):
-        if found and offset - found[-1][1] <= _ONE_DAY_SECS:
-            found[-1] = (found[-1][0], offset)
+    for low, high in sorted(clusters):
+        if found and low - found[-1][1] <= _ONE_DAY_SECS:
+            found[-1] = (found[-1][0], max(found[-1][1], high))
         else:
-            found.append((offset, offset))
+            found.append((low, high))
     return tuple(found)
 
 
@@ -2908,7 +2928,11 @@ class _Family:
         if moves is None:
             low, high = self.static
             return ((low + least, high + most),) if self.times else ()
-        return _clusters(self.times[origin] + move for origin, move in moves)
+        return _merged(
+            (self.times[origin] + low, self.times[origin] + high)
+            for origin, clusters in moves
+            for low, high in clusters
+        )
 
     def starts(self) -> tuple[int, int]:
         """Return the least and greatest start of one of its runs in a day."""
