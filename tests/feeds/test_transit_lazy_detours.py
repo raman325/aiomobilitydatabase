@@ -861,6 +861,48 @@ def test_an_alert_scope_takes_only_the_entity_a_run_takes(
     assert both == (first_alone if taken else neither)
 
 
+def test_a_board_shows_none_of_an_entity_a_later_one_overrides_on_a_day() -> None:
+    """One entity sends every run of F by POPUP on 07-30; a later one
+    delays every run a minute that day, taking them all: POPUP's board is
+    empty, S2's shows each run a minute late -- the first's detour hides
+    no row and shows none, as one built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,08:00:00,08:00:00,S0,1\nF,08:10:00,08:10:00,S1,2\n"
+        + "F,08:20:00,08:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,08:20:00,600,1\n",
+    )
+    message = _popup_then_delay([("F", ["30"])], [("F", ["30"])])
+    window = {
+        "start": _MIDNIGHT + timedelta(hours=7),
+        "end": _MIDNIGHT + timedelta(hours=10),
+    }
+
+    async def boards(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        found = await handle.get_arrivals(
+            [ArrivalsQuery(stops, limit=None) for stops in (["POPUP"], ["S2"])],
+            **window,
+        )
+        return [[_arrival(row) for row in rows] for rows in found]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        popup, s2 = await boards(handle)
+        assert popup == []
+        assert [(row[4], row[6]) for row in s2] == [
+            (_MIDNIGHT + timedelta(hours=8, minutes=minutes), True)
+            for minutes in (21, 31)
+        ]
+        _up_front(handle)
+        assert await boards(handle) == [popup, s2]
+
+    _run(_build_index_from_files(files), body, message)
+
+
 # Many plain trips, P0.. each S0 at 08:00 then S1 at 08:10, every day of
 # June and July 2026; and entities naming every one on many days.
 _MANY = 120
