@@ -854,6 +854,99 @@ def test_an_alert_scope_takes_only_the_entity_a_run_takes(
     assert both == (first_alone if taken else neither)
 
 
+# Many plain trips, P0.. each S0 at 08:00 then S1 at 08:10, every day of
+# June and July 2026; and entities naming every one on many days.
+_MANY = 120
+_MANY_FILES = _feed(
+    stops=_STOPS,
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,S,P{n},Plain\n" for n in range(_MANY)),
+    stop_times=_HEADER
+    + "".join(
+        f"P{n},08:00:00,08:00:00,S0,1\nP{n},08:10:00,08:10:00,S1,2\n"
+        for n in range(_MANY)
+    ),
+    calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+    "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260601,20260731\n",
+)
+
+
+def _naming_many(
+    entities: Sequence[tuple[str, date, str | None]],
+) -> gtfs_realtime_pb2.FeedMessage:
+    """Entities, each (its replacement stop for S1, its first day, the start
+    it names or None), naming every one of _MANY trips on _MANY days."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for n, (replacement_stop, first, start) in enumerate(entities):
+        selection = message.entity.add(id=f"mod{n}").trip_modifications
+        selection.selected_trips.add().trip_ids.extend(
+            f"P{trip}" for trip in range(_MANY)
+        )
+        selection.service_dates.extend(
+            f"{first + timedelta(days=day):%Y%m%d}" for day in range(_MANY)
+        )
+        if start is not None:
+            selection.start_times.append(start)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.stop_sequence = 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = replacement_stop
+        replacement.travel_time_to_stop = 300
+    return message
+
+
+def test_a_detour_on_days_its_trips_never_run_asks_each_service_once() -> None:
+    """One entity names 120 trips on 120 days, none of which their service
+    runs on (it starts after the last): it takes no run, so POPUP is in no
+    alert scope. Asking whether it takes one is a question per service --
+    the first of its days that service runs on -- not one per trip and
+    day, 14,400 of them.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    message = _naming_many([("POPUP", date(2026, 1, 1), None)])
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        [alone] = await handle._board_scopes([(("POPUP",), ("R",))], [])
+        assert scope.entries == alone.entries
+
+    # About 36,000 steps; one read per trip and day, 3,600,000.
+    steps_taken(lambda: _run(index, body, message), budget=100_000)
+
+
+def test_an_entity_a_later_one_overrides_everywhere_is_asked_once() -> None:
+    """One entity sends 120 trips by POPUP on 120 days; a later one names
+    the same trips' runs, by their start, on the same days, and sends them
+    by S2: every run is the later one's, so POPUP is in no alert scope and
+    S2 is. That the first takes no run is found once for every trip it
+    shares the later one with, not once per trip and day.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    june = date(2026, 6, 1)
+    message = _naming_many([("POPUP", june, None), ("S2", june, "08:00:00")])
+    later_alone = _naming_many([("S2", june, "08:00:00")])
+
+    async def body(handle: TransitFeedHandle) -> None:
+        boards = [(("POPUP",), ("R",)), (("S2",), ("R",))]
+        both = await handle._board_scopes(boards, [message])
+        alone = await handle._board_scopes(boards, [later_alone])
+        assert [scope.entries for scope in both] == [scope.entries for scope in alone]
+        # Route R calls at S2, never at POPUP.
+        assert [
+            any(entry[1:] == ("R", 3, None, stop) for entry in scope.entries)
+            for scope, stop in zip(both, ["POPUP", "S2"], strict=True)
+        ] == [False, True]
+
+    # About 175,000 steps; one question per trip and day, 780,000.
+    steps_taken(lambda: _run(index, body, message), budget=400_000)
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no

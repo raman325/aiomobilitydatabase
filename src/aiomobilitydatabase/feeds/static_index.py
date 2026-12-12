@@ -4002,6 +4002,54 @@ class StaticIndex:
             )
         return found
 
+    def first_run_day(self, service_id: str, days: Sequence[date]) -> date | None:
+        """Return the first of ``days``, in their order, ``service_id`` runs on.
+
+        None if none. A day as :meth:`run_days` reads it: one whose start
+        can be dated, on which :meth:`active_service_ids` holds the service
+        -- its calendar row's weekday within its range, or an ADDED
+        exception, a REMOVED one winning. ``days`` are read a slice at a
+        time, each twice the last, and only the service's exceptions on
+        them: the work is within twice the days up to the one found,
+        however many follow it.
+        """
+        calendar = self._query(
+            "SELECT monday, tuesday, wednesday, thursday, friday, saturday, "
+            "sunday, start_date, end_date FROM calendar WHERE service_id = ?",
+            (service_id,),
+        )
+        at, width = 0, 8
+        while at < len(days):
+            piece = days[at : at + width]
+            exceptions: dict[str, set[int]] = {}
+            for raw, kind in self._select(
+                "SELECT date, exception_type FROM calendar_dates "
+                f"WHERE service_id = ? AND date IN {_IDS}",
+                [service_id, _ids(_gtfs_date(day) for day in piece)],
+            ):
+                exceptions.setdefault(raw, set()).add(kind)
+            for day in piece:
+                text = _gtfs_date(day)
+                kinds = exceptions.get(text, set())
+                if _EXCEPTION_SERVICE_REMOVED in kinds:
+                    continue
+                if _EXCEPTION_SERVICE_ADDED not in kinds and not any(
+                    row[day.weekday()] == 1
+                    and row[7] is not None
+                    and row[8] is not None
+                    and row[7] <= text <= row[8]
+                    for row in calendar
+                ):
+                    continue
+                try:
+                    self._service_day_start(day)
+                except OverflowError:
+                    continue  # a day whose start can't be dated has no runs
+                return day
+            at += width
+            width *= 2
+        return None
+
     def _instance_calls_on(
         self,
         service_date: date,
