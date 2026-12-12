@@ -1149,6 +1149,12 @@ def test_station_merge_invariants(
             assert station.is_renting is None
 
 
+# Text at the edge of the blank rule, drawn often so every run meets it:
+# characters at or below U+0020 alone are blank (U+001B among them); other
+# Unicode whitespace is the value's.
+_EDGE_TEXT = ["\x1b", " \t", "\x00", "\u3000", "\xa0", " S1"]
+
+
 def _maybe_fill_vehicle_entity(
     entity: gtfs_realtime_pb2.FeedEntity, data: st.DataObject
 ) -> dict[str, object]:
@@ -1174,10 +1180,14 @@ def _maybe_fill_vehicle_entity(
         entity.vehicle.trip.trip_id = data.draw(st.text(max_size=6))
     if data.draw(st.booleans()):
         entity.vehicle.vehicle.id = data.draw(st.text(max_size=6))
-    license_plate = data.draw(st.none() | st.text(min_size=1, max_size=8))
+    license_plate = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=8)
+    )
     if license_plate is not None:
         entity.vehicle.vehicle.license_plate = license_plate
-    stop_id = data.draw(st.none() | st.text(min_size=1, max_size=6))
+    stop_id = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=6)
+    )
     if stop_id is not None:
         entity.vehicle.stop_id = stop_id
     stop_sequence = data.draw(st.none() | st.integers(0, 50))
@@ -1217,11 +1227,11 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        # A blank id or plate (whitespace only) is none.
-        "stop_id": stop_id if stop_id and stop_id.strip() else None,
+        # A blank id or plate (characters at or below U+0020 only) is none.
+        "stop_id": stop_id if stop_id and not is_blank(stop_id) else None,
         "current_stop_sequence": stop_sequence,
         "license_plate": (
-            license_plate if license_plate and license_plate.strip() else None
+            license_plate if license_plate and not is_blank(license_plate) else None
         ),
     }
 
