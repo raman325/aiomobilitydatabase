@@ -23,7 +23,7 @@ from .._json import loads as json_loads
 from ._documents import cached_document
 from ._freshness import FreshnessCache
 from ._frozen import FrozenDict
-from ._language import is_preferred_language
+from ._language import is_preferred_language, language_tag
 from ._numbers import ascii_number
 from ._redirects import basic_credentials, same_origin
 from ._text import plain_text
@@ -363,11 +363,15 @@ def _iso_date(value: Any) -> date | None:
 
 
 def _languages(data: Mapping[str, Any]) -> list[str]:
-    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string)."""
+    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string).
+
+    Each tag read as every tag is (:func:`~._language.language_tag`):
+    trimmed, and a blank one is none.
+    """
     raw = data.get("languages")
     if isinstance(raw, list):
-        return [item for item in raw if _plain_text(item)]
-    single = _plain_text(data.get("language"))
+        return [tag for item in raw if (tag := language_tag(item))]
+    single = language_tag(data.get("language"))
     return [single] if single else []
 
 
@@ -600,25 +604,26 @@ def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
     picks one. A language listing nothing usable (an empty "en" beside a
     full "fr") offers nothing to prefer.
 
-    Endpoints listed with no language (none, or a blank tag) are no
-    language of their own. MobilityData's catalog adds ``gbfs`` that way
-    to a 2.x version whose gbfs.json doesn't list itself, and drops a tag
-    it can't read to none. They join the language read, whose own entries
-    win, and are read alone only when no language lists any (every 3.x
-    table). ``{}`` when nothing usable is listed.
+    Tags are read as every tag is (:func:`~._language.language_tag`): " en"
+    and "en" are one language, their tables merged. Endpoints listed with
+    no language (none, or a blank tag) are no language of their own.
+    MobilityData's catalog adds ``gbfs`` that way to a 2.x version whose
+    gbfs.json doesn't list itself, and drops a tag it can't read to none.
+    They join the language read, whose own entries win, and are read alone
+    only when no language lists any (every 3.x table). ``{}`` when
+    nothing usable is listed.
     """
     shared: dict[str, str] = {}
-    languages: dict[str, dict[str, str]] = {}
-    # Untagged tables merge in a fixed order (None first, then by tag),
+    merged: dict[str, dict[str, str]] = {}
+    # Tables merge in a fixed order (None first, then by key as listed),
     # so two naming one endpoint differently never depend on listing order.
-    for tag in sorted(
-        (tag for tag in tables if plain_text(tag) is None),
-        key=lambda tag: (tag is not None, str(tag)),
-    ):
-        shared.update(tables[tag])
-    for tag, table in tables.items():
-        if isinstance(tag, str) and plain_text(tag) is not None and table:
-            languages[tag] = table
+    for key in sorted(tables, key=lambda key: (key is not None, str(key))):
+        tag = language_tag(key)
+        if tag is None:
+            shared.update(tables[key])
+        else:
+            merged.setdefault(tag, {}).update(tables[key])
+    languages = {tag: table for tag, table in merged.items() if table}
     if not languages:
         return dict(shared)
     preferred = [tag for tag in languages if is_preferred_language(tag)]

@@ -5,6 +5,7 @@ from __future__ import annotations
 from hypothesis import given
 from hypothesis import strategies as st
 
+from aiomobilitydatabase.feeds._language import is_preferred_language, language_tag
 from aiomobilitydatabase.feeds._text import plain_text, trimmed_text
 
 # Characters a value can carry: the ones at or below U+0020 (controls
@@ -46,3 +47,17 @@ def test_a_non_string_is_no_text() -> None:
     assert plain_text(None) is None
     assert plain_text(b"S1") is None
     assert trimmed_text(7) is None
+
+
+def test_a_language_tag_is_read_trimmed() -> None:
+    """A language tag is one token: the shared trim applies, so " en" is
+    English wherever a tag is read; a blank tag is no tag. Other Unicode
+    whitespace is the tag's, which then names no language this library
+    prefers."""
+    assert language_tag(" en-US\t") == "en-US"
+    assert language_tag("\x01") is None
+    assert language_tag(None) is None
+    assert is_preferred_language(" en")
+    assert is_preferred_language("\ten_US\n")
+    assert not is_preferred_language("\u3000en")
+    assert not is_preferred_language(" ")

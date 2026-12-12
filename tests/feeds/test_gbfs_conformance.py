@@ -772,6 +772,12 @@ def test_text_with_content_is_kept_verbatim() -> None:
     assert _localized([{"text": " Vélos", "language": "fr"}]) == " Vélos"
 
 
+def test_a_padded_preferred_tag_is_the_preferred_language() -> None:
+    """A tag is read trimmed: " en" is English's text."""
+    names = [{"text": "Vélos", "language": "fr"}, {"text": "Bikes", "language": " en"}]
+    assert _localized(names) == "Bikes"
+
+
 def test_a_blank_preferred_entry_gives_way_to_a_usable_one() -> None:
     """A blank text in the preferred language is skipped like a missing
     one, so another language's usable text is shown instead of nothing."""
@@ -1014,6 +1020,27 @@ async def test_endpoints_without_a_language_are_read_alone_when_all_there_is() -
     assert handle._endpoints == {"gbfs": "https://e.com/gbfs.json"}
 
 
+async def test_a_catalog_language_tag_is_read_trimmed() -> None:
+    """ " en" and "en" are one language, English, read as one table: its
+    two endpoints, not the three French ones, and not half of English."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", "https://e.com/en/si", " en"),
+                _Endpoint("station_information", "https://e.com/en/st", "en\t"),
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+                _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+                _Endpoint("station_status", "https://e.com/fr/ss", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {
+        "system_information": "https://e.com/en/si",
+        "station_information": "https://e.com/en/st",
+    }
+
+
 async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
     """An English block listing only blank URLs names no endpoints to
     prefer: the next language with usable ones is read."""
@@ -1029,15 +1056,21 @@ async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
     assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
 
 
+@pytest.mark.parametrize("english_key", ["en", " en"])
 async def test_a_bilingual_discovery_document_reads_the_preferred_language(
-    mock_api: MockApi, direct_client: MobilityFeedsClient
+    mock_api: MockApi, direct_client: MobilityFeedsClient, english_key: str
 ) -> None:
-    """The discovery path picks the same way (French listed first)."""
-    french = [{"name": "system_information", "url": mock_api.url("/fr/si.json")}]
+    """The discovery path picks the same way (French listed first), its
+    language keys read trimmed as every tag is. French lists more, so only
+    the preference picks English."""
+    french = [
+        {"name": "system_information", "url": mock_api.url("/fr/si.json")},
+        {"name": "station_information", "url": mock_api.url("/fr/st.json")},
+    ]
     english = [{"name": "system_information", "url": mock_api.url("/en/si.json")}]
     mock_api.get(
         "/gbfs/gbfs.json",
-        payload=_doc({"fr": {"feeds": french}, "en": {"feeds": english}}),
+        payload=_doc({"fr": {"feeds": french}, english_key: {"feeds": english}}),
     )
     handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
     assert handle._endpoints == {"system_information": mock_api.url("/en/si.json")}

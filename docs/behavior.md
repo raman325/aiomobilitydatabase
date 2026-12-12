@@ -673,7 +673,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   per language: the handle reads English's (`en-US` counts), else the
   language listing the most files, then the tag first in sorted order --
   never the listing order -- whether from the catalog record or from the
-  system's own `gbfs.json`, and never a mix of two. A file the catalog
+  system's own `gbfs.json`, and never a mix of two. A language tag is
+  read trimmed, as a value's spaces are, wherever one is read (GBFS
+  endpoint and text languages, `GbfsSystemInfo.languages`, GTFS-RT
+  translations and image languages): ` en` is English, and a blank tag
+  is none. A file the catalog
   lists with no language (as it lists `gbfs` for a 2.x system whose
   `gbfs.json` doesn't list itself) is no language of its own: it joins
   the language read, whose own files win, and is read alone only when

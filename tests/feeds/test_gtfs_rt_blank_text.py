@@ -249,3 +249,23 @@ def test_blank_carriage_and_image_fields_are_absent() -> None:
     )
     [carriage] = read.carriages
     assert (carriage.id, carriage.label) == (None, None)
+
+
+def test_a_translation_language_is_read_trimmed() -> None:
+    """A language tag is one token, read trimmed as every tag is: " en" is
+    the English translation, picked over French, and an image's
+    language is given trimmed. A blank tag is an unspecified one."""
+    message = _message()
+    alert = message.entity.add(id="a").alert
+    alert.header_text.translation.add(text="Déviation", language="fr")
+    alert.header_text.translation.add(text="Detour", language=" en\t")
+    alert.description_text.translation.add(text="Déviation", language="fr")
+    alert.description_text.translation.add(text="Unspecified", language="  ")
+    alert.image.localized_image.add(
+        url="https://e.com/i.png", media_type="image/png", language=" en "
+    )
+    [read] = alerts_from_message(message)
+    assert read.header == "Detour"
+    assert read.description == "Unspecified"
+    [image] = read.images
+    assert image.language == "en"
