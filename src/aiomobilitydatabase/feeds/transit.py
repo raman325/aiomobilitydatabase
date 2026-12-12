@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import copy
 import hashlib
 import heapq
@@ -1562,8 +1563,8 @@ def _modified_calls(
 
 def _detour_selection(
     modifications: Sequence[TripModifications],
-    frequency: Collection[str],
-    wanted: Collection[str],
+    frequency: Mapping[str, FrequencyTemplate],
+    wanted: frozenset[str],
 ) -> tuple[
     set[tuple[str, date]],
     dict[tuple[str, date], list[Modification]],
@@ -1572,31 +1573,39 @@ def _detour_selection(
     """Return what detours select of the ``wanted`` trips, as built.
 
     The (trip id, day) runs named one by one: a plain trip on each day an
-    entity names, a repetition of a ``frequency`` trip an entity names by
-    start. Then, per frequency trip and day, the modifications selecting
-    every repetition (those of the entities with no start_times, in entity
-    order, as :func:`_applicable` reads them), and the starts entities
-    list.
+    entity names, a repetition of a ``frequency`` trip one of an entity's
+    start_times names (:meth:`_Repetitions.named_by`). Then, per frequency
+    trip and day, the modifications selecting every repetition (those of
+    the entities with no start_times, in entity order, as
+    :func:`_applicable` reads them), and the starts of the repetitions
+    named. An entity's start_times are searched per repetition, never
+    walked per trip: the work is the message's size plus O(log S) per
+    repetition visited, however many trips share the starts.
     """
     named: set[tuple[str, date]] = set()
     every: dict[tuple[str, date], list[Modification]] = {}
     listed: dict[tuple[str, date], set[int]] = {}
     for entity in modifications:
-        for source in sorted(set(entity.trip_ids) & set(wanted)):
-            for service_date in sorted(set(entity.service_dates)):
-                if source not in frequency:
+        starts = entity.start_secs
+        for source in sorted(entity.trip_ids & wanted):
+            template = frequency.get(source)
+            runs = (
+                []
+                if template is None or starts is None
+                else list(template.repetitions.named_by(starts))
+            )
+            for service_date in sorted(entity.service_dates):
+                if template is None:
                     named.add((source, service_date))
-                elif entity.start_secs is None:
+                elif starts is None:
                     every.setdefault((source, service_date), []).extend(
                         entity.modifications
                     )
-                else:
-                    listed.setdefault((source, service_date), set()).update(
-                        entity.start_secs
-                    )
+                elif runs:
+                    listed.setdefault((source, service_date), set()).update(runs)
                     named.update(
                         (repetition_trip_id(source, start), service_date)
-                        for start in entity.start_secs
+                        for start in runs
                     )
     return named, every, listed
 
@@ -1605,25 +1614,37 @@ def _applicable(
     entities: Sequence[TripModifications],
     source_trip_id: str,
     service_date: date,
-    start_secs: int | None,
+    slot: tuple[int, int] | None,
 ) -> list[Modification]:
     """Return the modifications of every entity selecting one run.
 
     An entity selects a run of a trip it names on one of its service dates
     ("A trip_id will only be modified if it runs on a given service date",
     which the caller's run does), and of those listing ``start_times``
-    only the run whose own start -- "the start times in the real-time trip
-    descriptor": a repetition's, a headway-based run's, a plain trip's
-    first departure -- is listed.
+    only the run one of them names -- "the start times in the real-time
+    trip descriptor". ``slot`` is the starts naming the run, ``[lo, hi)``
+    (None: none): a plain trip's first departure, an exact-times
+    repetition's start, and for an exact_times=0 one, as for any
+    descriptor, its headway slot (:meth:`_Repetitions.slot_end`). Each
+    entity's starts are searched, never walked: O(log S) per run.
     """
     return [
         modification
         for entity in entities
         if source_trip_id in entity.trip_ids
         and service_date in entity.service_dates
-        and (entity.start_secs is None or start_secs in entity.start_secs)
+        and (
+            entity.start_secs is None
+            or (slot is not None and _names(entity.start_secs, *slot))
+        )
         for modification in entity.modifications
     ]
+
+
+def _names(starts: Sequence[int], lo: int, hi: int) -> bool:
+    """Whether one of ``starts`` (ascending) lies in ``[lo, hi)``."""
+    n = bisect.bisect_left(starts, lo)
+    return n < len(starts) and starts[n] < hi
 
 
 def _run_reaches(
@@ -1641,20 +1662,7 @@ def _run_reaches(
     if not times:
         return False
     earliest, latest = window
-    return min(times) <= (latest or _LATEST_INSTANT) and max(times) >= earliest
-
-
-def _shifted_calls(calls: Sequence[TripCall], shift: timedelta) -> list[TripCall]:
-    """Return calls moved by ``shift`` (a call moved past datetime goes untimed)."""
-    seconds = round(shift.total_seconds())
-    return [
-        replace(
-            call,
-            arrival=_shifted(call.arrival, seconds),
-            departure=_shifted(call.departure, seconds),
-        )
-        for call in calls
-    ]
+    return _by_end(min(times), latest) and max(times) >= earliest
 
 
 def _replacing(
@@ -2459,7 +2467,7 @@ def _in_window(call: RealtimeCall, end: datetime | None) -> bool:
     schedule) its predicted time, at or before ``end``.
     """
     when = call.scheduled_departure or call.departure or call.arrival
-    return end is None or when is None or when <= end
+    return when is None or _by_end(when, end)
 
 
 def _realtime_rows(
@@ -2800,8 +2808,10 @@ def _utc_window(
     it never does. A naive datetime names no instant at all. ``grace``
     must not be negative, and the window must open where service days can
     be dated: ``start - grace`` no earlier than 0001-01-03 00:00 UTC, and
-    ``start`` itself before 9999-12-01 00:00 UTC (that instant excluded);
-    a later ``end`` reads to its end.
+    ``start`` itself before 9999-12-01 00:00 UTC (that instant excluded).
+    No row of any kind -- scheduled, detoured or realtime-only -- falls
+    after that instant (see ``_by_end``): an ``end`` past it reads to it,
+    as an open-ended query does.
     """
     if grace < timedelta(0):
         raise ValueError(f"grace must not be negative, got {grace!r}")
@@ -2828,7 +2838,17 @@ def _utc_window(
             f"start - grace must be at or after {_EARLIEST_INSTANT}, and start "
             f"before {_LATEST_INSTANT}; got start={start!r}, grace={grace!r}"
         )
-    return utc_start, utc_end
+    return utc_start, None if utc_end is None else min(utc_end, _LATEST_INSTANT)
+
+
+def _by_end(when: datetime, end: datetime | None) -> bool:
+    """Whether a row at ``when`` falls by a query's ``end``.
+
+    The one end every row keeps, scheduled, detoured or realtime-only:
+    ``end`` when given (``_utc_window`` caps it), else 9999-12-01 00:00
+    UTC, past which no scan of the schedule reads.
+    """
+    return when <= (end or _LATEST_INSTANT)
 
 
 def _require_flags(**flags: object) -> None:
@@ -3582,6 +3602,11 @@ class TransitFeedHandle:
         # its next checkpoint, its transfer's waiting read aborted -- and its
         # result is never published.
         self._closing = _Closing()
+        # close() marks the handle closed and reads the index it releases,
+        # and a refresh checks that mark and publishes its index, each as
+        # one step under this lock -- close() may run on any thread -- so a
+        # refresh publishes only on a handle close() has not yet read.
+        self._publish_lock = threading.Lock()
         self._refresh_lock = asyncio.Lock()
         # Per-url parsed messages, reused only as the producer allows: within
         # its declared freshness (RFC 9111), after a 304, or -- opted into
@@ -4814,7 +4839,9 @@ class TransitFeedHandle:
         that operates (see below) -- it is a scheduled run on a new
         schedule, and replaces nothing. A run of an exact_times=0 trip, at
         whatever start, stands in for the repetition whose headway slot
-        holds it (see :meth:`StaticIndex.slot_runs`). A run the detours of
+        holds it (see :meth:`StaticIndex.slot_runs`), and the start_times
+        of ``modifications`` name runs the same way (:func:`_applicable`). A
+        run the detours of
         ``modifications`` select is rebuilt (see :meth:`_detoured_runs`;
         ``rt_stops`` define any stop only realtime does, and only runs that
         can reach ``wanted_stops`` within ``window``, when given, are
@@ -4974,7 +5001,10 @@ class TransitFeedHandle:
             """Return the run as the detours selecting it rebuild it, if any do."""
             run = slot.run
             applicable = _applicable(
-                modifications, run.source_trip_id, run.service_date, run.start_secs
+                modifications,
+                run.source_trip_id,
+                run.service_date,
+                (slot.slot_start, slot.slot_end),
             )
             calls = (
                 _modified_calls(run, applicable, realtime_stops, stops_by_id)
@@ -5388,8 +5418,7 @@ class TransitFeedHandle:
                     batch_routes,
                     batch_headsigns,
                 )
-                if dep.departure >= start - grace
-                and (end is None or dep.departure <= end)
+                if dep.departure >= start - grace and _by_end(dep.departure, end)
             ]
             # Per query, the last instant a matching departure can occur
             # (None: never) bounds how far the scan reads: a scheduled one,
@@ -5868,8 +5897,7 @@ class TransitFeedHandle:
                 origin_stop_id,
                 destination_stop_id,
             )
-            if trip.departure >= start - grace
-            and (end is None or trip.departure <= end)
+            if trip.departure >= start - grace and _by_end(trip.departure, end)
         }
         read_from = start - grace
         for horizon, final in _horizons(start, end, ceiling):
@@ -6240,11 +6268,10 @@ class TransitFeedHandle:
         place of its schedule, so a call the detour removed never shows
         either, wherever the window ends.
 
-        Returned are the runs built here: a plain trip's on every day an
-        entity names, each rebuilt once and moved to every day it runs
-        (GTFS times are offsets from the day's start, and a detour only
-        adds offsets), and a frequency trip's repetitions one by one where
-        an entity names them by start or TripUpdates address them. Every
+        Returned are the runs built here, each from its own day's schedule:
+        a plain trip's on every day an entity names, and a frequency trip's
+        repetitions one by one where an entity names them by start or
+        TripUpdates address them. Every
         other repetition of a frequency trip an entity names with no
         start_times -- however many -- is left to a :class:`_Repeating`
         per trip and day, rebuilt only as a query reaches it (see
@@ -6274,7 +6301,7 @@ class TransitFeedHandle:
         frequency = await self._index_read(self._index.frequency_templates, source_ids)
         plain_starts = await self._index_read(self._index.plain_trip_starts, source_ids)
         named, every, listed = _detour_selection(
-            modifications, frequency, set(source_ids)
+            modifications, frequency, frozenset(source_ids)
         )
         # A repetition TripUpdates address carries its predictions onto its
         # rebuild: built here too.
@@ -6284,57 +6311,49 @@ class TransitFeedHandle:
             if key[1] is not None and key[2] is not None and (key[0], key[1]) in every
         }
         named.update(addressed.values())
-        days = await self._index_read(self._index.run_days, sorted(named))
-        first_day: dict[str, date] = {}
-        for trip_id, service_date, _ in days:
-            first_day.setdefault(trip_id, service_date)
-        templates = {
-            instance.trip_id: instance
-            for instance in await self._index_read(
-                self._index.instance_trip_calls, sorted(first_day.items())
-            )
-        }
-        rebuilt: dict[tuple[str, tuple[int, ...]], list[TripCall] | None] = {}
         no_update = TripUpdateEntry(
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
         trips: list[RealtimeTrip] = []
-        for trip_id, service_date, day_start in days:
-            template = templates.get(trip_id)
-            if template is None:
-                continue  # no calls: no run a detour could rebuild
-            source = template.source_trip_id
-            key = _run_key((source, template.start_secs), service_date)
+        # Each run from its own day's schedule: a detour's time with an
+        # instant on one day may have none on another (near either end of
+        # datetime), so no run is another day's moved. Every run here is one
+        # the message names, by trip and day or by its update.
+        for instance in await self._index_read(
+            self._index.instance_trip_calls, sorted(named)
+        ):
+            source = instance.source_trip_id
+            key = _run_key((source, instance.start_secs), instance.service_date)
+            start = (
+                instance.start_secs
+                if instance.start_secs is not None
+                else plain_starts.get(source)
+            )
             applicable = _applicable(
                 modifications,
                 source,
-                service_date,
-                template.start_secs
-                if template.start_secs is not None
-                else plain_starts.get(source),
+                instance.service_date,
+                None
+                if start is None
+                else (
+                    start,
+                    frequency[source].repetitions.slot_end(start)
+                    if instance.start_secs is not None
+                    else start + 1,
+                ),
             )
             if not applicable or key in removed:
                 continue
-            cache_key = (trip_id, tuple(id(m) for m in applicable))
-            if cache_key not in rebuilt:
-                calls = _modified_calls(template, applicable, rt_stops, stops_by_id)
-                rebuilt[cache_key] = None if calls == template.calls else calls
-            detoured = rebuilt[cache_key]
-            if detoured is None:
+            calls = _modified_calls(instance, applicable, rt_stops, stops_by_id)
+            if calls == instance.calls:
                 continue
-            shift = day_start - template.day_start_utc
-            today = _shifted_calls(detoured, shift)
-            if not _run_reaches(today, window):
+            if not _run_reaches(calls, window):
                 # Outside the window: none of its calls show, but the
                 # detour still replaces its schedule (see above).
-                today = []
-            run = replace(
-                template,
-                service_date=service_date,
-                day_start_utc=day_start,
-                calls=_shifted_calls(template.calls, shift),
+                calls = []
+            trips.append(
+                _detoured_run(instance, calls, updates.trips.pop(key, no_update))
             )
-            trips.append(_detoured_run(run, today, updates.trips.pop(key, no_update)))
         # The repetitions built one by one, or not at all.
         handled = listed
         for trip, day, start in (*removed, *addressed):
@@ -6940,55 +6959,43 @@ class TransitFeedHandle:
         Returns False, closing the new index, when the handle was closed
         before the publish, and True once it is published, a close landing
         later included (that close releases the new index); a cancel while
-        waiting for the swap closes it too.
+        waiting for the swap closes it too. The check and the publish are
+        one step against close()'s, from whatever thread it runs (see
+        ``_publish_lock``): a close either comes first and is seen, or
+        reads -- and releases -- the index published.
         """
         new_index, snapshot = loaded.index, loaded.snapshot
         published = False
         try:
             async with self._guard.writer():
-                if self._closed:
-                    # Closed on the loop: a fresh connection no query has
-                    # used closes at once.
-                    new_index.close()
-                    return False
-                old_index = self._index
-                if static_feed is not None:
-                    self._static_feed = static_feed
-                (
-                    self._index,
-                    self._snapshot,
-                    self._stops,
-                    self._routes,
-                    self._agencies,
-                    self._feed_info,
-                    self._flex,
-                ) = (
-                    new_index,
-                    snapshot,
-                    snapshot.stops,
-                    snapshot.routes,
-                    snapshot.agencies,
-                    snapshot.feed_info,
-                    snapshot.flex,
-                )
-                published = True
-                # The refresh's result is fixed here, at the publish: a
-                # close before it published nothing (False), one after it
-                # leaves the new index standing (True), released by the
-                # close as any served index is.
-                closed_first = self._closing.is_set()
-                if closed_first:
-                    # An off-loop close() (which sets this before reading
-                    # the index) read the old index between the check
-                    # above and the publish, and closed that one: the new
-                    # one is closed as close() would, before any await, so
-                    # a cancel at the await below can't leak it (closing an
-                    # index twice is harmless). A close() setting this from
-                    # here on reads, and closes, the new index itself.
-                    self._close_on_read_lock(new_index)
+                with self._publish_lock:
+                    if self._closed:
+                        # A fresh connection no query has used closes at
+                        # once.
+                        new_index.close()
+                        return False
+                    old_index = self._index
+                    if static_feed is not None:
+                        self._static_feed = static_feed
+                    (
+                        self._index,
+                        self._snapshot,
+                        self._stops,
+                        self._routes,
+                        self._agencies,
+                        self._feed_info,
+                        self._flex,
+                    ) = (
+                        new_index,
+                        snapshot,
+                        snapshot.stops,
+                        snapshot.routes,
+                        snapshot.agencies,
+                        snapshot.feed_info,
+                        snapshot.flex,
+                    )
+                    published = True
                 await asyncio.to_thread(_serialized, self._read_lock, old_index.close)
-                if closed_first:
-                    return False
         except asyncio.CancelledError:
             if not published:
                 # Closed on the loop, as a cancel can't await: a fresh
@@ -7469,8 +7476,12 @@ class TransitFeedHandle:
         aborted.
         """
         self._closing.set()
-        self._closed = True
-        self._close_on_read_lock(self._index)
+        # One step against a refresh's publish (see _publish_lock): the
+        # index read here is the last one the handle serves.
+        with self._publish_lock:
+            self._closed = True
+            index = self._index
+        self._close_on_read_lock(index)
 
     def _close_on_read_lock(self, index: StaticIndex) -> asyncio.Future[object] | None:
         """Close ``index`` in its turn on the read lock, without waiting.

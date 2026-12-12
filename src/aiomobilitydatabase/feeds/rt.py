@@ -517,11 +517,13 @@ class Modification:
 class TripModifications:
     """Modifications applying to a set of trip instances."""
 
-    trip_ids: list[str]
+    trip_ids: frozenset[str]  # looked up per run, never walked
     service_dates: frozenset[date]  # never empty: the spec requires them
-    # The start_times that parse; None where the entity lists none (every
-    # run of its trips), empty where none of those it lists parses (none).
-    start_secs: frozenset[int] | None
+    # The start_times that parse, ascending and each once: one sequence
+    # every trip of the entity shares, searched (never walked) per run.
+    # None where the entity lists none (every run of its trips), empty
+    # where none of those it lists parses (none).
+    start_secs: tuple[int, ...] | None
     modifications: list[Modification]
 
 
@@ -644,14 +646,20 @@ def trip_modifications_from_message(
         # nothing: it is never widened to every run.
         stated = [raw for raw in modifications.start_times if plain_text(raw)]
         starts = (
-            frozenset(
-                secs for raw in stated if (secs := _lenient_start_secs(raw)) is not None
+            tuple(
+                sorted(
+                    {
+                        secs
+                        for raw in stated
+                        if (secs := _lenient_start_secs(raw)) is not None
+                    }
+                )
             )
             if stated
             else None
         )
         for selected in modifications.selected_trips:
-            if trip_ids := [t for t in selected.trip_ids if plain_text(t)]:
+            if trip_ids := frozenset(t for t in selected.trip_ids if plain_text(t)):
                 found.append(
                     TripModifications(
                         trip_ids=trip_ids,

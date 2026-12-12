@@ -1742,44 +1742,60 @@ async def test_a_close_while_the_scratch_directory_is_made_sends_no_get(
 
 
 class _ClosingSnapshot:
-    """A snapshot whose read during the publish closes the handle first.
+    """A snapshot whose read during the publish closes the handle off the loop.
 
-    The close then reads the handle's index before the swap assigns the new
-    one, as an off-loop ``close()`` racing the swap can.
+    ``close()`` runs on a thread of its own, as Home Assistant may call
+    it, in the middle of the swap's publish; the read waits for it to end,
+    or to be held off (``waited``), before the publish goes on.
     """
+
+    waited = 0.5
 
     def __init__(self, real: Any, handle: TransitFeedHandle) -> None:
         self._real = real
         self._handle = handle
+        self.closer: threading.Thread | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
     @property
     def stops(self) -> Any:
-        self._handle.close()
+        if self.closer is None:
+            self.closer = threading.Thread(target=self._handle.close, daemon=True)
+            self.closer.start()
+            self.closer.join(self.waited)
         return self._real.stops
 
 
-async def test_a_close_racing_the_publish_closes_the_new_index(
+async def test_an_off_loop_close_racing_the_publish_sees_it_or_comes_first(
     mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A close() from another thread, landing inside the swap's publish,
+    is either seen by it (nothing published, False) or held off until the
+    publish ends and releases the index published (True): the refresh's
+    answer is what it did, and no index is left open."""
     _serve_zip(mock_api)
     async with MobilityFeedsClient() as client:
         handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        old_index = handle._index
         swap = TransitFeedHandle._swap_index
-        published: list[StaticIndex] = []
+        raced: list[tuple[StaticIndex, _ClosingSnapshot]] = []
 
         async def racing(self: TransitFeedHandle, loaded: Any, *args: Any) -> bool:
-            published.append(loaded.index)
-            raced = dataclasses.replace(
-                loaded, snapshot=_ClosingSnapshot(loaded.snapshot, self)
+            snapshot = _ClosingSnapshot(loaded.snapshot, self)
+            raced.append((loaded.index, snapshot))
+            return await swap(
+                self, dataclasses.replace(loaded, snapshot=snapshot), *args
             )
-            return await swap(self, raced, *args)
 
         monkeypatch.setattr(TransitFeedHandle, "_swap_index", racing)
         _serve_zip(mock_api, body=_zip_with_extra_stop())
-        assert await handle.refresh_static() is False
-    (new_index,) = published
-    with pytest.raises(sqlite3.ProgrammingError):
-        new_index._conn.execute("SELECT 1")
+        published = await handle.refresh_static()
+    [(new_index, snapshot)] = raced
+    assert snapshot.closer is not None
+    await asyncio.to_thread(snapshot.closer.join, 5)
+    assert published is (handle._index is new_index)
+    for index in (old_index, new_index):
+        with pytest.raises(sqlite3.ProgrammingError):
+            index._conn.execute("SELECT 1")

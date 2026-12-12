@@ -49,7 +49,7 @@ from aiomobilitydatabase.feeds.transit import (
     _horizons,
 )
 
-from tests.feeds.repetitions import concrete_trip_ids
+from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_properties import _index_from_zip_bytes, _random_gtfs_zip
 
 _SETTINGS = settings(
@@ -218,6 +218,7 @@ async def _uncapped[T](
         source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
         concrete = concrete_trip_ids(index, source_ids)
         plain_starts = index.plain_trip_starts(source_ids)
+        slots = start_slots(index, source_ids)
         runs = {
             (trip_id, service_date)
             for mod in modifications
@@ -235,9 +236,7 @@ async def _uncapped[T](
                 modifications,
                 source,
                 instance.service_date,
-                instance.start_secs
-                if instance.start_secs is not None
-                else plain_starts.get(source),
+                run_slot(slots, plain_starts, source, instance.start_secs),
             )
             run = (source, instance.service_date, instance.start_secs)
             if not applicable or run in removed:

@@ -1526,6 +1526,44 @@ class _Repetitions:
         later = self._index.first_after(secs)
         return min([*running, later] if later is not None else running, default=None)
 
+    def slot_end(self, start: int) -> int:
+        """Return where the starts naming the repetition at ``start`` end.
+
+        A realtime start names an exact_times=0 repetition anywhere in its
+        headway slot -- from its start for one headway, never past the
+        trip's next repetition (see :meth:`StaticIndex.slot_runs`) -- and
+        any other repetition only at its own start. Excluded.
+        """
+        row = self.row_of(start)
+        assert row is not None
+        if row.exact_times != 0:
+            return start + 1
+        following = self.earliest_from(start + 1)
+        end = start + row.headway
+        return end if following is None else min(end, following)
+
+    def named_by(self, starts: Sequence[int]) -> Iterator[int]:
+        """Yield each repetition one of ``starts`` (ascending) names, ascending.
+
+        Searched, never walked: each step finds the next listed start by
+        bisection and either names the repetition whose slot holds it
+        (:meth:`slot_end`) or moves on to the next repetition, so the work
+        is O(log S) per repetition visited, however many starts lie
+        between.
+        """
+        n = 0
+        while n < len(starts):
+            secs = starts[n]
+            start = self.latest_by(secs)
+            if start is not None and secs < (end := self.slot_end(start)):
+                yield start
+                n = bisect.bisect_left(starts, end, n)
+                continue
+            following = self.earliest_from(secs + 1)
+            if following is None:
+                return
+            n = bisect.bisect_left(starts, following, n)
+
 
 # The most digits a stored start can have: SQLite's largest integer has 19.
 _START_DIGITS = 19
@@ -1907,11 +1945,14 @@ class SlotRun(NamedTuple):
 
     ``run`` is the trip at the run's own start: its slot repetition's calls
     moved there, under the run's own synthetic id. ``slot_start`` is that
-    repetition's start, the scheduled run it stands in for.
+    repetition's start, the scheduled run it stands in for, and
+    ``slot_end`` where the starts naming it end (excluded; see
+    :meth:`_Repetitions.slot_end`).
     """
 
     slot_start: int
     run: TripInstanceCalls
+    slot_end: int
 
 
 class FrequencyTemplate(NamedTuple):
@@ -3761,7 +3802,7 @@ class StaticIndex:
         """
         keys = [key for key in keys if key[1] is not None and key[2] is not None]
         trips = self._frequency_trips_of(source for source, _day, _secs in keys)
-        taken: dict[K, tuple[int, str, date]] = {}
+        taken: dict[K, tuple[int, int, str, date]] = {}
         for key in keys:
             source, day, secs = key
             assert day is not None and secs is not None
@@ -3774,16 +3815,16 @@ class StaticIndex:
             row = repetitions.row_of(start)
             assert row is not None
             # Exact times: a run of its own, no slot.
-            if row.exact_times == 0 and secs < start + row.headway:
-                taken[key] = (start, repetition_trip_id(source, start), day)
+            if row.exact_times == 0 and secs < (end := repetitions.slot_end(start)):
+                taken[key] = (start, end, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
             for run in self.instance_trip_calls(
-                {(trip_id, day) for _start, trip_id, day in taken.values()}
+                {(trip_id, day) for _start, _end, trip_id, day in taken.values()}
             )
         }
         found: dict[K, SlotRun] = {}
-        for key, (start, trip_id, day) in taken.items():
+        for key, (start, end, trip_id, day) in taken.items():
             source, _day, secs = key
             assert secs is not None
             run = runs.get((trip_id, day))
@@ -3805,6 +3846,7 @@ class StaticIndex:
                         for call in run.calls
                     ],
                 ),
+                end,
             )
         return found
 
