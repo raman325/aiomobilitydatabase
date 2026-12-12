@@ -635,8 +635,9 @@ def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
     """
     shared: dict[str, str] = {}
     merged: dict[str, dict[str, str]] = {}
-    # Tables merge in a fixed order (None first, then by key as listed),
-    # so two naming one endpoint differently never depend on listing order.
+    # Tables merge in a fixed order (None first, then the keys sorted as
+    # text), so two naming one endpoint differently never depend on listing
+    # order: of " en" and "en", "en"'s entry wins.
     for key in sorted(tables, key=lambda key: (key is not None, str(key))):
         tag = language_tag(key)
         if tag is None:

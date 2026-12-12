@@ -94,7 +94,7 @@ from aiomobilitydatabase.feeds.transit import (
     group_stations,
 )
 
-from tests.feeds._blank import is_blank
+from tests.feeds._blank import is_blank, trim
 from tests.feeds.fixtures import (
     _FILES,
     GTFS_FEED,
@@ -866,11 +866,11 @@ def test_localized_is_total(value: object) -> None:
 
 @given(
     entries=st.lists(
-        _localized_entry(st.sampled_from(["de", "fr", "es"])),
+        _localized_entry(st.sampled_from(["de", "fr", "es", " de", " "])),
         min_size=1,
         max_size=4,
     ),
-    en_entry=_localized_entry(st.just("en")),
+    en_entry=_localized_entry(st.sampled_from(["en", " en", "en-US\t"])),
     include_en=st.booleans(),
 )
 def test_localized_prefers_en_else_first(
@@ -1149,6 +1149,12 @@ def test_station_merge_invariants(
             assert station.is_renting is None
 
 
+# Text at the edge of the blank rule, drawn often so every run meets it:
+# characters at or below U+0020 alone are blank (U+001B among them); other
+# Unicode whitespace is the value's.
+_EDGE_TEXT = ["\x1b", " \t", "\x00", "\u3000", "\xa0", " S1"]
+
+
 def _maybe_fill_vehicle_entity(
     entity: gtfs_realtime_pb2.FeedEntity, data: st.DataObject
 ) -> dict[str, object]:
@@ -1174,10 +1180,14 @@ def _maybe_fill_vehicle_entity(
         entity.vehicle.trip.trip_id = data.draw(st.text(max_size=6))
     if data.draw(st.booleans()):
         entity.vehicle.vehicle.id = data.draw(st.text(max_size=6))
-    license_plate = data.draw(st.none() | st.text(min_size=1, max_size=8))
+    license_plate = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=8)
+    )
     if license_plate is not None:
         entity.vehicle.vehicle.license_plate = license_plate
-    stop_id = data.draw(st.none() | st.text(min_size=1, max_size=6))
+    stop_id = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=6)
+    )
     if stop_id is not None:
         entity.vehicle.stop_id = stop_id
     stop_sequence = data.draw(st.none() | st.integers(0, 50))
@@ -1217,11 +1227,11 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        # A blank id or plate (whitespace only) is none.
-        "stop_id": stop_id if stop_id and stop_id.strip() else None,
+        # A blank id or plate (characters at or below U+0020 only) is none.
+        "stop_id": stop_id if stop_id and not is_blank(stop_id) else None,
         "current_stop_sequence": stop_sequence,
         "license_plate": (
-            license_plate if license_plate and license_plate.strip() else None
+            license_plate if license_plate and not is_blank(license_plate) else None
         ),
     }
 
@@ -4172,8 +4182,10 @@ def test_great_circle_along_a_meridian_equals_arc_length(
 @given(
     entries=st.lists(
         st.tuples(
-            st.sampled_from(["", "Bonjour", "Hello", "Hallo"]),
-            st.sampled_from(["de", "fr", "en", "EN", "en-US", "eng", ""]),
+            st.sampled_from(["", " \x1b", "Bonjour", "Hello", "Hallo", "\u3000"]),
+            st.sampled_from(
+                ["de", "fr", "en", "EN", "en-US", "en_GB", " en\t", "eng", "", " "]
+            ),
         ),
         max_size=5,
     )
@@ -4184,16 +4196,24 @@ def test_first_translation_follows_the_spec_order(
     """TranslatedString: the (default UI language) English translation --
     any tag whose primary subtag is "en" -- else "If some translation has
     an unspecified language code, that translation is picked", else the
-    first; a translation without text is none, and none at all is None.
-    "eng" is not English's BCP 47 primary subtag.
+    first; a translation without text (blank: at or below U+0020 only)
+    is none, and none at all is None. A tag is read trimmed, so " " is
+    unspecified and " en\t" English. "eng" is not English's BCP 47
+    primary subtag.
     """
     translated = gtfs_realtime_pb2.TranslatedString()
     for text, language in entries:
         entry = translated.translation.add()
         entry.text = text
         entry.language = language
-    usable = [(text, language) for text, language in entries if text]
-    english = [t for t, lang in usable if lang.split("-")[0].casefold() == "en"]
+    usable = [
+        (text, trim(language)) for text, language in entries if not is_blank(text)
+    ]
+    english = [
+        t
+        for t, lang in usable
+        if lang.replace("_", "-").split("-")[0].casefold() == "en"
+    ]
     unspecified = [t for t, lang in usable if not lang]
     expected = (english or unspecified or [t for t, _ in usable] or [None])[0]
     assert _first_translation(translated) == expected
@@ -6107,13 +6127,37 @@ def test_arrivals_route_filter_matches_oracle(
 
 # --- GBFS discovery-document and endpoint-preference properties --------------
 
+# A feed entry the library reads.
+_USABLE_FEED: st.SearchStrategy[object] = st.fixed_dictionaries(
+    {
+        "name": st.sampled_from(
+            [
+                "system_information",
+                "station_status",
+                "free_bike_status",
+                "vehicle_status",
+            ]
+        ),
+        "url": st.sampled_from(
+            ["https://e.com/a", "https://e.com/b", "https://e.com/c"]
+        ),
+    }
+)
+
 _DISCOVERY_FEED_ENTRY: st.SearchStrategy[object] = st.one_of(
+    _USABLE_FEED,
     st.fixed_dictionaries(
         {
             "name": st.sampled_from(
-                ["system_information", "station_status", "free_bike_status", ""]
+                [
+                    "system_information",
+                    "station_status",
+                    "free_bike_status",
+                    "",
+                    " \x1b",  # blank: at or below U+0020 only
+                ]
             ),
-            "url": st.sampled_from(["https://e.com/a", "https://e.com/b", ""]),
+            "url": st.sampled_from(["https://e.com/a", "https://e.com/b", "", "\t"]),
         }
     ),
     st.fixed_dictionaries(
@@ -6124,19 +6168,32 @@ _DISCOVERY_FEED_ENTRY: st.SearchStrategy[object] = st.one_of(
 )
 
 
+# 2.x language keys as producers write them: padded tags name their
+# language, a blank one names none, and "en-US" is English beside "en".
+_DISCOVERY_TAGS = ["en", " en", "en-US", "fr", "fr\t", "de", "", " "]
+
+# The library's preference, English: the tags above whose primary subtag
+# is "en", as read (trimmed).
+_ENGLISH_TAGS = {"en", "en-US"}
+
+
 def _draw_language_blocks(data: st.DataObject) -> dict[str, object]:
     """Drawn 2.x ``data`` payload: language -> feeds block / junk."""
     languages = data.draw(
-        st.lists(
-            st.sampled_from(["en", "fr", "de"]), min_size=1, max_size=3, unique=True
-        )
+        st.lists(st.sampled_from(_DISCOVERY_TAGS), min_size=1, max_size=4, unique=True)
     )
     blocks: dict[str, object] = {}
     for language in languages:
         block_kind = data.draw(
-            st.sampled_from(["feeds", "no_feeds", "bad_feeds", "garbage"])
+            st.sampled_from(
+                ["usable", "usable", "feeds", "no_feeds", "bad_feeds", "garbage"]
+            )
         )
-        if block_kind == "feeds":
+        if block_kind == "usable":  # often, so the pick has tables to weigh
+            blocks[language] = {
+                "feeds": data.draw(st.lists(_USABLE_FEED, min_size=1, max_size=4))
+            }
+        elif block_kind == "feeds":
             blocks[language] = {
                 "feeds": data.draw(st.lists(_DISCOVERY_FEED_ENTRY, max_size=4))
             }
@@ -6150,50 +6207,127 @@ def _draw_language_blocks(data: st.DataObject) -> dict[str, object]:
 
 
 def _usable(feeds: list[object]) -> dict[str, str]:
+    """A feeds list's name -> url table: both text, neither blank; the
+    last listing of a name wins."""
     return {
-        str(feed["name"]): str(feed["url"])
+        feed["name"]: feed["url"]
         for feed in feeds
-        if isinstance(feed, dict) and feed.get("name") and feed.get("url")
+        if isinstance(feed, dict)
+        and isinstance(feed.get("name"), str)
+        and not is_blank(feed["name"])
+        and isinstance(feed.get("url"), str)
+        and not is_blank(feed["url"])
     }
 
 
-def _expected_language_feeds(blocks: dict[str, object]) -> list[object]:
-    """Oracle language preference: "en" when its feeds LIST yields a usable
-    pair, else the first block (insertion order) whose list does, else
-    nothing."""
-    ordered = sorted(blocks.items(), key=lambda item: item[0] != "en")
-    for _language, block in ordered:
+def _expected_language_table(blocks: dict[str, object]) -> dict[str, str]:
+    """Oracle for a 2.x discovery document: one language's endpoints,
+    never a mix of two.
+
+    A tag is read trimmed, so blocks whose tags trim alike are one
+    language, merged in their keys' sorted order. A blank tag is no
+    language: its endpoints join the language read (whose own entries
+    win), and are read alone only when no language lists a usable one.
+    The language read: English, else the one whose table, the untagged
+    endpoints joined in, has the most names; ties go to the tag first in
+    sorted order. Never the listing order.
+    """
+    shared: dict[str, str] = {}
+    languages: dict[str, dict[str, str]] = {}
+    for key in sorted(blocks):
+        block = blocks[key]
         feeds = block.get("feeds") if isinstance(block, dict) else None
-        if isinstance(feeds, list) and _usable(feeds):
-            return list(feeds)
-    return []
+        if not isinstance(feeds, list):
+            continue
+        tag = trim(key)
+        (languages.setdefault(tag, {}) if tag else shared).update(_usable(feeds))
+    languages = {tag: table for tag, table in languages.items() if table}
+    if not languages:
+        return shared
+    candidates = sorted(languages.keys() & _ENGLISH_TAGS or languages)
+    # max() keeps the first of equals: the first tag in sorted order.
+    best = max(candidates, key=lambda tag: len(shared.keys() | languages[tag].keys()))
+    return {**shared, **languages[best]}
 
 
 @given(data=st.data())
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=300, deadline=None)
 def test_endpoints_from_discovery_layouts_oracle(data: st.DataObject) -> None:
     """Generated 3.x direct (``data.feeds``) and 2.x language-keyed
     (``data.<lang>.feeds``) discovery layouts -- with invalid entries,
-    blank names/urls, garbage language blocks, and feeds-less blocks --
-    resolve to exactly the oracle's name->url table (preferred language
-    first, else the first block whose feeds list yields a usable pair), and
-    FeedParseError
-    is raised IFF no usable feeds remain.
+    blank names/urls, garbage language blocks, feeds-less blocks, padded
+    and blank tags -- resolve to exactly the oracle's name->url table
+    (:func:`_expected_language_table` for 2.x), and FeedParseError is
+    raised IFF no usable feeds remain.
     """
     layout = data.draw(st.sampled_from(["3.x", "2.x"]))
     if layout == "3.x":
         chosen = data.draw(st.lists(_DISCOVERY_FEED_ENTRY, max_size=4))
         document: dict[str, object] = {"data": {"feeds": chosen}}
+        expected = _usable(chosen)
     else:
         blocks = _draw_language_blocks(data)
         document = {"data": blocks}
-        chosen = _expected_language_feeds(blocks)
-    expected = _usable(chosen)
+        expected = _expected_language_table(blocks)
     if expected:
         assert _endpoints_from_discovery(document) == expected
     else:
         with pytest.raises(FeedParseError):
             _endpoints_from_discovery(document)
+
+
+def _feeds(**urls: str) -> dict[str, object]:
+    return {"feeds": [{"name": name, "url": url} for name, url in urls.items()]}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        pytest.param(
+            {
+                "fr": _feeds(system_information="a"),
+                "en": {"feeds": []},
+                "de": _feeds(system_information="b"),
+            },
+            {"system_information": "b"},
+            id="tie-goes-to-the-sorted-tag-not-the-listed-one",
+        ),
+        pytest.param(
+            {
+                "": _feeds(system_information="s", station_status="s"),
+                "de": _feeds(system_information="d", station_status="d"),
+                "fr": _feeds(vehicle_status="f"),
+            },
+            {"system_information": "s", "station_status": "s", "vehicle_status": "f"},
+            id="size-counts-the-untagged-endpoints-joined-in",
+        ),
+        pytest.param(
+            {
+                "en": _feeds(system_information="b", station_status="c"),
+                " en": _feeds(system_information="a", vehicle_status="v"),
+                "fr": _feeds(
+                    system_information="f", station_status="f", vehicle_status="f"
+                ),
+            },
+            # One language: "en" sorts after " en", so its entry wins.
+            {"system_information": "b", "station_status": "c", "vehicle_status": "v"},
+            id="padded-tags-merge-in-sorted-key-order",
+        ),
+        pytest.param(
+            {" ": _feeds(system_information="u"), "fr": {"feeds": []}},
+            {"system_information": "u"},
+            id="untagged-alone-when-no-language-lists-any",
+        ),
+    ],
+)
+def test_discovery_oracle_cases(
+    blocks: dict[str, object], expected: dict[str, str]
+) -> None:
+    """Deterministic companions to the property above, for the cases its
+    draws reach least often: the oracle and the library both give the
+    hand-worked table."""
+    assert _expected_language_table(blocks) == expected
+    assert _endpoints_from_discovery({"data": blocks}) == expected
 
 
 @st.composite
