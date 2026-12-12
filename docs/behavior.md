@@ -649,8 +649,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
   DUPLICATED copies, and trips a TripModifications detour rebuilds (as on
   any of its days: where the detour has a trip call, as the schedule's
-  calls are where its trips call, whichever days they run) -- read as
-  `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  calls are where its trips call, whichever days they run; a detour only
+  where it rebuilds a run, so not where a later entity takes every run it
+  names) -- read as `get_arrivals` reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the
   call's `direction_id` -- at the stop and at the stop's parent station (a
   stop only realtime defines takes its parent from realtime, as rows do).

@@ -694,6 +694,98 @@ def test_a_run_two_detours_select_takes_only_the_later_one_s() -> None:
     _run(index, body, message)
 
 
+def _popup_then_delay(
+    popup: Sequence[tuple[str, Sequence[str]]],
+    delay: Sequence[tuple[str, Sequence[str]]],
+) -> gtfs_realtime_pb2.FeedMessage:
+    """Entities, each as (trip, its days in July 2026), a trip ``F@08:10:00``
+    naming one run by start: each of ``popup`` sends its trip by POPUP in
+    S1's place, then each of ``delay`` holds its trip a minute from S1 on."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for n, (trip, days) in enumerate([*popup, *delay]):
+        selection = message.entity.add(id=f"mod{n}").trip_modifications
+        trip_id, _, start = trip.partition("@")
+        selection.selected_trips.add().trip_ids.append(trip_id)
+        selection.service_dates.extend(f"202607{day}" for day in days)
+        if start:
+            selection.start_times.append(start)
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        if n < len(popup):
+            modification.end_stop_selector.stop_sequence = 2
+            replacement = modification.replacement_stops.add()
+            replacement.stop_id = "POPUP"
+            replacement.travel_time_to_stop = 300
+        else:
+            modification.propagated_modification_delay = 60
+    return message
+
+
+@pytest.mark.parametrize(
+    ("popup", "delay", "taken"),
+    [
+        # P's run of 07-30: the later entity takes it.
+        ([("P", ["30"])], [("P", ["30"])], False),
+        # The later takes 07-30's; the first still has 07-31's.
+        ([("P", ["30", "31"])], [("P", ["30"])], True),
+        # Every one of F's runs on 07-30 is the later entity's, the one the
+        # first names among them.
+        ([("F@08:10:00", ["30"])], [("F", ["30"])], False),
+        # The first names one of F's runs; the later names another.
+        ([("F", ["30"])], [("F@08:10:00", ["30"])], True),
+        # The later names the first's every run, by its start.
+        ([("F@08:10:00", ["30"])], [("F@08:10:00", ["30"])], False),
+    ],
+    ids=[
+        "the later takes its run",
+        "it keeps a day",
+        "every run is the later's",
+        "the later names another",
+        "the later names its own",
+    ],
+)
+def test_an_alert_scope_takes_only_the_entity_a_run_takes(
+    popup: list[tuple[str, list[str]]],
+    delay: list[tuple[str, list[str]]],
+    taken: bool,
+) -> None:
+    """A board's alert scope holds where detoured runs call: those of the
+    entity each run takes -- the last selecting it -- alone. An entity a
+    later one overrides on every run it names sends none by POPUP, so
+    POPUP's board is in no scope of route R's; one still taking a run
+    does.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "P,00:00:00,00:00:00,S0,1\nP,00:10:00,00:10:00,S1,2\n"
+        + "P,00:20:00,00:20:00,S2,3\n"
+        + "F,08:00:00,08:00:00,S0,1\nF,08:10:00,08:10:00,S1,2\n"
+        + "F,08:20:00,08:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,08:20:00,600,1\n",
+    )
+    message = _popup_then_delay(popup, delay)
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        for sent in (message, _popup_then_delay(popup, []), _popup_then_delay([], [])):
+            [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [sent])
+            scopes.append(scope.entries)
+
+    _run(_build_index_from_files(files), body, message)
+    both, first_alone, neither = scopes
+    assert first_alone != neither  # the first alone sends its runs by POPUP
+    assert both == (first_alone if taken else neither)
+
+
 def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
     """One entity whose two SelectedTrips groups both name P delays it a
     minute from S0 on, once: P reaches S2 at 00:21, not 00:22.

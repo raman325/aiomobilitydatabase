@@ -226,8 +226,10 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
     dates, walked, every repetition of a trip listed, and each run's
     entity found by scanning them all for the last naming it. Nothing is
     left to rebuild as a query goes, so a lazy rebuild must answer the
-    same. The families (what scopes read, see :meth:`_Detours.every_run`)
-    come from the real method, which must then find no detoured run
+    same. Alert scopes read where those runs call, every one built, and
+    none of the families (:meth:`_Detours.every_run` answers nothing), so
+    they are the lazy scopes' reference too. The families still come
+    from the real method, which must then find no detoured run
     TripUpdates address that this one missed; and a query may rebuild no
     detoured run this one missed either (each lazily rebuilt run must
     change nothing), so the lazy path adds nothing to the answer.
@@ -314,7 +316,11 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
             }
             assert not missed, missed
 
+        async def every_run() -> list[Any]:
+            return []  # every run is built: scopes read those alone
+
         found._build = build
+        found.every_run = every_run
         return found
 
     handle._detoured_runs = every_run  # type: ignore[method-assign]

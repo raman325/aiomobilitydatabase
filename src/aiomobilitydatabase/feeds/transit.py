@@ -2390,6 +2390,15 @@ def _reference_start(template: FrequencyTemplate) -> int:
     return _latest_start(template) if first is None else first
 
 
+def _from_earliest(template: FrequencyTemplate) -> Iterator[int]:
+    """Yield a repeating trip's starts in a day, earliest first, as asked."""
+    repetitions = template.repetitions
+    start = repetitions.earliest_from(0)
+    while start is not None:
+        yield start
+        start = repetitions.earliest_from(start + 1)
+
+
 def _run_slot(
     template: FrequencyTemplate | None, first: int | None, start: int | None
 ) -> tuple[bool, tuple[int, int] | None]:
@@ -2593,6 +2602,8 @@ class _Detours:
     _removed: frozenset[TripUpdateKey] = frozenset()
     _handled: dict[tuple[str, date], set[int]] = field(default_factory=dict)
     _named: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
+    # Whether an entity's days are all a later one's (by order): see _takes.
+    _covers: dict[tuple[int, int], bool] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         updates = self.updates
@@ -2949,19 +2960,77 @@ class _Detours:
             default=None,
         )
 
-    def every_run(self) -> list[RealtimeTrip]:
+    async def _takes(self, family: _Family) -> bool:
+        """Whether ``family``'s entity rebuilds a run of its trip.
+
+        One on a day the trip's service runs, which no later entity takes
+        (see :class:`_Owners`) and realtime doesn't remove. Its days are
+        asked in order until one has such a run, but one a later entity
+        naming every run of the trip takes wherever it names the trip --
+        the same entity, on all its days: asked once per pair -- has none.
+        Overlaps the spec rules out ("a trip MUST NOT be assigned to more
+        than one TripModifications object" on a day) alone ask more than
+        a day or two.
+        """
+        claim, source = family.claim, family.source
+        for day in claim.dates_within(date.min, family.last):
+            claims = self.owners.day(source, day)
+            later = claims.whole
+            if later is not None and later.order > claim.order:
+                pair = (claim.order, later.order)
+                if pair not in self._covers:
+                    self._covers[pair] = claim.days <= later.days
+                if self._covers[pair]:
+                    return False  # taken wherever it names the trip
+                continue
+            if self._first_taken(family, claims, day) and (
+                await self._day_starts([(source, day)])
+            ):
+                return True
+        return False
+
+    def _first_taken(self, family: _Family, claims: _DayClaims, day: date) -> bool:
+        """Whether ``family``'s entity takes one of its trip's runs on ``day``.
+
+        Of those it names, the first neither a later entity names nor
+        realtime removes: each passed over is one of those, so the search
+        is bounded by them.
+        """
+        claim, source = family.claim, family.source
+        starts: Iterable[int | None]
+        if family.template is None:
+            starts = (None,)
+        elif claim.start_secs is not None:
+            starts = family.template.repetitions.named_by(claim.start_secs)
+        else:
+            starts = _from_earliest(family.template)
+        for start in starts:
+            _named, slot = family.slot(start)
+            if (
+                claims.owner(slot) is claim
+                and (source, day, start) not in self._removed
+            ):
+                return True
+        return False
+
+    async def every_run(self) -> list[RealtimeTrip]:
         """Return each trip as each entity's detour rebuilds it, on no day.
 
         For a question about where detoured runs call, not when (see
         :meth:`TransitFeedHandle.get_board_alerts`) -- as the schedule's
         part of the answer is where its trips call, whichever days they
-        run: each trip's reference run rebuilt (see :class:`_Family`).
+        run: each trip's reference run rebuilt (see :class:`_Family`), by
+        each entity that rebuilds one of its runs (see :meth:`_takes`).
+        An entity a later one overrides wherever it names the trip
+        rebuilds none, and is no part of the answer.
         """
         no_update = TripUpdateEntry(
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
         found = []
         for family in self.families:
+            if not await self._takes(family):
+                continue
             reference = family.reference
             calls = _modified_calls(
                 reference, family.claim.modifications, self.rt_stops, self.stops_by_id
@@ -7274,7 +7343,7 @@ class TransitFeedHandle:
                 )
                 # Where every detoured run calls: a repeating trip's runs
                 # each stood for by one with the same calls.
-                detoured = [*updates.realtime_trips, *detours.every_run()]
+                detoured = [*updates.realtime_trips, *await detours.every_run()]
                 for (stop_ids, route_ids), calls in zip(
                     boards, board_calls, strict=True
                 ):
