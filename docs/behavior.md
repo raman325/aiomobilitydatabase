@@ -406,7 +406,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one entity on a service date; where a feed assigns one anyway, each run
   takes the detour of the last entity selecting it, in feed order, as the
   later of two TripUpdates for a run wins: several entities' modifications
-  are never combined. A
+  are never combined. An entity's trips and dates select its runs whatever
+  its modifications, so one none of whose modifications applies (each
+  naming no call of the trip, or dropped as read) still takes them, and
+  leaves them on their schedule. A
   replacement stop without `travel_time_to_stop` is left out rather than
   given an interpolated time. A modification's selectors name calls of
   the trip's schedule before any detour: a `stop_sequence` names its call

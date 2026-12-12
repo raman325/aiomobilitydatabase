@@ -1913,15 +1913,28 @@ def test_lenient_start_secs(raw: str, expected: int | None) -> None:
     assert _lenient_start_secs(raw) == expected
 
 
-def test_trip_modifications_without_modifications_is_skipped() -> None:
-    """An entity selecting trips but describing no change is not a detour."""
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_trip_modifications_with_no_readable_modification_are_kept(
+    unreadable: bool,
+) -> None:
+    """An entity naming trips and dates is assigned them, whatever it does
+    to them: with no modification, or only one whose end selector is sent
+    empty (which names no span), it is kept with none, and changes nothing.
+    """
     message = gtfs_realtime_pb2.FeedMessage()
     message.header.gtfs_realtime_version = "2.0"
     entity = message.entity.add()
     entity.id = "empty-mod"
     entity.trip_modifications.selected_trips.add().trip_ids.append("T1")
     entity.trip_modifications.service_dates.append("20260730")
-    assert trip_modifications_from_message(message) == []
+    if unreadable:
+        modification = entity.trip_modifications.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.SetInParent()  # sent, but empty
+    [found] = trip_modifications_from_message(message)
+    assert found.trip_ids == {"T1"}
+    assert found.service_dates == {date(2026, 7, 30)}
+    assert found.modifications == []
 
 
 def test_trip_modifications_without_selected_trips_is_skipped() -> None:

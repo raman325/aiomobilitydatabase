@@ -3059,6 +3059,26 @@ def test_a_detour_modifies_only_days_its_trip_runs() -> None:
     assert [row[0] for row in _detoured_board(message)] == ["S0", "S3", "S2"]
 
 
+@pytest.mark.parametrize("later", ["names no call", "has an empty end"])
+def test_a_later_entity_that_changes_nothing_still_takes_the_run(later: str) -> None:
+    """Two entities assign T on 07-30: the later one takes the run, as
+    every run takes the last entity selecting it, whether its modification
+    names no call of T (stop_sequence 9) or is dropped as it is read (an
+    end selector sent empty): either way it changes nothing, so the first
+    entity's S3 does not show and T keeps its schedule.
+    """
+    message = _descriptor_message()
+    _detour(message, start=2, end=2, replacements=[("S3", 300)])
+    if later == "names no call":
+        _detour(message, start=9, end=9, replacements=[("S3", 300)])
+    else:
+        _detour(message, start=2, end=2, replacements=[("S3", 300)])
+        message.entity[-1].trip_modifications.modifications[
+            0
+        ].end_stop_selector.ClearField("stop_sequence")
+    assert [row[0] for row in _detoured_board(message)] == ["S0", "S1", "S2"]
+
+
 def test_a_modification_with_an_empty_end_selector_is_dropped() -> None:
     """A StopSelector's fields "cannot be both empty": an end selector sent
     empty names no end, so the modification names no span and is not
