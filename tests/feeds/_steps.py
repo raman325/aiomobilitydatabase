@@ -66,4 +66,9 @@ def steps_taken[T](call: Callable[[], T], budget: int) -> tuple[T, int]:
         monitoring.register_callback(tool, monitoring.events.LINE, None)
         monitoring.register_callback(tool, monitoring.events.JUMP, None)
         monitoring.free_tool_id(tool)
-    return result, next(counter) - 1
+    taken = next(counter) - 1
+    # The one raise can land where the library or asyncio swallows it (a
+    # loop callback, a thread's excepthook): the count still tells.
+    if taken > budget:
+        raise OverBudgetError(f"past {budget} steps")
+    return result, taken

@@ -542,7 +542,7 @@ class StopArrival:
     handful of copied columns, so platform codes, coordinates, route
     colours and the rest are reachable without a second lookup; use
     ``route.display_name``/``stop.name`` for the human-readable strings.
-    ``stop_id``/``route_id`` stay as the raw ids a feed referenced, which
+    ``stop_id``/``route_id`` stay the ids a feed referenced (read trimmed), which
     is what RT rows and filters key on, and a ``route_id`` naming a route
     absent from routes.txt leaves ``route`` None rather than inventing
     one. ``direction_id`` stays a raw int (0/1 with feed-defined meaning),
@@ -827,7 +827,7 @@ class VehiclePosition:
     position or without: the spec doesn't tie them to the fix.
 
     ``stop_id``/``current_stop_sequence`` identify the vehicle's current
-    stop as the producer sent them (raw, unresolved). ``current_status``
+    stop as the producer sent them (read trimmed, unresolved). ``current_status``
     describes the vehicle's relationship to the stop
     ``current_stop_sequence`` names: it is "Ignored if
     current_stop_sequence is missing" (None), and with one an unset status

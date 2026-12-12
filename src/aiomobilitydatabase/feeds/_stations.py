@@ -55,7 +55,7 @@ def group_stations(
             if parent is not None and parent.location_type is StopLocationType.STATION
             else None
         )
-        # A blank name (kept as the feed gives it) is none.
+        # A blank name is none.
         name = plain_text(station_name) or plain_text(stop.name)
         if name is not None:
             names.setdefault(key, name)

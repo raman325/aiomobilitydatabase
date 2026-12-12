@@ -1,5 +1,6 @@
 """Tests for the step meter the complexity bounds count with."""
 
+import contextlib
 import math
 
 import pytest
@@ -45,3 +46,15 @@ def test_the_budget_stops_the_library_once() -> None:
     with pytest.raises(OverBudgetError, match="past 100 steps"):
         steps_taken(lambda: read().send(None), budget=100)
     assert guard._readers == 0
+
+
+def test_a_swallowed_budget_raise_still_fails_the_count() -> None:
+    """The one raise past the budget can land where it is swallowed; the
+    count, past the budget, still fails the call."""
+
+    def swallowing() -> None:
+        with contextlib.suppress(OverBudgetError):
+            polygon_is_valid([_ring(64)])
+
+    with pytest.raises(OverBudgetError, match="past 10 steps"):
+        steps_taken(swallowing, budget=10)

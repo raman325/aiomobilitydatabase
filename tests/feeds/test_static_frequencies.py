@@ -261,6 +261,9 @@ _SECS = st.integers(-5, 130)
 @example([_FrequencyRow(0, 20, 10, 0)], None, None, 0, [0, 10])
 # A name between slots leads to the next repetition, starting at hi itself.
 @example([_FrequencyRow(0, 30, 10, 1)], None, 10, 0, [5, 10])
+# The search stops past hi, and starts at lo itself (a name at lo counts).
+@example([_FrequencyRow(0, 30, 10, 1)], None, 5, 0, [10])
+@example([_FrequencyRow(0, 30, 10, 1)], 10, None, 0, [10])
 def test_repetitions_answer_as_their_rows_read_one_by_one(
     rows: list[_FrequencyRow],
     lo: int | None,
