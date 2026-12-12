@@ -786,6 +786,104 @@ def test_an_alert_scope_takes_only_the_entity_a_run_takes(
     assert both == (first_alone if taken else neither)
 
 
+def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
+    """F repeats every ten minutes from 08:00 at exact times, every run
+    held a minute from S1 on; a TripUpdate names F at 08:05, which no
+    repetition starts at: it is no run's, so every run keeps its detour
+    alone, as with no update at all.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,09:00:00,600,1\n",
+    )
+
+    def message(update: bool) -> gtfs_realtime_pb2.FeedMessage:
+        sent = gtfs_realtime_pb2.FeedMessage()
+        sent.header.gtfs_realtime_version = "2.0"
+        selection = sent.entity.add(id="mod").trip_modifications
+        selection.selected_trips.add().trip_ids.append("F")
+        selection.service_dates.append("20260730")
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.propagated_modification_delay = 60
+        if update:
+            trip_update = sent.entity.add(id="tu").trip_update
+            trip_update.trip.trip_id = "F"
+            trip_update.trip.start_date = "20260730"
+            trip_update.trip.start_time = "08:05:00"
+            stop_update = trip_update.stop_time_update.add(stop_sequence=3)
+            stop_update.departure.delay = 240
+        return sent
+
+    boards = []
+    for update in (True, False):
+
+        async def body(handle: TransitFeedHandle) -> None:
+            [rows] = await handle.get_arrivals(
+                [ArrivalsQuery(["S2"], limit=None)],
+                start=_MIDNIGHT + timedelta(hours=8),
+                end=_MIDNIGHT + timedelta(hours=10),
+            )
+            boards.append([_arrival(row) for row in rows])
+
+        _run(_build_index_from_files(files), body, message(update))
+    with_update, without = boards
+    assert with_update == without
+    assert len(without) == 6
+
+
+def test_a_detour_on_a_day_its_trip_does_not_run_hides_nothing() -> None:
+    """An entity holds every run of F a minute from S1 on 07-24, a day
+    before F's calendar starts, and on 07-30: 07-24 has no run to detour
+    and no schedule to hide, so a board then is empty, and 07-30's runs
+    are held -- as when every run is rebuilt up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER
+        + "F,00:00:00,00:00:00,S0,1\nF,00:10:00,00:10:00,S1,2\n"
+        + "F,00:20:00,00:20:00,S2,3\n",
+        calendar=_CALENDAR,
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,08:00:00,09:00:00,600,1\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("F")
+    selection.service_dates.extend(["20260724", "20260730"])
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.propagated_modification_delay = 60
+
+    async def boards(handle: TransitFeedHandle) -> list[list[tuple[object, ...]]]:
+        return [
+            [_arrival(row) for row in rows]
+            for day in (24, 30)
+            for rows in await handle.get_arrivals(
+                [ArrivalsQuery(["S2"], limit=None)],
+                start=datetime(2026, 7, day, 8, tzinfo=UTC),
+                end=datetime(2026, 7, day, 10, tzinfo=UTC),
+            )
+        ]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        before, held = await boards(handle)
+        assert before == []
+        assert [row[4].minute for row in held] == [21, 31, 41, 51, 1, 11]
+        _up_front(handle)
+        assert await boards(handle) == [before, held]
+
+    _run(_build_index_from_files(files), body, message)
+
+
 def test_a_trip_two_selected_trips_groups_name_is_detoured_once() -> None:
     """One entity whose two SelectedTrips groups both name P delays it a
     minute from S0 on, once: P reaches S2 at 00:21, not 00:22.
