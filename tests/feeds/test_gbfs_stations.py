@@ -1204,6 +1204,9 @@ def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
         ("90.0", (90.0, 10.0)),
         ('"90.000"', (90.0, 10.0)),
         ("90.5", None),
+        # Trimmed as every GBFS text is (_trim): controls and all.
+        ('"\\u0001 90.0000000000000001\\n"', None),
+        ('"\\n89.99999999999999999\\r"', (90.0, 10.0)),
     ],
 )
 def test_a_latitude_on_a_pole_is_judged_as_written(

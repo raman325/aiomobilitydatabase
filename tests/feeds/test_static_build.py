@@ -23,7 +23,7 @@ from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds import static_index
 from aiomobilitydatabase.feeds._cache_dirs import ticket
-from aiomobilitydatabase.feeds._numbers import exact_number
+from aiomobilitydatabase.feeds._numbers import ascii_number, exact_number
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
 from aiomobilitydatabase.feeds.models import StopLocationType
 from aiomobilitydatabase.feeds.static_index import (
@@ -1217,6 +1217,30 @@ def test_exact_number_reads_the_value_as_written(
     with decimal.localcontext() as context:
         context.traps[decimal.InvalidOperation] = trapped
         assert exact_number(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("\x01 -40.5\n\r", "-40.5"),
+        ("\x1f\x0b1e2\x00", "1e2"),
+        ("\x20\t.5", ".5"),
+        # Other Unicode spaces are the value's, as everywhere: no number.
+        ("\u00a040.5", None),
+        ("40.5\u3000", None),
+        ("\x7f40.5", None),
+    ],
+)
+def test_both_number_readers_trim_by_the_shared_rule(
+    text: str, expected: str | None
+) -> None:
+    """Every character at or below U+0020 around the number, as _trim."""
+    if expected is None:
+        assert ascii_number(text) is None
+        assert exact_number(text) is None
+    else:
+        assert ascii_number(text) == float(expected)
+        assert exact_number(text) == Decimal(expected)
 
 
 # -- A row shorter than its header is malformed, in every file --------------------

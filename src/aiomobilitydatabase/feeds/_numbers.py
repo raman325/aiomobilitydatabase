@@ -14,6 +14,8 @@ from decimal import (
     InvalidOperation,
 )
 
+from ._text import _trim
+
 # ASCII only: a sign, digits with an optional fraction (or a bare fraction),
 # an optional exponent. float() alone also reads other scripts' digits,
 # PEP 515 grouping ("1_0"), "inf", "nan" and surrounding Unicode whitespace.
@@ -37,10 +39,11 @@ EXACT_CONTEXT = Context(
 def ascii_number(text: str) -> float | None:
     """Return the finite number ``text`` spells in ASCII, or None.
 
-    Surrounding spaces and tabs are allowed; ``1e999`` (no finite double)
-    is None like any other non-number.
+    Trimmed as every feed's text is (:func:`._text._trim`: the characters
+    at or below U+0020); ``1e999`` (no finite double) is None like any
+    other non-number.
     """
-    stripped = text.strip(" \t")
+    stripped = _trim(text)
     if not _ASCII_NUMBER.fullmatch(stripped):
         return None
     number = float(stripped)
@@ -58,7 +61,7 @@ def exact_number(text: str) -> Decimal | None:
     any ordinary limit, and its nearest double, unchanged. Read in
     :data:`EXACT_CONTEXT`, whatever the thread's decimal context.
     """
-    stripped = text.strip(" \t")
+    stripped = _trim(text)
     if not (match := _ASCII_NUMBER.fullmatch(stripped)):
         return None
     try:

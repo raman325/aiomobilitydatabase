@@ -663,7 +663,14 @@ def test_a_string_ttl_that_isnt_an_ascii_number_is_unusable(ttl: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("ttl", "seconds"), [("60", 60.0), (" 60\t", 60.0), ("1.5", 1.5), ("1e2", 100.0)]
+    ("ttl", "seconds"),
+    [
+        ("60", 60.0),
+        (" 60\t", 60.0),
+        ("\x0160\n\r", 60.0),  # trimmed as every GBFS text is (_trim)
+        ("1.5", 1.5),
+        ("1e2", 100.0),
+    ],
 )
 def test_a_string_ttl_in_ascii_reads(ttl: str, seconds: float) -> None:
     assert _ttl_seconds(ttl) == seconds
