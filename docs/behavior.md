@@ -428,12 +428,15 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `service_dates`, and however often they repeat (one naming a frequency
   trip without `start_times` detours every repetition on its days), a
   query rebuilds only the runs that can show a call in the slices of its
-  window it reads -- each trip's detour learned once, from one run, and
-  the entity's dates searched, never walked -- and never reads the
-  schedule a repeating trip's detour hides, so its work grows with its
-  window and the rows it shows, as without the detour: an open-ended
-  board at a stop the detour takes out of every run comes back empty at
-  once. Rebuilt journeys, like
+  window it reads -- found from each trip's schedule and how far the
+  entity's modifications can move it, read once, and the entity's dates
+  searched, never walked; each run is then rebuilt on its own day, so a
+  repetition starting before its first stop's dwell ends, whose
+  departure stands in for its arrival, is timed as itself -- and never
+  reads the schedule a repeating trip's detour hides, so its work grows
+  with its window and the rows it shows, as without the detour: an
+  open-ended board at a stop the detour takes out of every run comes back
+  empty at once. Rebuilt journeys, like
   every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
