@@ -7,6 +7,7 @@ import random
 import sys
 import time
 import tracemalloc
+import types
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
@@ -434,14 +435,40 @@ def test_edges_side_by_side_once_one_between_ends_are_judged(
     assert geo._edges_meet_wrongly(_exact_rings([_ring(*ring)]))
 
 
-def test_thousands_of_long_parallel_edges_validate_in_seconds() -> None:
-    """4,000 holes as tall as the zone, side by side: a grid shares every
-    cell among them (seconds, minutes at 32,000); the sweep, a fraction of
-    a second."""
-    rings = _slivers(4000)
-    started = time.perf_counter()
-    assert polygon_is_valid(rings)
-    assert time.perf_counter() - started < 3
+def _lines_run(rings: list[list[tuple[float, float]]]) -> tuple[bool, int]:
+    """polygon_is_valid's answer, and how many lines of geo.py it ran.
+
+    A count of the work whatever the algorithm does it with, unlike the
+    wall clock of a shared machine: arithmetic inlined in a loop is lines
+    run too.
+    """
+    monitoring = sys.monitoring
+    tool = next(i for i in (3, 4) if monitoring.get_tool(i) is None)
+    lines = 0
+
+    def line(code: types.CodeType, _number: int) -> None:
+        nonlocal lines
+        if code.co_filename == geo.__file__:
+            lines += 1
+
+    monitoring.use_tool_id(tool, "geo line count")
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, line)
+        monitoring.set_events(tool, monitoring.events.LINE)
+        answer = polygon_is_valid(rings)
+    finally:
+        monitoring.free_tool_id(tool)
+    return answer, lines
+
+
+def test_a_thousand_long_parallel_edges_run_n_log_n_lines() -> None:
+    """1,000 holes as tall as the zone, side by side: a grid shares every
+    cell among them, running hundreds of lines per edge and log of edges,
+    more the more there are; the sweep, a few dozen at any size."""
+    rings = _slivers(1000)
+    answer, lines = _lines_run(rings)
+    assert answer
+    assert lines < 80 * _n_log_n(rings)
 
 
 @pytest.mark.parametrize("count", [250, 1000, 4000])
