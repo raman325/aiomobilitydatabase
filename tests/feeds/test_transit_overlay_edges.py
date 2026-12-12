@@ -8,7 +8,6 @@ definition gives, in linear time and without recursion.
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -24,6 +23,7 @@ from aiomobilitydatabase.feeds.models import (
 )
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _inherited_rt_stops
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.test_gtfs_rt_conformance import (
     _DIRECTED,
     _EIGHT,
@@ -168,7 +168,7 @@ def test_a_long_chain_or_cycle_resolves_in_linear_time() -> None:
     """20,000 realtime stops in one parent chain (topped by a static
     station) and in one cycle: no RecursionError, and each stop reads the
     right ancestor -- the chain's top for every stop, the cycle predecessor
-    of each cycle stop -- in well under a second each."""
+    of each cycle stop -- in a few dozen steps a stop."""
     n = 20_000
     static = {
         "STATION": _stop("STATION", None, WheelchairAccess.POSSIBLE, "Asia/Tokyo")
@@ -191,9 +191,10 @@ def test_a_long_chain_or_cycle_resolves_in_linear_time() -> None:
         )
         for i in range(n)
     }
-    began = time.perf_counter()
-    resolved = _inherited_rt_stops({**chain, **cycle}, static, "UTC")
-    assert time.perf_counter() - began < 2
+    resolved, _steps = steps_taken(
+        lambda: _inherited_rt_stops({**chain, **cycle}, static, "UTC"),
+        budget=100 * 2 * n,
+    )
     assert {
         stop.wheelchair_boarding for stop in resolved.values() if stop.id[0] == "C"
     } == {WheelchairAccess.POSSIBLE}

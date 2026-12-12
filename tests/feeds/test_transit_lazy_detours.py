@@ -12,7 +12,6 @@ billion times checks that no query pays for every repetition.
 from __future__ import annotations
 
 import dataclasses
-import time
 from collections import Counter
 from collections.abc import Collection, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -33,6 +32,7 @@ from aiomobilitydatabase.feeds.models import (
 from aiomobilitydatabase.feeds.rt import TripUpdateEntry
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
@@ -757,26 +757,16 @@ def test_a_detour_of_ten_billion_repetitions_costs_only_what_is_read() -> None:
     message = _endless_detour()
     noon = datetime(2026, 7, 30, 12, tzinfo=UTC)
     yesterday, today = date(2026, 7, 29), date(2026, 7, 30)
-    timings: dict[str, float] = {}
-
-    async def timed(name: str, call: Any) -> Any:
-        began = time.perf_counter()
-        result = await call
-        timings[name] = time.perf_counter() - began
-        return result
 
     async def body(handle: TransitFeedHandle) -> None:
         minute = timedelta(minutes=1)
-        [removed, popup, kept] = await timed(
-            "boards",
-            handle.get_arrivals(
-                [
-                    ArrivalsQuery(["S1"], limit=2),
-                    ArrivalsQuery(["POPUP"], limit=2),
-                    ArrivalsQuery(["S2"], limit=2),
-                ],
-                start=noon,
-            ),
+        [removed, popup, kept] = await handle.get_arrivals(
+            [
+                ArrivalsQuery(["S1"], limit=2),
+                ArrivalsQuery(["POPUP"], limit=2),
+                ArrivalsQuery(["S2"], limit=2),
+            ],
+            start=noon,
         )
         # S1: today's runs no longer call; yesterday's still do, every minute.
         assert [(r.trip_id, r.scheduled_departure, r.realtime) for r in removed] == [
@@ -792,24 +782,18 @@ def test_a_detour_of_ten_billion_repetitions_costs_only_what_is_read() -> None:
         assert sorted((r.trip_id, r.realtime) for r in kept) == sorted(
             [(_run_of(yesterday, noon, 20), False), (_run_of(today, noon, 21), True)]
         )
-        [window] = await timed(
-            "bounded board",
-            handle.get_arrivals(
-                [ArrivalsQuery(["POPUP"], limit=None)],
-                start=noon,
-                end=noon + 5 * minute,
-                grace=timedelta(0),
-            ),
+        [window] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=None)],
+            start=noon,
+            end=noon + 5 * minute,
+            grace=timedelta(0),
         )
         assert [r.scheduled_departure for r in window] == [
             noon + n * minute for n in range(6)
         ]
-        [to_popup, to_s1] = await timed(
-            "journeys",
-            handle.get_upcoming_trips(
-                [TripQuery("S0", "POPUP", limit=2), TripQuery("S0", "S1", limit=2)],
-                start=noon,
-            ),
+        [to_popup, to_s1] = await handle.get_upcoming_trips(
+            [TripQuery("S0", "POPUP", limit=2), TripQuery("S0", "S1", limit=2)],
+            start=noon,
         )
         assert [(t.trip_id, t.scheduled_arrival) for t in to_popup] == [
             (_run_of(today, noon, 0), noon + 5 * minute),
@@ -819,23 +803,17 @@ def test_a_detour_of_ten_billion_repetitions_costs_only_what_is_read() -> None:
             _run_of(yesterday, noon, 0),
             _run_of(yesterday, noon + minute, 0),
         ]
-        [scheduled] = await timed(
-            "departures",
-            handle.get_scheduled_departures(
-                [ArrivalsQuery(["S1"], limit=2)], start=noon
-            ),
+        [scheduled] = await handle.get_scheduled_departures(
+            [ArrivalsQuery(["S1"], limit=2)], start=noon
         )
         assert sorted(r.trip_id for r in scheduled) == sorted(
             [_run_of(yesterday, noon, 10), _run_of(today, noon, 10)]
         )
-        [scope] = await timed(
-            "alert scope",
-            handle._board_scopes([(("POPUP",), ("R",))], [message]),
-        )
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
         assert any(entry[-1] == "POPUP" for entry in scope.entries)
 
-    _run(index, body, message)
-    assert max(timings.values()) < 5, timings
+    # About 600,000 steps; one per repetition, ten billion.
+    steps_taken(lambda: _run(index, body, message), budget=2_000_000)
 
 
 def test_a_stop_a_detour_hides_on_every_repetition_ends_its_scans_at_once(
@@ -853,7 +831,6 @@ def test_a_stop_a_detour_hides_on_every_repetition_ends_its_scans_at_once(
     dates = message.entity[1].trip_modifications.service_dates
     dates.extend(["20260729", "20260731"])
     noon = datetime(2026, 7, 30, 12, tzinfo=UTC)
-    timings: dict[str, float] = {}
     rebuilds: list[str] = []
     original = transit_module._modified_calls
 
@@ -861,59 +838,41 @@ def test_a_stop_a_detour_hides_on_every_repetition_ends_its_scans_at_once(
         rebuilds.append(instance.trip_id)
         return original(instance, *args, **kwargs)
 
-    async def timed(name: str, call: Any) -> Any:
-        began = time.perf_counter()
-        result = await call
-        timings[name] = time.perf_counter() - began
-        return result
-
     async def body(handle: TransitFeedHandle) -> None:
         monkeypatch.setattr(transit_module, "_modified_calls", counting)
-        boards = await timed(
-            "boards",
-            handle.get_arrivals(
-                [
-                    ArrivalsQuery(["S1"], limit=2),
-                    ArrivalsQuery(["S0"], headsigns=["Nowhere"], limit=2),
-                    ArrivalsQuery(["POPUP"], route_ids=["X"], limit=2),
-                ],
-                start=noon,
-            ),
+        boards = await handle.get_arrivals(
+            [
+                ArrivalsQuery(["S1"], limit=2),
+                ArrivalsQuery(["S0"], headsigns=["Nowhere"], limit=2),
+                ArrivalsQuery(["POPUP"], route_ids=["X"], limit=2),
+            ],
+            start=noon,
         )
         assert boards == [[], [], []]
-        journeys = await timed(
-            "journeys",
-            handle.get_upcoming_trips(
-                [TripQuery("S0", "S1", limit=2), TripQuery("S1", "S2", limit=2)],
-                start=noon,
-            ),
+        journeys = await handle.get_upcoming_trips(
+            [TripQuery("S0", "S1", limit=2), TripQuery("S1", "S2", limit=2)],
+            start=noon,
         )
         assert journeys == [[], []]
         # One run per piece of each day, read to find the pieces: none per
         # slice, none per hidden run.
         assert len(rebuilds) < 20, rebuilds
         # Filled at once beside a board that never fills.
-        [removed, popup] = await timed(
-            "mixed boards",
-            handle.get_arrivals(
-                [ArrivalsQuery(["S1"], limit=2), ArrivalsQuery(["POPUP"], limit=2)],
-                start=noon,
-            ),
+        [removed, popup] = await handle.get_arrivals(
+            [ArrivalsQuery(["S1"], limit=2), ArrivalsQuery(["POPUP"], limit=2)],
+            start=noon,
         )
         assert removed == []
         # Every day's runs reach noon on the 30th.
         assert [r.scheduled_departure for r in popup] == [noon, noon]
         # The schedule alone still runs F through S1.
-        [scheduled] = await timed(
-            "departures",
-            handle.get_scheduled_departures(
-                [ArrivalsQuery(["S1"], limit=2)], start=noon
-            ),
+        [scheduled] = await handle.get_scheduled_departures(
+            [ArrivalsQuery(["S1"], limit=2)], start=noon
         )
         assert len(scheduled) == 2
 
-    _run(index, body, message)
-    assert max(timings.values()) < 5, timings
+    # About 1,900,000 steps; one per repetition, ten billion.
+    steps_taken(lambda: _run(index, body, message), budget=6_000_000)
 
 
 def test_a_board_three_thousand_years_on_reads_only_the_days_the_feed_runs(
@@ -973,27 +932,17 @@ def test_boards_filtered_apart_read_only_their_own_rows() -> None:
         ArrivalsQuery(["S0"], headsigns=["Far"], limit=5),
         ArrivalsQuery(["S3"], limit=5),
     ]
-    timings: dict[str, float] = {}
-
-    async def timed(name: str, call: Any) -> Any:
-        began = time.perf_counter()
-        result = await call
-        timings[name] = time.perf_counter() - began
-        return result
 
     async def body(handle: TransitFeedHandle) -> None:
-        for name, read in (
-            ("arrivals", handle.get_arrivals),
-            ("departures", handle.get_scheduled_departures),
-        ):
-            far, s3 = await timed(name, read(queries, start=noon))
+        for read in (handle.get_arrivals, handle.get_scheduled_departures):
+            far, s3 = await read(queries, start=noon)
             assert [(r.trip_id, r.service_date) for r in far] == [
                 ("H", date(2026, 7, day)) for day in (29, 30, 31)
             ]
             assert [r.stop_id for r in s3] == ["S3"] * 3
 
-    _run(index, body, _endless_detour())
-    assert max(timings.values()) < 5, timings
+    # About 130,000 steps; one per repetition, ten billion.
+    steps_taken(lambda: _run(index, body, _endless_detour()), budget=500_000)
 
 
 def test_a_lazy_detour_rebuilds_only_the_runs_a_query_reaches(

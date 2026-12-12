@@ -5,9 +5,7 @@ import itertools
 import math
 import random
 import sys
-import time
 import tracemalloc
-import types
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
@@ -39,6 +37,8 @@ from aiomobilitydatabase.feeds.geo import (
     polygon_overlaps_circle,
 )
 from aiomobilitydatabase.feeds.models import FlexPolygon
+
+from tests.feeds._steps import steps_taken
 
 LA = (34.0522, -118.2437)
 
@@ -435,40 +435,15 @@ def test_edges_side_by_side_once_one_between_ends_are_judged(
     assert geo._edges_meet_wrongly(_exact_rings([_ring(*ring)]))
 
 
-def _lines_run(rings: list[list[tuple[float, float]]]) -> tuple[bool, int]:
-    """polygon_is_valid's answer, and how many lines of geo.py it ran.
-
-    A count of the work whatever the algorithm does it with, unlike the
-    wall clock of a shared machine: arithmetic inlined in a loop is lines
-    run too.
-    """
-    monitoring = sys.monitoring
-    tool = next(i for i in (3, 4) if monitoring.get_tool(i) is None)
-    lines = 0
-
-    def line(code: types.CodeType, _number: int) -> None:
-        nonlocal lines
-        if code.co_filename == geo.__file__:
-            lines += 1
-
-    monitoring.use_tool_id(tool, "geo line count")
-    try:
-        monitoring.register_callback(tool, monitoring.events.LINE, line)
-        monitoring.set_events(tool, monitoring.events.LINE)
-        answer = polygon_is_valid(rings)
-    finally:
-        monitoring.free_tool_id(tool)
-    return answer, lines
-
-
-def test_a_thousand_long_parallel_edges_run_n_log_n_lines() -> None:
+def test_a_thousand_long_parallel_edges_take_n_log_n_steps() -> None:
     """1,000 holes as tall as the zone, side by side: a grid shares every
-    cell among them, running hundreds of lines per edge and log of edges,
+    cell among them, taking hundreds of steps per edge and log of edges,
     more the more there are; the sweep, a few dozen at any size."""
     rings = _slivers(1000)
-    answer, lines = _lines_run(rings)
+    answer, _steps = steps_taken(
+        lambda: polygon_is_valid(rings), budget=int(80 * _n_log_n(rings))
+    )
     assert answer
-    assert lines < 80 * _n_log_n(rings)
 
 
 @pytest.mark.parametrize("count", [250, 1000, 4000])
@@ -696,8 +671,8 @@ def test_exact_rings_are_even_integers_in_proportion(
 
 
 def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
-    """A lattice of 2,500 holes checks in well under a second each way:
-    each edge is compared only with those beside it on the sweep line."""
+    """A lattice of 2,500 holes: each edge is compared only with those
+    beside it on the sweep line, in n log n steps, not with all 10,000."""
     side = 50
     holes = [
         _ring(
@@ -709,10 +684,11 @@ def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
         for i in range(side)
         for j in range(side)
     ]
-    exterior = _ring((0, 0), (side, 0), (side, side), (0, side))
-    started = time.perf_counter()
-    assert polygon_is_valid([exterior, *holes])
-    assert time.perf_counter() - started < 10
+    rings = [_ring((0, 0), (side, 0), (side, side), (0, side)), *holes]
+    answer, _steps = steps_taken(
+        lambda: polygon_is_valid(rings), budget=int(80 * _n_log_n(rings))
+    )
+    assert answer
 
 
 def _crescent(count: int) -> list[tuple[float, float]]:

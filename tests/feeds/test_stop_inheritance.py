@@ -1,7 +1,6 @@
 """stops(): parent_station inheritance, resolved once per stop."""
 
 import io
-import time
 import zipfile
 from pathlib import Path
 
@@ -11,6 +10,7 @@ from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.static_index import StaticIndex
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.fixtures import _FILES
 
 _HEADER = (
@@ -104,8 +104,8 @@ def test_inheritance_follows_each_stops_own_chain(
 
 def test_a_long_parent_chain_resolves_in_linear_time(tmp_path: Path) -> None:
     """Each stop's chain is resolved once, top-down, its answer kept for the
-    stops below: a chain of 20000 stops is not walked once per stop (four
-    times slower per doubling; 8000 stops took 8.6 s)."""
+    stops below: a chain of 20000 stops is not walked once per stop (about
+    75 steps a stop; walked per stop, 100,000)."""
     length = 20_000
     rows = [
         (f"C{i}", f"C{i + 1}" if i + 1 < length else "", "0", "") for i in range(length)
@@ -113,9 +113,7 @@ def test_a_long_parent_chain_resolves_in_linear_time(tmp_path: Path) -> None:
     rows[-1] = (rows[-1][0], "", "1", "Europe/Paris")
     index = _index(tmp_path, rows)
     try:
-        started = time.perf_counter()
-        stops = index.stops()
-        elapsed = time.perf_counter() - started
+        stops, _steps = steps_taken(index.stops, budget=200 * length)
     finally:
         index.close()
     chain = [stop for stop in stops if stop.id.startswith("C")]
@@ -124,4 +122,3 @@ def test_a_long_parent_chain_resolves_in_linear_time(tmp_path: Path) -> None:
     assert {
         stop.wheelchair_boarding.value for stop in chain if stop.wheelchair_boarding
     } == {1}
-    assert elapsed < 10

@@ -776,6 +776,8 @@ async def test_a_wildcard_heavy_filter_runs_in_linear_time(
     feeds = await public.get_gtfs_feeds(producer_url="%_%_%_%_%_%_%_%_%#")
     # Milliseconds when linear. The backtracking translation (%: .*) tries
     # some 2000^9 splits here -- far past this generous bound on any machine.
+    # Timed, not counted in steps (tests/feeds/_steps.py): the splits are the
+    # regex engine's, in C, and take no library step.
     assert time.perf_counter() - started < 5
     assert feeds == []
 

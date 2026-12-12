@@ -162,6 +162,9 @@ def test_a_wide_header_is_read_at_once(tmp_path: Path) -> None:
         for line, cells in [(header, extra)]
         + [(row, [""] * len(extra)) for row in rows]
     )
+    # Timed, not counted in steps (tests/feeds/_steps.py): comparing each name
+    # with every other happens inside list.count, in C, so it takes no more
+    # library steps than counting once -- 23 s that way, 0.07 s this way.
     started = time.perf_counter()
     _build(tmp_path, {**_FILES, "stops.txt": wide}).close()
     assert time.perf_counter() - started < 5

@@ -8,7 +8,6 @@ with its booking rules placed on it.
 from __future__ import annotations
 
 import json
-import time as time_module
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
@@ -30,6 +29,7 @@ from aiomobilitydatabase.feeds.static_index import (
 )
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
 from tests.feeds.on_demand import expanded
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
@@ -922,14 +922,15 @@ def test_a_call_repeating_billions_of_times_answers_at_once(tmp_path: Path) -> N
     )
     feed["locations.geojson"] = _ZONE
     index = partial(_build, tmp_path, feed)
-    started = time_module.perf_counter()
 
     async def body(handle: TransitFeedHandle) -> list[object]:
         return list(await handle.get_on_demand_services(_AT_Z, pickup=True))
 
-    [service] = _run(index(), body)
-    windows = _windows(index, _AT_Z, start=_JULY_30, limit=5)
-    assert time_module.perf_counter() - started < 10
+    def answers() -> tuple[list[object], list[OnDemandWindow]]:
+        return _run(index(), body), _windows(index, _AT_Z, start=_JULY_30, limit=5)
+
+    # Some 40,000 steps, the build included; one a repetition, ten billion.
+    ([service], windows), _steps = steps_taken(answers, budget=1_000_000)
     assert (service.trip_id, service.route_id) == ("T", "R")
     assert service.frequencies == (
         Frequency(timedelta(hours=8), timedelta(hours=2_777_785), 1, False),

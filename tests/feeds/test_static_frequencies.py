@@ -1,7 +1,6 @@
 """Tests for frequencies.txt materialization in the static index."""
 
 import io
-import time
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +17,7 @@ from aiomobilitydatabase.feeds.static_index import (
     _Repetitions,
 )
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.fixtures import build_frequencies_gtfs_zip_bytes
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
 
@@ -315,7 +315,8 @@ def test_repetitions_answer_as_their_rows_read_one_by_one(
 
 def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:
     """16,000 rows of one repetition each: three days of departures read each
-    row reaching the window once, never each row against every other."""
+    row reaching the window once, never each row against every other
+    (about 540 steps a row; against every other, past 6,000)."""
 
     def clock(secs: int) -> str:
         return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
@@ -324,12 +325,12 @@ def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:
     feed = _feed(frequencies="trip_id,start_time,end_time,headway_secs\n" + rows)
     index = _build(tmp_path, feed)
     now = datetime(2026, 6, 1, tzinfo=UTC)
-    started = time.perf_counter()
-    departures = index.upcoming_departures(["S0"], None, now, timedelta(hours=72), 1)
-    elapsed = time.perf_counter() - started
+    departures, _steps = steps_taken(
+        lambda: index.upcoming_departures(["S0"], None, now, timedelta(hours=72), 1),
+        budget=1000 * 16_000,
+    )
     index.close()
     assert [departure.departure for departure in departures] == [now]
-    assert elapsed < 5
 
 
 _RANGE = st.tuples(st.integers(-3, 25), st.integers(-3, 25))
