@@ -1473,6 +1473,114 @@ def test_a_detour_moves_a_run_where_a_board_finds_it(by: str) -> None:
     assert (trip, stop) == ("P", "S1")
 
 
+def test_a_rebuild_reads_only_the_modifications_naming_its_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity sends each of 120 trips' S1 call by POPUP, among 2,000
+    modifications the rest of which start at stops the trips never call
+    at. S0's board shows all 120 runs, each rebuilt from the one
+    modification naming its calls, not by reading all 2,000 again per run.
+    """
+    index = _build_index_from_files(_MANY_FILES)
+    message = _naming_many([("POPUP", _DAY, None)])
+    selection = message.entity[1].trip_modifications
+    del selection.service_dates[:]
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for n in range(1999):
+        selection.modifications.add().start_stop_selector.stop_id = f"X{n}"
+    applied: list[int] = []
+    original_run = transit_module._rebuilt_run
+
+    def counting(instance: Any, modifications: Any, **kwargs: Any) -> Any:
+        applied.append(len(modifications))
+        return original_run(instance, modifications, **kwargs)
+
+    monkeypatch.setattr(transit_module, "_rebuilt_run", counting)
+    seven = _MIDNIGHT + timedelta(hours=7)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0", "POPUP"], limit=None)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        return [_arrival(row) for row in board]
+
+    async def lazily(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    # About 255,000 steps, most of them reading the message (350,000 with
+    # twice the modifications); every one read per run, 2,700,000
+    # (5,200,000).
+    steps_taken(lambda: _run(index, lazily, message), budget=600_000)
+    assert sorted({row[1] for row in found[0]}) == ["POPUP", "S0"]
+    assert len(found[0]) == 2 * _MANY
+    assert applied == [1] * _MANY
+    _run(_build_index_from_files(_MANY_FILES), up_front, message)
+
+
+@pytest.mark.parametrize("first", ["stop_id", "stop_sequence"])
+def test_two_modifications_naming_one_call_apply_in_feed_order(first: str) -> None:
+    """Two modifications of one entity replace P's S1 call, one naming it
+    by stop_id (by POPUP), one by stop_sequence (by S3). They overlap,
+    which the spec forbids; where a feed does, the first in the feed
+    replaces the call and the other, naming a call no longer there, is
+    dropped -- however each names it, as with every run built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,P,Plain\n",
+        stop_times=_HEADER + "P,08:00:00,08:00:00,S0,1\nP,08:10:00,08:10:00,S1,2\n"
+        "P,08:20:00,08:20:00,S2,3\n",
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.append("P")
+    selection.service_dates.append(f"{_DAY:%Y%m%d}")
+    for by in [first, *({"stop_id", "stop_sequence"} - {first})]:
+        modification = selection.modifications.add()
+        if by == "stop_id":
+            modification.start_stop_selector.stop_id = "S1"
+            modification.end_stop_selector.stop_id = "S1"
+        else:
+            modification.start_stop_selector.stop_sequence = 2
+            modification.end_stop_selector.stop_sequence = 2
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = "POPUP" if by == "stop_id" else "S3"
+        replacement.travel_time_to_stop = 300
+    seven = _MIDNIGHT + timedelta(hours=7)
+    found: list[list[tuple[object, ...]]] = []
+
+    async def answers(handle: TransitFeedHandle) -> list[tuple[object, ...]]:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP", "S3"], limit=None)],
+            start=seven,
+            end=seven + timedelta(hours=2),
+        )
+        return [_arrival(row) for row in board]
+
+    async def body(handle: TransitFeedHandle) -> None:
+        found.append(await answers(handle))
+        _up_front(handle)
+        assert await answers(handle) == found[0]
+
+    _run(_build_index_from_files(files), body, message)
+    assert [row[:2] for row in found[0]] == [
+        ("P", "POPUP" if first == "stop_id" else "S3")
+    ]
+
+
 def test_an_update_naming_no_repetition_takes_no_detoured_run() -> None:
     """F repeats every ten minutes from 08:00 at exact times, every run
     held a minute from S1 on; a TripUpdate names F at 08:05, which no
