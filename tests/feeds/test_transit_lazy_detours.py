@@ -11,6 +11,7 @@ billion times checks that no query pays for every repetition.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import time
 from collections import Counter
@@ -1537,17 +1538,35 @@ def test_a_detour_selects_an_exact_times_0_run_by_its_slot(
 
 
 class _CountedStarts(tuple[int, ...]):
-    """An entity's start_times that count each start read."""
+    """An entity's start_times that count each start read, however read.
+
+    A probe (``starts[n]``, as bisection reads) counts one; a slice, each
+    start it copies; a walk -- iteration (``for``, ``list``, ``sorted``,
+    ``any``), ``in``, ``index``, ``count`` -- every start.
+    """
 
     reads = 0
 
     def __getitem__(self, n: Any) -> Any:
-        _CountedStarts.reads += 1
-        return super().__getitem__(n)
+        found = super().__getitem__(n)
+        _CountedStarts.reads += len(found) if isinstance(n, slice) else 1
+        return found
 
     def __iter__(self) -> Any:
         _CountedStarts.reads += len(self)
         return super().__iter__()
+
+    def __contains__(self, value: object) -> bool:
+        _CountedStarts.reads += len(self)
+        return super().__contains__(value)
+
+    def index(self, value: Any, *bounds: Any) -> int:
+        _CountedStarts.reads += len(self)
+        return super().index(value, *bounds)
+
+    def count(self, value: Any) -> int:
+        _CountedStarts.reads += len(self)
+        return super().count(value)
 
 
 def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
@@ -1600,9 +1619,15 @@ def test_a_detour_naming_many_trips_and_starts_reads_each_start_by_search(
     monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
     # A walk counts every start it reads, as a search counts each probe.
     _CountedStarts.reads = 0
-    assert sum(_CountedStarts((1, 2, 3))) == 6
-    assert _CountedStarts((1, 2, 3))[1] == 2
-    assert _CountedStarts.reads == 4
+    counted = _CountedStarts((1, 2, 3))
+    assert sum(counted) == 6  # 3
+    assert counted[1] == 2  # 1
+    assert counted[1:] == (2, 3)  # 2
+    assert 3 in counted  # 3
+    assert counted.index(2) == 1  # 3
+    assert counted.count(2) == 1  # 3
+    assert bisect.bisect_left(counted, 2) == 1  # a probe or two
+    assert 15 <= _CountedStarts.reads <= 17
     _CountedStarts.reads = 0
     start = _MIDNIGHT + timedelta(hours=8)
 
