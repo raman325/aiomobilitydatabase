@@ -1784,6 +1784,15 @@ def test_a_run_s_detour_is_found_among_many_entities_without_asking_each(
         ]
 
     monkeypatch.setattr(transit_module, "trip_modifications_from_message", counted)
+    # A question counts one, and every member a walk reads one.
+    _CountedTrips.reads = 0
+    trips = _CountedTrips(("a", "b", "c"))
+    assert len(trips) == 3  # 0
+    assert "a" in trips  # 1
+    assert sorted(trips) == ["a", "b", "c"]  # 3
+    assert trips.isdisjoint({"d"})  # 1: is d in it?
+    assert trips <= {"a", "b", "c", "d"}  # 3
+    assert _CountedTrips.reads == 8
     _CountedTrips.reads = 0
 
     async def body(handle: TransitFeedHandle) -> None:
