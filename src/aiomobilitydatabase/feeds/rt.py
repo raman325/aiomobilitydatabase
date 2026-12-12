@@ -626,7 +626,7 @@ def trip_modifications_from_message(
                 propagated_delay_seconds=modification.propagated_modification_delay,
                 replacements=[
                     ReplacementCall(
-                        stop_id=replacement.stop_id,
+                        stop_id=stop_id,
                         travel_time_to_stop=(
                             replacement.travel_time_to_stop
                             if replacement.HasField("travel_time_to_stop")
@@ -634,7 +634,7 @@ def trip_modifications_from_message(
                         ),
                     )
                     for replacement in modification.replacement_stops
-                    if plain_text(replacement.stop_id)
+                    if (stop_id := plain_text(replacement.stop_id))
                 ],
             )
             for modification in modifications.modifications
@@ -675,8 +675,8 @@ def trip_modifications_from_message(
         if trip_ids := frozenset(
             trip_id
             for selected in modifications.selected_trips
-            for trip_id in selected.trip_ids
-            if plain_text(trip_id)
+            for raw in selected.trip_ids
+            if (trip_id := plain_text(raw))
         ):
             found.append(
                 TripModifications(

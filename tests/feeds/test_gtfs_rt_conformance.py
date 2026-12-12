@@ -3131,6 +3131,22 @@ def test_a_later_entity_that_changes_nothing_still_takes_the_run(later: str) -> 
     assert [row[0] for row in _detoured_board(message)] == ["S0", "S1", "S2"]
 
 
+def test_a_detour_s_padded_ids_are_read_trimmed() -> None:
+    """Every id is read trimmed, as a static cell is: a selected trip " T\t"
+    is T, and a replacement stop " S3 " is S3 -- so the detour takes S1's
+    place with S3, as with the ids sent bare.
+    """
+    padded = _descriptor_message()
+    _detour(padded, start=2, end=2, replacements=[(" S3 ", 300)])
+    selection = padded.entity[-1].trip_modifications.selected_trips[0]
+    selection.trip_ids[0] = " T\t"
+    bare = _descriptor_message()
+    _detour(bare, start=2, end=2, replacements=[("S3", 300)])
+    board = _detoured_board(padded)
+    assert [row[0] for row in board] == ["S0", "S3", "S2"]
+    assert board == _detoured_board(bare)
+
+
 def test_a_modification_with_an_empty_end_selector_is_dropped() -> None:
     """A StopSelector's fields "cannot be both empty": an end selector sent
     empty names no end, so the modification names no span and is not
