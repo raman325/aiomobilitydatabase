@@ -334,10 +334,12 @@ def test_realtime_trips_carry_the_alerts_of_the_run_they_are() -> None:
     assert sorted(journeys.values(), key=sorted) == [{"on_n"}, {"on_t"}]
 
 
-def test_a_headway_based_run_carries_the_alerts_naming_its_own_start() -> None:
+def test_a_headway_based_run_carries_the_alerts_naming_its_slot() -> None:
     """An exact_times=0 run is its trip at whatever start realtime gives
-    ("may be arbitrary"): an alert naming that start is that run's, shown
-    under its own id, and no idealized repetition's."""
+    ("may be arbitrary"), standing in for the repetition whose headway
+    slot holds it: an alert naming that start names that repetition, as
+    every descriptor does, and so the run shown in its place, under its
+    own id."""
     files = {
         **_FEED,
         "frequencies.txt": (
@@ -364,6 +366,55 @@ def test_a_headway_based_run_carries_the_alerts_naming_its_own_start() -> None:
         ("T#28980", "S1"),
     }
     assert [alerts for alerts in journeys.values() if alerts] == [{"three_past"}]
+
+
+_HEADWAYS = {
+    **_FEED,
+    "frequencies.txt": (
+        "trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "T,08:00:00,08:30:00,600,0\n"
+    ),
+}
+
+
+def test_an_alert_naming_any_start_in_a_slot_names_its_repetition() -> None:
+    """An alert naming T at 08:07 names the repetition whose headway slot
+    holds 08:07 -- the 08:00 one -- as a TripUpdate or a detour naming
+    08:07 would: shown as scheduled, that repetition carries it, and no
+    other does."""
+    message = _alerts(
+        ("seven_past", [{"trip": {"trip_id": "T", "start_time": "08:07:00"}}])
+    )
+    board, journeys = _run_with(_HEADWAYS, _attached(), alerts=[message])
+    assert {key for key, alerts in board.items() if alerts} == {
+        ("T#28800", "S0"),
+        ("T#28800", "S1"),
+    }
+    assert [alerts for alerts in journeys.values() if alerts] == [{"seven_past"}]
+
+
+def test_an_alert_naming_another_start_in_a_slot_reaches_the_run_shown_there() -> None:
+    """A run at 08:03 stands in for the 08:00 repetition; an alert naming
+    08:07, in the same slot, names that repetition too, so the 08:03 run
+    carries it."""
+    updates = _descriptor_message(
+        {
+            "trip_id": "T",
+            "start_date": "20260730",
+            "start_time": "08:03:00",
+            "relationship": gtfs_realtime_pb2.TripDescriptor.UNSCHEDULED,
+        }
+    )
+    message = _alerts(
+        ("seven_past", [{"trip": {"trip_id": "T", "start_time": "08:07:00"}}])
+    )
+    board, _journeys = _run_with(
+        _HEADWAYS, _attached(), alerts=[message], trip_updates=[updates]
+    )
+    assert {key for key, alerts in board.items() if alerts} == {
+        ("T#28980", "S0"),
+        ("T#28980", "S1"),
+    }
 
 
 _SELECTOR_FIELDS = {

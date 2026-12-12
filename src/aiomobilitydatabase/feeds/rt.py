@@ -585,7 +585,10 @@ def stops_from_message(message: gtfs_realtime_pb2.FeedMessage) -> dict[str, Stop
 def trip_modifications_from_message(
     message: gtfs_realtime_pb2.FeedMessage,
 ) -> list[TripModifications]:
-    """Trip modifications, one record per selected_trips group.
+    """Trip modifications, one record per entity, in feed order.
+
+    Its trips are those every one of its selected_trips groups names: a
+    trip two groups name is still detoured once.
 
     service_dates parse leniently: a malformed date degrades to "not this
     day" rather than failing the message, like every other RT descriptor.
@@ -658,16 +661,24 @@ def trip_modifications_from_message(
             if stated
             else None
         )
-        for selected in modifications.selected_trips:
-            if trip_ids := frozenset(t for t in selected.trip_ids if plain_text(t)):
-                found.append(
-                    TripModifications(
-                        trip_ids=trip_ids,
-                        service_dates=dates,
-                        start_secs=starts,
-                        modifications=parsed,
-                    )
+        # One selection per entity: its SelectedTrips together name the
+        # trips its modifications apply to, each once, however many name
+        # it (a SelectedTrips' shape_id, the only thing setting them apart,
+        # is not read).
+        if trip_ids := frozenset(
+            trip_id
+            for selected in modifications.selected_trips
+            for trip_id in selected.trip_ids
+            if plain_text(trip_id)
+        ):
+            found.append(
+                TripModifications(
+                    trip_ids=trip_ids,
+                    service_dates=dates,
+                    start_secs=starts,
+                    modifications=parsed,
                 )
+            )
     return found
 
 
@@ -1047,7 +1058,9 @@ class RealtimeTrip:
     calls: tuple[RealtimeCall, ...]
     replaces: TripUpdateKey | None = None
     # The key realtime names the run by, where it differs from ``replaces``
-    # (an exact_times=0 run's own start): its vehicle names it so.
+    # (an exact_times=0 run's own start): the run shows under that start's
+    # id. Every descriptor -- its vehicle's, an alert's -- names it as
+    # ``replaces``, the repetition whose headway slot holds that start.
     run: TripUpdateKey | None = None
     # A copy's or a schedule run's trip descriptors (a short name also from
     # TripProperties, for any extra trip); unknown (None) otherwise. The

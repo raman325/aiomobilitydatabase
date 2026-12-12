@@ -1524,28 +1524,57 @@ class _Repetitions:
         end = start + row.headway
         return end if following is None else min(end, following)
 
-    def named_by(self, starts: Sequence[int]) -> Iterator[int]:
+    def slot_of(self, secs: int) -> int | None:
+        """Return the repetition a realtime start ``secs`` names, if any.
+
+        The one rule every TripDescriptor's start follows -- a
+        TripUpdate's, a detour's start_times, a vehicle's, an alert's:
+        an exact_times=0 trip's start "may be arbitrary", and names the
+        repetition whose headway slot holds it (:meth:`slot_end`); any
+        other repetition is named only by its own start.
+        """
+        start = self.latest_by(secs)
+        return None if start is None or secs >= self.slot_end(start) else start
+
+    def named_by(
+        self, starts: Sequence[int], lo: int | None = None, hi: int | None = None
+    ) -> Iterator[int]:
         """Yield each repetition one of ``starts`` (ascending) names, ascending.
 
-        Searched, never walked: each step finds the next listed start by
-        bisection and either names the repetition whose slot holds it
+        Only those starting in ``[lo, hi]`` (None: unbounded). Searched,
+        never walked: each step finds the next listed start by bisection
+        and either names the repetition whose slot holds it
         (:meth:`slot_end`) or moves on to the next repetition, so the work
         is O(log S) per repetition visited, however many starts lie
-        between.
+        between. A repetition from ``lo`` on is named only by starts from
+        ``lo`` on (its slot begins at its start), so the search begins
+        there.
         """
-        n = 0
+        n = 0 if lo is None else bisect.bisect_left(starts, lo)
         while n < len(starts):
             secs = starts[n]
-            start = self.latest_by(secs)
-            if start is not None and secs < (end := self.slot_end(start)):
-                yield start
-                n = bisect.bisect_left(starts, end, n)
+            start = self.slot_of(secs)
+            if start is not None:
+                if hi is not None and start > hi:
+                    return
+                if lo is None or start >= lo:
+                    yield start
+                n = bisect.bisect_left(starts, self.slot_end(start), n)
                 continue
             following = self.earliest_from(secs + 1)
-            if following is None:
+            if following is None or (hi is not None and following > hi):
                 return
             n = bisect.bisect_left(starts, following, n)
 
+
+# The day a trip's calls are read on to learn what a detour does to every
+# run of it (see StaticIndex.reference_calls): any day far from both ends
+# of datetime reads the same offsets -- and a detour moves a time at most
+# an int32 of seconds (68 years). A trip whose times reach past 9999-12-31
+# from it is read on the earliest day whose start every time zone places,
+# the most room any day has: run that far, it can only reach forward.
+_REFERENCE_DAY = date(2000, 1, 3)
+_EARLIEST_REFERENCE_DAY = date(1, 1, 3)
 
 # The most digits a stored start can have: SQLite's largest integer has 19.
 _START_DIGITS = 19
@@ -3797,15 +3826,14 @@ class StaticIndex:
             source, day, secs = key
             assert day is not None and secs is not None
             repetitions = trips.get(source)
-            # The slot holding a start is the latest repetition's at or
-            # before it: the next repetition starts after it.
-            start = None if repetitions is None else repetitions.latest_by(secs)
+            start = None if repetitions is None else repetitions.slot_of(secs)
             if repetitions is None or start is None:
                 continue
             row = repetitions.row_of(start)
             assert row is not None
             # Exact times: a run of its own, no slot.
-            if row.exact_times == 0 and secs < (end := repetitions.slot_end(start)):
+            if row.exact_times == 0:
+                end = repetitions.slot_end(start)
                 taken[key] = (start, end, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
@@ -3840,6 +3868,30 @@ class StaticIndex:
             )
         return found
 
+    def slot_starts[K: tuple[str, date | None, int | None]](
+        self, keys: Iterable[K]
+    ) -> dict[K, int]:
+        """Return the repetition each realtime reference to a repeating trip names.
+
+        Each key is ``(trip id, start_date, start_secs)``; one naming a
+        repetition of a frequency trip maps to that repetition's start
+        (:meth:`_Repetitions.slot_of`), as every descriptor names it. Keys
+        naming no repetition, or another trip's, are left out.
+        """
+        keys = [key for key in keys if key[2] is not None]
+        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        found: dict[K, int] = {}
+        for key in keys:
+            source, _day, secs = key
+            assert secs is not None
+            repetitions = trips.get(source)
+            if (
+                repetitions is not None
+                and (start := repetitions.slot_of(secs)) is not None
+            ):
+                found[key] = start
+        return found
+
     def instance_trip_calls(
         self, instances: Iterable[tuple[str, date]]
     ) -> list[TripInstanceCalls]:
@@ -3870,6 +3922,29 @@ class StaticIndex:
                         active,
                     )
                 )
+        return found
+
+    def reference_calls(self, trip_ids: Iterable[str]) -> list[TripInstanceCalls]:
+        """Each of these (concrete) trips' runs on one ordinary day, run or not.
+
+        A trip's times are offsets from its day's start ("noon minus 12h"),
+        so any day's calls are another's moved by the difference in day
+        start: what a detour does to every run of a trip can be read from
+        these once. The day's service is not asked about. A trip whose
+        times reach past 9999-12-31 from that day is read on the earliest
+        day instead; one they reach past it from there too has no run on
+        any day, and yields none.
+        """
+        ids = sorted(set(trip_ids))
+        found: list[TripInstanceCalls] = []
+        for day in (_REFERENCE_DAY, _EARLIEST_REFERENCE_DAY):
+            if not ids:
+                break
+            found.extend(
+                self._instance_calls_on(day, self._service_day_start(day), ids, None)
+            )
+            read = {instance.trip_id for instance in found}
+            ids = [trip_id for trip_id in ids if trip_id not in read]
         return found
 
     def trips_serving(
@@ -3932,8 +4007,9 @@ class StaticIndex:
         service_date: date,
         day_start_utc: datetime,
         trip_ids: list[str],
-        active: set[str],
+        active: set[str] | None,
     ) -> list[TripInstanceCalls]:
+        """Return these trips' runs on one day: of ``active`` services (None: any)."""
         instances: list[TripInstanceCalls] = []
         sql = (
             "SELECT t.id, t.id, NULL AS start_secs, t.route_id, "
@@ -3943,18 +4019,20 @@ class StaticIndex:
             "st.departure_secs, st.pickup_type, st.drop_off_type, "
             "st.timepoint, st.stop_headsign "
             "FROM {calls} st JOIN trips t ON t.id = st.trip_id "
-            f"WHERE t.id IN {_IDS} AND t.service_id IN {_IDS}"
+            f"WHERE t.id IN {_IDS}"
         )
-        rows = self._select(
-            sql.format(calls="stop_times"), [_ids(trip_ids), _ids(active)]
-        )
+        serving: list[Any] = []
+        if active is not None:
+            sql += f" AND t.service_id IN {_IDS}"
+            serving.append(_ids(active))
+        rows = self._select(sql.format(calls="stop_times"), [_ids(trip_ids), *serving])
         named = self._named_repetitions(trip_ids)
         templates: dict[str, list[Any]] = {}
         for row in self._select(
             sql.format(calls="template_stop_times"),
             [
                 _ids(repetitions.trip_id for repetitions, _, _ in named.values()),
-                _ids(active),
+                *serving,
             ],
         ):
             templates.setdefault(row[0], []).append(row)
@@ -4740,6 +4818,18 @@ class StaticIndex:
                 last[service_id] = parsed
         self._last_dates = last
         return last
+
+    def last_service_dates(self, service_ids: Iterable[str]) -> dict[str, date]:
+        """Return the last date each of these services can run on, where any.
+
+        An upper bound, as :meth:`_service_last_dates` reads it.
+        """
+        last = self._service_last_dates()
+        return {
+            service_id: last[service_id]
+            for service_id in service_ids
+            if service_id in last
+        }
 
     def _ceiling_from(self, rows: Iterable[tuple[str, int]]) -> datetime | None:
         """Latest instant across (service id, latest stop-time secs) rows."""

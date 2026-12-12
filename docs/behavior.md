@@ -71,12 +71,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   nothing more can match: past the last day any service that serves its stops,
   routes and headsigns runs — so a filter matching nothing, a seasonal
   route, or a calendar running "forever" all end promptly. Realtime is
-  fetched once, and the runs it can move — the ones a TripUpdate addresses
-  and the ones a detour rebuilds (on the `service_dates` it must name) —
-  are read whole before the scan begins; every other row sorts at its
-  scheduled time, so a board is final as soon as it is full inside the
-  slice read so far, and the answer is exactly that of reading the whole
-  window. Each slice looks back exactly as far as the feed's departures
+  fetched once, and the runs it can move are read whole before they can
+  show: the ones a TripUpdate addresses before the scan begins, the ones
+  a detour rebuilds (on the `service_dates` it must name) in the first
+  slice where one of their calls, as rebuilt or as scheduled, could fall;
+  every other row sorts at its scheduled time, so a board is final as
+  soon as it is full inside the slice read so far, and the answer is
+  exactly that of reading the whole window. Each slice looks back exactly as far as the feed's departures
   reach past their service day (a night service at 47:30, a multi-day trip
   at 60:00), whatever the zone's clocks do, and never before its first
   service day; a departure four or more days past its day is placed on its
@@ -87,7 +88,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (timezone-less) or unrepresentable `start`/`end`, a window opening where
   service days can't be dated (`start - grace` before 0001-01-03 00:00
   UTC, or `start` at or after 9999-12-01 00:00 UTC), and a negative
-  `grace`.
+  `grace`. No row of any kind -- scheduled, detoured or realtime-only --
+  is shown after 9999-12-01 00:00 UTC (one at that instant is): an `end`
+  past it reads up to it, as an open-ended query does.
   `end` bounds scheduled times (a realtime-only trip's `scheduled_time`,
   or its predicted time where it gives none); a delayed trip predicted
   past it still shows.
@@ -199,10 +202,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   or replacement of such a run is one of its slot's repetition: the
   slot's running and replacing runs are shown in its place, and only with
   none is the repetition itself shown cancelled (or, if any run in the
-  slot is deleted, not at all). A run's vehicle is the one naming
-  its own start; a vehicle alone, with no update for its run, adds no
-  run. A start in no slot, or on a day the trip does not run, names no
-  run.
+  slot is deleted, not at all). Every descriptor names such a run the
+  same way -- a TripUpdate's, a detour's `start_times`, a vehicle's, an
+  alert's trip: by the repetition whose headway slot holds its start, so
+  a vehicle or a trip alert naming any start in the slot is that
+  repetition's, and goes with every run shown in its place (one whose
+  update names its vehicle keeps that one). A vehicle alone, with no
+  update for its run, adds no run. A start in no slot, or on a day the
+  trip does not run, names no run.
 - **Schedule data means what GTFS says it means**: stop times are in
   agency.txt's `agency_timezone` (a catalog's zone is only a fallback for
   a dataset naming no usable one). A call timed by only its arrival or only
@@ -392,8 +399,14 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   rebuilt), with `delay_seconds` only where the detour left the schedule
   alone, and "no ETA would be available at the replacement stops". An
   entity listing `start_times` detours only the runs they name -- a plain
-  trip's start is its first departure -- and none if none can be read
-  (a blank entry is no entry). A
+  trip's start is its first departure, an `exact_times` 0 repetition's
+  any start in its headway slot, as every descriptor names it (see
+  above) -- and none if none can be read
+  (a blank entry is no entry). A trip "MUST NOT" be assigned to more than
+  one entity on a service date; where a feed assigns one anyway, each run
+  takes the detour of the last entity selecting it, in feed order, as the
+  later of two TripUpdates for a run wins: several entities' modifications
+  are never combined. A
   replacement stop without `travel_time_to_stop` is left out rather than
   given an interpolated time. A modification's selectors name calls of
   the trip's schedule before any detour: a `stop_sequence` names its call
@@ -404,13 +417,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   a rebuilt run as on any other -- nor is one whose departure the detour
   moves past the end of datetime. A rebuilt run outside a query's window
   still replaces its schedule there: the calls its detour removed don't
-  come back. An entity naming a frequency trip without `start_times`
-  detours every repetition on its days, however many: a query rebuilds
-  only those showing a call it can show in the slices of its window it
-  reads, and never reads the schedule the detour hides, so its work
-  grows with its window and the rows it shows, as without the detour --
-  an open-ended board at a stop the detour takes out of every run comes
-  back empty at once. Rebuilt journeys, like
+  come back. However many trips an entity names, on however many
+  `service_dates`, and however often they repeat (one naming a frequency
+  trip without `start_times` detours every repetition on its days), a
+  query rebuilds only the runs that can show a call in the slices of its
+  window it reads -- each trip's detour learned once, from one run, and
+  the entity's dates searched, never walked -- and never reads the
+  schedule a repeating trip's detour hides, so its work grows with its
+  window and the rows it shows, as without the detour: an open-ended
+  board at a stop the detour takes out of every run comes back empty at
+  once. Rebuilt journeys, like
   every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
@@ -617,8 +633,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   each call at its stops (of the given routes, when there are any): every
   scheduled call, and, when the handle has TripUpdates, every call of a
   trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
-  DUPLICATED copies, and runs a TripModifications detour rebuilds -- read
-  as `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  DUPLICATED copies, and trips a TripModifications detour rebuilds (as on
+  any of its days: where the detour has a trip call, as the schedule's
+  calls are where its trips call, whichever days they run) -- read as
+  `get_arrivals` reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the
   call's `direction_id` -- at the stop and at the stop's parent station (a
   stop only realtime defines takes its parent from realtime, as rows do).

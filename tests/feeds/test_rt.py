@@ -1938,6 +1938,26 @@ def test_trip_modifications_without_selected_trips_is_skipped() -> None:
     assert trip_modifications_from_message(message) == []
 
 
+def test_trip_modifications_are_one_selection_per_entity() -> None:
+    """An entity's SelectedTrips groups together name its trips, each once:
+    a trip two groups name is one trip of one selection, not two records
+    that would each detour it.
+    """
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "two-groups"
+    modification = entity.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 60
+    entity.trip_modifications.selected_trips.add().trip_ids.extend(["P", "Q"])
+    entity.trip_modifications.selected_trips.add().trip_ids.append("P")
+    entity.trip_modifications.service_dates.append("20260730")
+    [found] = trip_modifications_from_message(message)
+    assert found.trip_ids == {"P", "Q"}
+    assert len(found.modifications) == 1
+
+
 @pytest.mark.parametrize("dates", [(), ("not-a-date",)])
 def test_trip_modifications_without_a_usable_service_date_are_skipped(
     dates: tuple[str, ...],
