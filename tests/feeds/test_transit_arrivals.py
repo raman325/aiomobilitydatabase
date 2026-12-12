@@ -1174,9 +1174,11 @@ _CALLS = [_call(1, "S1", 0), _call(2, "S2", 10), _call(3, "S3", 20)]
 
 
 def _rebuilt(
-    calls: list[TripCall], modification: Modification, static_stops: dict[str, None]
+    calls: list[TripCall],
+    *modifications: Modification,
+    static_stops: dict[str, None],
 ) -> list[TripCall]:
-    """Return ``calls``, of a run of 07-30, as ``modification`` alone rebuilds them."""
+    """Return ``calls``, of a run of 07-30, as ``modifications`` rebuild them."""
     instance = TripInstanceCalls(
         trip_id="T",
         source_trip_id="T",
@@ -1193,7 +1195,7 @@ def _rebuilt(
         block_id=None,
         calls=calls,
     )
-    return _modified_calls(instance, [modification], {}, static_stops)  # type: ignore[arg-type]
+    return _modified_calls(instance, modifications, {}, static_stops)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -1237,7 +1239,31 @@ def test_unresolvable_modification_is_dropped(
         propagated_delay_seconds=0,
         replacements=[ReplacementCall(stop_id="S9", travel_time_to_stop=60)],
     )
-    assert _rebuilt(_CALLS, modification, {}) == _CALLS, reason
+    assert _rebuilt(_CALLS, modification, static_stops={}) == _CALLS, reason
+
+
+def test_a_span_another_detour_replaced_part_of_is_dropped() -> None:
+    """Of two spans that overlap -- they "MUST NOT" -- the later starting
+    is applied first (see :func:`_modified_calls`); the earlier one's end
+    is then gone, so it no longer describes the trip and is dropped, as
+    half a detour would be worse than none of it."""
+    calls = [*_CALLS, _call(4, "S4", 30)]
+    first, second = (
+        Modification(
+            start_stop_sequence=start,
+            start_stop_id=None,
+            end_stop_sequence=start + 2,
+            end_stop_id=None,
+            propagated_delay_seconds=0,
+            replacements=[ReplacementCall(stop_id=stop_id, travel_time_to_stop=60)],
+        )
+        for start, stop_id in ((1, "X"), (2, "Y"))
+    )
+    applied = _rebuilt(calls, first, second, static_stops={"X": None, "Y": None})
+    assert [(c.stop_id, c.arrival) for c in applied] == [
+        ("S1", calls[0].arrival),
+        ("Y", datetime(2026, 7, 30, 15, 1, tzinfo=UTC)),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1266,7 +1292,7 @@ def test_unusable_replacement_stops_are_skipped(
         propagated_delay_seconds=0,
         replacements=[replacement],
     )
-    applied = _rebuilt(_CALLS, modification, {"S1": None})
+    applied = _rebuilt(_CALLS, modification, static_stops={"S1": None})
     # The replaced call is still removed; it simply gains no substitute.
     assert [c.stop_id for c in applied] == ["S1", "S3"], reason
 
@@ -1284,7 +1310,9 @@ def test_an_untimed_call_after_a_detour_stays_untimed() -> None:
         replacements=[],
     )
     applied = _rebuilt(
-        [_CALLS[0], _CALLS[1], untimed, _call(4, "S4", 30)], modification, {}
+        [_CALLS[0], _CALLS[1], untimed, _call(4, "S4", 30)],
+        modification,
+        static_stops={},
     )
     assert [(c.stop_id, c.departure) for c in applied] == [
         ("S1", _CALLS[0].departure),
