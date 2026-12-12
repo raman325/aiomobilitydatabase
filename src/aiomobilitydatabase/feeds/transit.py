@@ -2862,11 +2862,13 @@ class _Family:
     widened by the entity's spread on the trip's calls
     (:meth:`_Claim.spread`), which holds :attr:`bound` and costs one pass
     over them. ``placements`` reads them, once per entity and trips
-    calling alike. ``stops``
-    holds every stop a run can call at: the trip's, and the entity's
-    replacements. ``last`` is the last of the entity's dates the trip's
-    service can run on. ``template`` None: a plain trip, whose run starts
-    with its day and is named by ``first``, its first departure.
+    calling alike. ``stops`` holds the trip's stops; a run can call at
+    those and the entity's replacements, ``claim.stops`` -- both shared,
+    by every family of the trip and of the entity (see :class:`_Trip`),
+    so a family's own size is the same however many either has. ``last``
+    is the last of the entity's dates the trip's service can run on.
+    ``template`` None: a plain trip, whose run starts with its day and is
+    named by ``first``, its first departure.
     """
 
     claim: _Claim
@@ -2962,11 +2964,15 @@ class _Family:
 
     def may_show(self, want: _Want) -> bool:
         """Whether a call of one of its runs can be one ``want`` shows."""
+        stops, replacing = self.stops, self.claim.stops
         if isinstance(want, _JourneyWant):
-            return want.origin in self.stops and want.destination in self.stops
-        return (
-            want.routes is None or self.reference.route_id in want.routes
-        ) and not want.stops.isdisjoint(self.stops)
+            return all(
+                stop in stops or stop in replacing
+                for stop in (want.origin, want.destination)
+            )
+        return (want.routes is None or self.reference.route_id in want.routes) and (
+            not want.stops.isdisjoint(stops) or not want.stops.isdisjoint(replacing)
+        )
 
     def slot(self, start: int | None) -> tuple[bool, tuple[int, int] | None]:
         """Return whether ``start`` names a run of its trip, and its slot."""
@@ -3028,6 +3034,34 @@ class _Family:
         return min(when, _LATEST_INSTANT)
 
 
+class _Trip(NamedTuple):
+    """What every family of one trip shares, read once from its reference.
+
+    Its stops, and its reference's times as offsets from its start, in
+    order, with their least and greatest (see :class:`_Family`).
+    """
+
+    stops: frozenset[str]
+    times: tuple[int, ...]
+    static: tuple[int, int]
+
+
+def _trip(reference: TripInstanceCalls) -> _Trip:
+    """Return what every family of ``reference``'s trip shares."""
+    start = reference.start_secs or 0
+    times = tuple(
+        (when - reference.day_start_utc) // _SECOND - start
+        for call in reference.calls
+        for when in (call.arrival, call.departure)
+        if when is not None
+    )
+    return _Trip(
+        frozenset(call.stop_id for call in reference.calls),
+        times,
+        (min(times), max(times)) if times else (0, 0),
+    )
+
+
 def _family(
     claim: _Claim,
     source: str,
@@ -3035,6 +3069,7 @@ def _family(
     template: FrequencyTemplate | None,
     first: int | None,
     reference: TripInstanceCalls,
+    trip: _Trip,
     last_service: date | None,
     placements: _PlacementCache,
 ) -> _Family | None:
@@ -3050,22 +3085,14 @@ def _family(
         _named, slot = _run_slot(None, first, None)
         if not claim.names(slot):
             return None
-        start = 0
     else:
         assert reference.start_secs is not None
-        start = reference.start_secs
     if last_service is None:
         return None
     n = bisect.bisect_right(claim.dates, last_service)
     if not n:
         return None
-    times = tuple(
-        (when - reference.day_start_utc) // _SECOND - start
-        for call in reference.calls
-        for when in (call.arrival, call.departure)
-        if when is not None
-    )
-    low, high = (min(times), max(times)) if times else (0, 0)
+    low, high = trip.static
     least, most = claim.spread(reference.calls)
     return _Family(
         claim=claim,
@@ -3073,12 +3100,12 @@ def _family(
         template=template,
         first=first,
         reference=reference,
-        times=times,
-        static=(low, high),
+        times=trip.times,
+        static=trip.static,
         loose=(low + least, high + most),
         placements=placements,
         last=claim.dates[n - 1],
-        stops=frozenset(call.stop_id for call in reference.calls) | claim.stops,
+        stops=trip.stops,
     )
 
 
@@ -7702,6 +7729,7 @@ class TransitFeedHandle:
             {instance.service_id for instance in references.values()},
         )
         placements = _PlacementCache(rt_stops, stops_by_id)
+        trips = {source: _trip(reference) for source, reference in references.items()}
         families = [
             family
             for source, reference in sorted(references.items())
@@ -7713,6 +7741,7 @@ class TransitFeedHandle:
                     template=frequency.get(source),
                     first=plain_starts.get(source),
                     reference=reference,
+                    trip=trips[source],
                     last_service=last_dates.get(reference.service_id),
                     placements=placements,
                 )

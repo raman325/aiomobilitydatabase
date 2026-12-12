@@ -3449,3 +3449,64 @@ def test_an_alert_scope_meets_entities_of_different_days_by_day() -> None:
     # About 1,800,000 steps, doubling with the entities; 4,300,000 when
     # each entity tested every later one, quadrupling.
     _popup_scope_steps(message, budget=2_500_000)
+
+
+def test_families_share_an_entity_s_replacement_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One entity sends 400 trips of two stops each by 400 replacement
+    stops: each trip's family holds its own two stops, the replacements
+    once, on the entity -- not 400 copies of them, 160,000 entries in all
+    -- and the board at a replacement stop still finds the runs there.
+    """
+    n = 400
+    files = _feed(
+        stops="stop_id,stop_name,stop_lat,stop_lon\nS0,0,0,0\nS1,1,0,0\n",
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(n)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(n)
+        ),
+        calendar=_CALENDAR,
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for k in range(n):
+        stop = message.entity.add(id=f"x{k}").stop
+        stop.stop_id = f"X{k}"
+        stop.stop_lat = 1.0
+        stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(f"P{k}" for k in range(n))
+    selection.service_dates.append("20260730")
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    for k in range(n):
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = f"X{k}"
+        replacement.travel_time_to_stop = 300
+    families: list[Any] = []
+    original = transit_module._family
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        family = original(*args, **kwargs)
+        families.append(family)
+        return family
+
+    monkeypatch.setattr(transit_module, "_family", spy)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["X7"], limit=None)],
+            start=_MIDNIGHT + timedelta(hours=8),
+            end=_MIDNIGHT + timedelta(hours=8, minutes=10),
+        )
+        assert len(rows) == n
+
+    _run(_build_index_from_files(files), body, message)
+    assert len(families) == n
+    assert sum(len(family.stops) for family in families) == 2 * n
+    assert len({id(family.claim.stops) for family in families}) == 1
