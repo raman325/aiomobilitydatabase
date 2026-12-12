@@ -1009,15 +1009,21 @@ class _Vehicles:
     the trip, the repetition of a frequency-based trip, and the run's
     service day, as matching resolved the vehicle's TripDescriptor (see
     :func:`_dated`); a date-less claim naming no scheduled run keeps a None
-    day and so matches no run. ``by_trip_id`` maps each trip id some
-    vehicle names, and the schedule does not, to that vehicle, or None
-    where two do: how an extra trip, identified by the id its producer
-    minted, finds its vehicle.
+    day and so matches no run. A vehicle naming an exact_times=0 run is
+    keyed there by the repetition whose headway slot holds the start it
+    names, and in ``by_start`` by that start itself; ``crowded`` holds the
+    slots showing more than one run (see :func:`_match_vehicle`). An entry
+    holds None where two vehicles name its key. ``by_trip_id`` maps each
+    trip id some vehicle names, and the schedule does not, to that
+    vehicle, or None where two do: how an extra trip, identified by the id
+    its producer minted, finds its vehicle.
     """
 
     by_vehicle_id: Mapping[str, VehiclePosition]
     by_instance: Mapping[tuple[str, int | None, date | None], VehiclePosition | None]
     by_trip_id: Mapping[str, VehiclePosition | None]
+    by_start: Mapping[tuple[str, int | None, date | None], VehiclePosition | None]
+    crowded: frozenset[tuple[str, int | None, date | None]]
 
 
 def _route_facts(
@@ -1315,36 +1321,56 @@ def _reported_again(
     return any(not other.vehicle_id and other == vehicle for other in claimants)
 
 
-def _vehicle_index(
-    claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
-    positions: Sequence[VehiclePosition],
-    scheduled_trip_ids: Collection[str],
-) -> _Vehicles:
-    """Index live vehicles for matching, by vehicle id and by matched run.
+type _VehicleKey = tuple[str, int | None, date | None]
 
-    Of the claims on one run only the most explicit count (see
-    :func:`_dated`), as for TripUpdates. An instance entry holds None where
-    two of those vehicles claim the same run: that is a genuinely ambiguous
-    feed, not a resolvable one, and guessing would put the wrong vehicle on
-    the map. ``claims`` are the vehicles that claim a run (see
-    :func:`~.rt.vehicle_run_claims`); ``positions`` every vehicle, found by
-    its id. One vehicle reported twice (two feeds, or one url listed
-    twice) is one claimant, not two (see :func:`_reported_again`). The
-    vehicle itself keeps what it reported.
+
+def _claimed(
+    claims: Iterable[tuple[_VehicleKey, _Precedence, VehiclePosition]],
+) -> dict[_VehicleKey, VehiclePosition | None]:
+    """Return each key's vehicle: of its most explicit claims, the one, else None.
+
+    Of the claims on one key only the most explicit count (see
+    :func:`_dated`), as for TripUpdates; two of those vehicles claiming it
+    is a genuinely ambiguous feed, not a resolvable one, and guessing would
+    put the wrong vehicle on the map. One vehicle reported twice (two
+    feeds, or one url listed twice) is one claimant, not two (see
+    :func:`_reported_again`).
     """
-    by_vehicle_id = {
-        vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
-    }
-    best: dict[
-        tuple[str, int | None, date | None], tuple[_Precedence, list[VehiclePosition]]
-    ] = {}
-    for (trip_id, day, secs), precedence, vehicle in claims:
-        key = (trip_id, secs, day)
+    best: dict[_VehicleKey, tuple[_Precedence, list[VehiclePosition]]] = {}
+    for key, precedence, vehicle in claims:
         held = best.get(key)
         if held is None or precedence > held[0]:
             best[key] = (precedence, [vehicle])
         elif precedence == held[0] and not _reported_again(vehicle, held[1]):
             held[1].append(vehicle)
+    return {
+        key: vehicles[0] if len(vehicles) == 1 else None
+        for key, (_precedence, vehicles) in best.items()
+    }
+
+
+def _vehicle_index(
+    claims: Sequence[tuple[_Reference, _Precedence, VehiclePosition]],
+    positions: Sequence[VehiclePosition],
+    scheduled_trip_ids: Collection[str],
+    *,
+    slots: Mapping[_Reference, int] | None = None,
+    crowded: Collection[_VehicleKey] = (),
+) -> _Vehicles:
+    """Index live vehicles for matching, by vehicle id and by matched run.
+
+    ``claims`` are the vehicles that claim a run (see
+    :func:`~.rt.vehicle_run_claims`), each run keyed by the start it names
+    and, through ``slots``, by the repetition whose headway slot holds that
+    start (an exact_times=0 run's; any other's is its start), each key's
+    vehicle found as :func:`_claimed` says. ``crowded`` are the slots
+    showing more than one run. ``positions`` are every vehicle, found by
+    its id. The vehicle itself keeps what it reported.
+    """
+    by_vehicle_id = {
+        vehicle.vehicle_id: vehicle for vehicle in positions if vehicle.vehicle_id
+    }
+    slots = slots or {}
     # Only ids the schedule does not know: a vehicle on a scheduled trip
     # rides that trip's run, never an extra trip reusing its id. Only
     # claimants: a vehicle whose start can't be read names no trip's run.
@@ -1356,14 +1382,19 @@ def _vehicle_index(
                 named.append(vehicle)
     return _Vehicles(
         by_vehicle_id,
-        {
-            key: vehicles[0] if len(vehicles) == 1 else None
-            for key, (_precedence, vehicles) in best.items()
-        },
+        _claimed(
+            ((trip_id, slots.get((trip_id, day, secs), secs), day), precedence, vehicle)
+            for (trip_id, day, secs), precedence, vehicle in claims
+        ),
         {
             trip_id: vehicles[0] if len(vehicles) == 1 else None
             for trip_id, vehicles in by_trip.items()
         },
+        _claimed(
+            ((trip_id, secs, day), precedence, vehicle)
+            for (trip_id, day, secs), precedence, vehicle in claims
+        ),
+        frozenset(crowded),
     )
 
 
@@ -1374,14 +1405,19 @@ def _match_vehicle(
     *,
     service_date: date | None,
     vehicles: _Vehicles,
+    slot: int | None = None,
 ) -> VehiclePosition | None:
     """Return the vehicle serving a row, or None if it is not pinnable.
 
     A vehicle id from the row's own realtime prediction wins: that
     prediction was already matched to this exact run. Otherwise the row's
     run is looked up as matching resolved each vehicle's claim: by trip,
-    repetition start and service day, so today's vehicle never lands on
-    tomorrow's row.
+    start and service day, so today's vehicle never lands on tomorrow's
+    row. A vehicle naming the run's own start (``start_secs``) rides it;
+    else, for a run of an exact_times=0 trip, one naming any start in its
+    headway slot (the repetition at ``slot``, by default its start) -- but
+    only where the slot shows that run alone: two runs bunched in one slot
+    are each one a vehicle may be on, and guessing would put it on both.
 
     ``plain_trip_id`` must be the PRODUCER-facing trip id (a repetition's
     template id, not its synthetic ``{trip_id}#{start_secs}`` id). A
@@ -1396,7 +1432,13 @@ def _match_vehicle(
         return None
     if service_date is None:
         return None
-    return vehicles.by_instance.get((plain_trip_id, start_secs, service_date))
+    own = (plain_trip_id, start_secs, service_date)
+    if own in vehicles.by_start:
+        return vehicles.by_start[own]
+    held = own if slot is None else (plain_trip_id, slot, service_date)
+    if held in vehicles.crowded:
+        return None
+    return vehicles.by_instance.get(held)
 
 
 def _selector_index(
@@ -2840,20 +2882,21 @@ def _realtime_vehicle(
     """Return the vehicle running a realtime-only trip.
 
     A replacement is the run it replaces, matched exactly as that run is:
-    by its trip, repetition and service day -- an exact_times=0 run by the
-    repetition whose slot holds its start, as a vehicle names it (see
-    :meth:`StaticIndex.slot_starts`). An extra trip by its own vehicle id,
+    by its trip, repetition and service day -- an exact_times=0 run by its
+    own start, else the repetition whose slot holds it, as a vehicle names
+    it (see :func:`_match_vehicle`). An extra trip by its own vehicle id,
     else the one vehicle naming the trip id its producer minted for it.
     """
     named = trip.replaces
     if named is not None:
-        source_trip_id, service_date, start_secs = named
+        source_trip_id, service_date, slot = named
         return _match_vehicle(
             trip.vehicle_id,
             source_trip_id,
-            start_secs,
+            slot if trip.run is None else trip.run[2],
             service_date=service_date,
             vehicles=vehicles,
+            slot=slot,
         )
     if trip.vehicle_id and (vehicle := vehicles.by_vehicle_id.get(trip.vehicle_id)):
         return vehicle
@@ -5365,14 +5408,6 @@ class TransitFeedHandle:
         vehicle_slots = await self._index_read(
             self._index.slot_starts, [reference for reference, _p, _v in claims]
         )
-        claims = [
-            (
-                (trip_id, day, vehicle_slots.get((trip_id, day, secs), secs)),
-                precedence,
-                vehicle,
-            )
-            for (trip_id, day, secs), precedence, vehicle in claims
-        ]
         updates = indexed_trip_updates(record for _, record in ranked)
         # An exact_times=0 run is named by a start that "may be arbitrary":
         # it takes the place of the repetition whose headway slot holds that
@@ -5466,7 +5501,25 @@ class TransitFeedHandle:
                 sorted({vehicle.trip_id for vehicle in positions if vehicle.trip_id}),
             )
         )
-        return updates, _vehicle_index(claims, positions, scheduled_trip_ids), detours
+        # The slots more than one run is shown in: each run of an
+        # exact_times=0 trip, and each replacement of one, in its slot.
+        shown = Counter(
+            trip.replaces
+            for trip in updates.realtime_trips
+            if trip.run is not None and trip.replaces is not None
+        )
+        found = _vehicle_index(
+            claims,
+            positions,
+            scheduled_trip_ids,
+            slots=vehicle_slots,
+            crowded={
+                (source, slot, day)
+                for (source, day, slot), runs in shown.items()
+                if runs > 1
+            },
+        )
+        return updates, found, detours
 
     async def _detours(
         self,

@@ -205,9 +205,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   slot is deleted, not at all). Every descriptor names such a run the
   same way -- a TripUpdate's, a detour's `start_times`, a vehicle's, an
   alert's trip: by the repetition whose headway slot holds its start, so
-  a vehicle or a trip alert naming any start in the slot is that
-  repetition's, and goes with every run shown in its place (one whose
-  update names its vehicle keeps that one). A vehicle alone, with no
+  a trip alert naming any start in the slot is that repetition's, and
+  goes with every run shown in its place. A vehicle is on one run at
+  most: one naming a run's own start rides that run, and one naming
+  another start in its slot rides the run shown there only where it is
+  the only one (of two bunched runs it could be on either, and rides
+  neither); two vehicles naming one run ride none of it, and a run whose
+  update names its vehicle keeps that one. A vehicle alone, with no
   update for its run, adds no run. A start in no slot, or on a day the
   trip does not run, names no run.
 - **Schedule data means what GTFS says it means**: stop times are in

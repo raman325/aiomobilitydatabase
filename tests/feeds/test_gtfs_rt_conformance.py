@@ -2464,10 +2464,10 @@ def test_a_frequency_based_run_rides_a_vehicle_naming_any_start_in_its_slot() ->
     ]
 
 
-def test_two_vehicles_naming_one_slot_name_one_run_and_ride_none() -> None:
-    """Vehicles naming 08:00 and 08:03 both name the 08:00 repetition: two
-    vehicles claiming one run is an ambiguous feed, and neither is put on
-    it -- not the one whose start happens to match the run's.
+def test_a_vehicle_naming_a_run_s_own_start_rides_it_and_no_other() -> None:
+    """Vehicles naming 08:00 and 08:03 both name the 08:00 repetition's
+    slot, where the 08:03 run is shown: the one naming the run's own start
+    rides it, and the other, matched by its slot alone, rides none.
     """
     stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
     trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
@@ -2478,7 +2478,59 @@ def test_two_vehicles_naming_one_slot_name_one_run_and_ride_none() -> None:
         [_slot_vehicles(stamp, "08:00:00", "08:03:00")],
     )
     assert _riders(board) == [
+        ("T#28980", _at(3), "BUS-0803"),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+def test_two_vehicles_naming_only_a_run_s_slot_ride_none() -> None:
+    """Vehicles naming 08:01 and 08:05 both name the 08:00 repetition's
+    slot, and neither the 08:03 run's own start: two vehicles claiming one
+    run is an ambiguous feed, and neither is put on it.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(_slot_update("08:03:00"), timestamp=stamp)
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, "08:01:00", "08:05:00")],
+    )
+    assert _riders(board) == [
         ("T#28980", _at(3), None),
+        ("T#29400", _at(10), None),
+        ("T#30000", _at(20), None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("named", "riders"),
+    [
+        pytest.param("08:07:00", (None, "BUS-0807"), id="its own start"),
+        pytest.param("08:05:00", (None, None), id="its slot alone"),
+    ],
+)
+def test_one_vehicle_rides_at_most_one_of_two_bunched_runs(
+    named: str, riders: tuple[str | None, str | None]
+) -> None:
+    """The 08:03 and 08:07 runs are both shown in the 08:00 repetition's
+    slot. A vehicle naming one's own start rides that one alone; one
+    naming only the slot could be on either, and rides neither.
+    """
+    stamp = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+    trip_updates = _descriptor_message(
+        _slot_update("08:03:00"), _slot_update("08:07:00"), timestamp=stamp
+    )
+    board = _run_feeds(
+        _SLOTS,
+        _board(stamp, with_vehicles=True),
+        [trip_updates],
+        [_slot_vehicles(stamp, named)],
+    )
+    assert _riders(board) == [
+        ("T#28980", _at(3), riders[0]),
+        ("T#29220", _at(7), riders[1]),
         ("T#29400", _at(10), None),
         ("T#30000", _at(20), None),
     ]
