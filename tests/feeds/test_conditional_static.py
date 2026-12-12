@@ -21,6 +21,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from aiomobilitydatabase.feeds import (
     MobilityFeedsClient,
@@ -1208,34 +1209,42 @@ async def test_a_close_before_the_transfer_opens_no_session(
     assert len(_gets(mock_api)) == 1
 
 
-async def test_a_session_trusting_the_environment_predicts_nothing_unset() -> None:
-    url = "http://example.test/gtfs.zip"
-    # aiohttp then sends an Authorization from .netrc unless one is set.
-    async with aiohttp.ClientSession(trust_env=True) as session:
-        assert predicted_fields(session, url, {}) is None
-        set_here = predicted_fields(session, url, {"Authorization": "Bearer t"})
-        assert set_here is not None
-        assert set_here["authorization"] == ("Bearer t",)
-    async with aiohttp.ClientSession() as session:
-        assert predicted_fields(session, url, {}) is not None
-
-
-async def test_a_session_trusting_the_environment_keys_no_vary(
+@pytest.mark.parametrize(
+    ("userinfo", "headers"),
+    [
+        pytest.param("", {}, id="netrc-adds-credentials"),
+        pytest.param("u:p@", {}, id="netrc-replaces-url-credentials"),
+        pytest.param("", {"Authorization": "Bearer k"}, id="netrc-replaces-header"),
+    ],
+)
+async def test_a_session_trusting_the_environment_is_refused(
     mock_api: MockApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    userinfo: str,
+    headers: dict[str, str],
 ) -> None:
-    _serve_zip(mock_api, {"Last-Modified": MODIFIED, "Vary": "Authorization"})
+    """trust_env lets a .netrc entry for the host add credentials to a
+    request, or replace its own (aiohttp 3.10 sends the netrc login; 3.14
+    fails the request), with no per-request way to stop it: such a session
+    is refused before anything is sent, as a session's auth is."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text(f"machine {URL(mock_api.url()).host} login nu password np\n")
+    monkeypatch.setenv("NETRC", str(netrc))
+    url = mock_api.url(STATIC_PATH).replace("//", f"//{userinfo}", 1)
     async with (
         aiohttp.ClientSession(trust_env=True) as session,
         MobilityFeedsClient(session=session) as client,
     ):
-        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
-        try:
-            _serve_zip(mock_api)
-            assert await handle.refresh_static() is False
-        finally:
-            handle.close()
-    _first, again = _gets(mock_api)
-    assert "If-Modified-Since" not in again.headers
+        with pytest.raises(ValueError, match="trust_env") as caught:
+            await client.get_transit_feed_from_urls(url, headers=headers)
+        with pytest.raises(ValueError, match="trust_env"):
+            async with get_withholding(
+                session, url, params={}, headers=headers, total=None, secret=None
+            ):
+                pass
+    assert mock_api.requests == []
+    assert "np" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -1283,10 +1292,6 @@ async def test_a_prediction_missing_what_it_reads_is_unknown(
             assert predicted_fields(session, url, {}) is None
         with monkeypatch.context() as patched:
             patched.delattr(session, "_request_class")
-            assert predicted_fields(session, url, {}) is None
-        with monkeypatch.context() as patched:
-            # Whether it reads .netrc is then unknown too.
-            patched.delattr(aiohttp.ClientSession, "trust_env")
             assert predicted_fields(session, url, {}) is None
 
 

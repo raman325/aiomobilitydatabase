@@ -746,7 +746,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   got it (another `Accept`, `Host` or session header, a cookie, or
   aiohttp's own `User-Agent` after an aiohttp or Python upgrade), or can't
   be predicted (a session with client middlewares, trace configs or its
-  own request class, or `trust_env=True` without an `Authorization` set);
+  own request class);
   when the `304` identifies nothing (another validator, or none: it is
   asked again without validators); and when the file is missing,
   unreadable or names another dataset. This is revalidation, not

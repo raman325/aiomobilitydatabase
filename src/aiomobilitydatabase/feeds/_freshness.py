@@ -756,10 +756,10 @@ def predicted_fields(
     disk outlives the process, and another aiohttp or Python may send
     others. A Host set here is included; the URL's own is left out (the
     URL names it). None (unknown) when :func:`request_fields` can't tell,
-    the session builds its requests with a class of its own, this aiohttp
-    doesn't name its defaults where they are read, or the session trusts
-    the environment and nothing sets an Authorization (aiohttp then sends
-    one from ``.netrc``).
+    the session builds its requests with a class of its own, or this
+    aiohttp doesn't name its defaults where they are read. (A session
+    trusting the environment, whose ``.netrc`` would set an Authorization,
+    sends nothing: :func:`.._http.require_session`.)
     """
     fields = request_fields(session, url, headers)
     request_class = getattr(session, "_request_class", None)
@@ -769,8 +769,6 @@ def predicted_fields(
         or request_class is not aiohttp.ClientRequest
         or not isinstance(defaults, Mapping)
     ):
-        return None
-    if getattr(session, "trust_env", True) and "authorization" not in fields:
         return None
     automatic = {
         **{name.lower(): value for name, value in defaults.items()},

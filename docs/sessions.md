@@ -32,6 +32,11 @@ none is passed: `close()` closes it, and the next request opens a new one.
 An injected session it never closes; once you close it, a request raises
 `RuntimeError`.
 
+An injected session carries no credential of its own (see
+[errors](errors.md)): no `auth`, no credential default header or unscoped
+cookie, and no `trust_env=True`, with which aiohttp sends a `.netrc` login
+as the credentials of every request. Such a session raises `ValueError`.
+
 `MobilityFeedsClient` follows one rule for everything it hands out: feed
 handles, `public_catalog` and `catalog` take the feeds client's session at
 each request. With no session passed, `close()` closes the one it owns; an
