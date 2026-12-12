@@ -215,7 +215,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
   alone: two stops that only share a name stay apart. A blank
-  `parent_station` (whitespace only) is an empty one: `Stop.parent_station`
+  `parent_station` (spaces only) is an empty one: `Stop.parent_station`
   is None and the stop is a station of its own. A station is named
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
@@ -223,7 +223,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   no stop, or a stop that isn't a station, leaves the name of the
   station's first platform with a name in the dataset (by name, then
   id), inside the zone or not, else the parent id, as does a parent
-  station with a blank `stop_name` (empty or whitespace only: a blank
+  station with a blank `stop_name` (empty or spaces only: a blank
   name is no name, for a platform too).
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
@@ -567,7 +567,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
 - **A blank realtime field is an absent one**: as in `stops.txt` and
-  GBFS, a GTFS-RT string of nothing but whitespace reads as empty
+  GBFS, a GTFS-RT string of nothing but spaces -- the static reader's:
+  characters at or below U+0020, never other Unicode whitespace, so an
+  id of U+3000 is an id here as in `stops.txt` -- reads as empty
   wherever it is read (alerts, vehicles, TripUpdates, trip
   modifications, realtime stops). A blank id names nothing (a blank
   `route_id` gives way to the trip's route, a blank `stop_id` in a
@@ -580,10 +582,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **An unreadable start names no run**: a TripDescriptor whose
   `start_time` or `start_date` is stated but can't be read (not blank,
   and not a time or a date: `8:00`, `20261332`) names no run, wherever
-  it is read. Whitespace around either is trimmed first -- the same
-  whitespace that makes a value blank -- so ` 20260730` and ` 06:00:00`
-  read as their trimmed values do, as does a trip modification's service
-  date. GTFS-RT: a descriptor that "does not resolve to a single
+  it is read. Spaces around either are trimmed first -- the same
+  characters that make a value blank, at or below U+0020, as around a
+  static cell -- so ` 20260730` and ` 06:00:00` read as their trimmed
+  values do, as does a trip modification's service date; U+00A0 around
+  one is the value's, which then doesn't read. GTFS-RT: a descriptor that "does not resolve to a single
   trip instance ... is considered an error and the entity containing the
   erroneous TripDescriptor may be discarded by consumers". So it never
   falls back to the run an absent start would name, nor to every run: a
@@ -660,8 +663,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   A flag (`is_renting`, `is_installed`, ...) is JSON `true`/`false`, or
   `1`/`0`; any other value is `None` (unknown), never `True`. Text
   (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
-  it, but blank text (empty or whitespace only) is `None`, as a blank
-  GTFS stop name is no name; a blank localized entry gives way to the
+  it, but blank text (empty, or characters at or below U+0020 only, as
+  in a static cell) is `None`, as a blank GTFS stop name is no name; a blank localized entry gives way to the
   next usable one. A blank id is no id, as an empty one is: a station
   or vehicle row with one is skipped, and a `system_information` with
   one raises `FeedParseError`. An endpoint with a blank name or URL is
@@ -670,7 +673,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   per language: the handle reads English's (`en-US` counts), else the
   language listing the most files, then the tag first in sorted order --
   never the listing order -- whether from the catalog record or from the
-  system's own `gbfs.json`, and never a mix of two. A file the catalog
+  system's own `gbfs.json`, and never a mix of two. A language tag is
+  read trimmed, as a value's spaces are, wherever one is read (GBFS
+  endpoint and text languages, `GbfsSystemInfo.languages`, GTFS-RT
+  translations and image languages): ` en` is English, and a blank tag
+  is none. A file the catalog
   lists with no language (as it lists `gbfs` for a 2.x system whose
   `gbfs.json` doesn't list itself) is no language of its own: it joins
   the language read, whose own files win, and is read alone only when
@@ -746,7 +753,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   got it (another `Accept`, `Host` or session header, a cookie, or
   aiohttp's own `User-Agent` after an aiohttp or Python upgrade), or can't
   be predicted (a session with client middlewares, trace configs or its
-  own request class, or `trust_env=True` without an `Authorization` set);
+  own request class);
   when the `304` identifies nothing (another validator, or none: it is
   asked again without validators); and when the file is missing,
   unreadable or names another dataset. This is revalidation, not
@@ -877,7 +884,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   The key replaces whatever the producer URL already gives its name (a
   placeholder query parameter, or a custom header in any casing): the
   request carries one value, the key, in the place of the first, and the
-  rest of the producer URL's query exactly as written.
+  rest of the producer URL's query as yarl normalizes it (an escaped
+  unreserved character decoded, `%7e` as `~`; a stray `%` escaped, `%zz`
+  as `%25zz`), not otherwise rewritten.
   A blank `api_key_parameter_name`, like an absent one, names no place
   for the key: the request goes without it (`takes_api_key()` is False).
   The one key goes to every GTFS-RT feed the catalog links to the handle and

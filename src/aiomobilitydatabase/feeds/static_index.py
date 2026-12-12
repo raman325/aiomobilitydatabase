@@ -37,6 +37,7 @@ from .._json import loads as json_loads
 from ._booking import booking_window
 from ._numbers import ascii_number, exact_number, past_limit
 from ._static_validators import DatasetValidators
+from ._text import _trim
 from .exceptions import FeedParseError
 from .geo import polygon_is_valid
 from .models import (
@@ -441,18 +442,6 @@ class DamagedIndexError(FeedParseError):
 
 class _RefusedError(ValueError):
     """A cell or row the library refused, in the library's own words."""
-
-
-# Around a cell, what GTFS's "extra spaces" are trimmed as: every character
-# at or below U+0020 -- as MobilityData's validator trims (Java's
-# String.trim) -- and never other Unicode whitespace, which is the value's:
-# a name of U+3000 alone is that name, and U+00A0 before a number no space.
-_TRIMMED = "".join(map(chr, range(0x21)))
-
-
-def _trim(text: str) -> str:
-    """Return ``text`` without the characters at or below U+0020 around it."""
-    return text.strip(_TRIMMED)
 
 
 def _coordinate(value: str, field: str, limit: int) -> float | None:

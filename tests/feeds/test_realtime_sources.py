@@ -354,7 +354,12 @@ TAKES_API_KEY_CASES = [
         id="query-blank-name",
     ),
     pytest.param(
-        _source(api_key_parameter_name="\u3000"), False, id="header-blank-name"
+        _source(api_key_parameter_name="\x01 "), False, id="header-blank-name"
+    ),
+    # U+3000 isn't blank (characters at or below U+0020 are), but it is no
+    # header field name, so a header source still takes no key.
+    pytest.param(
+        _source(api_key_parameter_name="\u3000"), False, id="header-name-not-a-token"
     ),
     pytest.param(_source(producer_url=None), False, id="no-url"),
     pytest.param({"entity_types": []}, False, id="no-entity-types"),

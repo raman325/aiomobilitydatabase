@@ -24,7 +24,8 @@ def group_stations(
     consumers can offer "Metro Center" instead of every platform; a stop
     without one is a station of its own -- GTFS relates stops only through
     ``parent_station``, so two stops that merely share a name stay apart.
-    A blank ``parent_station`` (empty, or whitespace only) is none.
+    A blank ``parent_station`` (empty, or spaces only:
+    :func:`~._text.plain_text`) is none.
 
     A group is named after its parent station, looked up in ``parents``
     (every stop of the dataset, so the name doesn't depend on whether the

@@ -16,7 +16,7 @@ from .._json import loads as json_loads
 from ._documents import cached_document
 from ._freshness import FreshnessCache
 from ._frozen import FrozenDict
-from ._language import is_preferred_language
+from ._language import is_preferred_language, language_tag
 from ._numbers import EXACT_CONTEXT, ascii_number, exact_number, past_limit
 from ._redirects import basic_credentials, same_origin
 from ._text import plain_text
@@ -148,7 +148,7 @@ def _record_id(value: Any) -> str | None:
     ``str(value)`` would synthesize the literal id ``"None"`` for an
     id-less record — and those synthetic ids COLLIDE across records,
     corrupting any consumer that keys on them (an entity registry, say).
-    A blank id (empty or whitespace only) collides identically, so it is
+    A blank id (empty or spaces only) collides identically, so it is
     None too (:func:`~._text.plain_text`). Same motivation as
     :func:`_localized`: never surface a stringified None. GBFS ids are
     strings; a number is read as one -- JSON has one number type, so
@@ -383,18 +383,22 @@ def _iso_date(value: Any) -> date | None:
 
 
 def _languages(data: Mapping[str, Any]) -> list[str]:
-    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string)."""
+    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string).
+
+    Each tag read as every tag is (:func:`~._language.language_tag`):
+    trimmed, and a blank one is none.
+    """
     raw = data.get("languages")
     if isinstance(raw, list):
-        return [item for item in raw if _plain_text(item)]
-    single = _plain_text(data.get("language"))
+        return [tag for item in raw if (tag := language_tag(item))]
+    single = language_tag(data.get("language"))
     return [single] if single else []
 
 
 def _plain_text(value: Any) -> str | None:
     """Return a verbatim string cell; blank or non-string degrades to None.
 
-    Blank is empty or whitespace only: a name, address or URL of nothing
+    Blank is empty or spaces only: a name, address or URL of nothing
     but spaces is no text (as a blank GTFS stop name is no name; the one
     rule for every feed, :func:`~._text.plain_text`). Text with content
     is kept as the feed gives it, spacing included.
@@ -498,7 +502,7 @@ def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str
     """Name the fields ``row`` states but that were read as None.
 
     A field the row leaves out, sets to JSON null or gives as blank text
-    (empty or whitespace only: :func:`~._text.plain_text`) is absent, not
+    (empty or spaces only: :func:`~._text.plain_text`) is absent, not
     unreadable: only a value present yet unknown to this library -- an
     enumeration value a newer GBFS adds, a Datetime naming no instant, or
     no string at all -- is listed.
@@ -613,30 +617,33 @@ def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
 
     GBFS 2.x lists every feed once per language the system publishes, and
     one language's set is read, never a mix of two: the library's
-    preferred language, else the language listing the most endpoints,
-    then the tag first in sorted order -- so the listing order never
-    picks it. A language listing nothing usable (an empty "en" beside a
+    preferred language, else the language whose table -- the untagged
+    endpoints below joined in -- holds the most distinct endpoint names,
+    then the tag first in sorted order. The same order tells several
+    preferred tags ("en", "en-US") apart, so the listing order never
+    picks one. A language listing nothing usable (an empty "en" beside a
     full "fr") offers nothing to prefer.
 
-    Endpoints listed with no language (none, or a blank tag) are no
-    language of their own. MobilityData's catalog adds ``gbfs`` that way
-    to a 2.x version whose gbfs.json doesn't list itself, and drops a tag
-    it can't read to none. They join the language read, whose own entries
-    win, and are read alone only when no language lists any (every 3.x
-    table). ``{}`` when nothing usable is listed.
+    Tags are read as every tag is (:func:`~._language.language_tag`): " en"
+    and "en" are one language, their tables merged. Endpoints listed with
+    no language (none, or a blank tag) are no language of their own.
+    MobilityData's catalog adds ``gbfs`` that way to a 2.x version whose
+    gbfs.json doesn't list itself, and drops a tag it can't read to none.
+    They join the language read, whose own entries win, and are read alone
+    only when no language lists any (every 3.x table). ``{}`` when
+    nothing usable is listed.
     """
     shared: dict[str, str] = {}
-    languages: dict[str, dict[str, str]] = {}
-    # Untagged tables merge in a fixed order (None first, then by tag),
+    merged: dict[str, dict[str, str]] = {}
+    # Tables merge in a fixed order (None first, then by key as listed),
     # so two naming one endpoint differently never depend on listing order.
-    for tag in sorted(
-        (tag for tag in tables if plain_text(tag) is None),
-        key=lambda tag: (tag is not None, str(tag)),
-    ):
-        shared.update(tables[tag])
-    for tag, table in tables.items():
-        if isinstance(tag, str) and plain_text(tag) is not None and table:
-            languages[tag] = table
+    for key in sorted(tables, key=lambda key: (key is not None, str(key))):
+        tag = language_tag(key)
+        if tag is None:
+            shared.update(tables[key])
+        else:
+            merged.setdefault(tag, {}).update(tables[key])
+    languages = {tag: table for tag, table in merged.items() if table}
     if not languages:
         return dict(shared)
     preferred = [tag for tag in languages if is_preferred_language(tag)]

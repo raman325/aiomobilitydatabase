@@ -224,8 +224,9 @@ def _with_param(query: str, name: str, value: str) -> str:
 
     The encoded ``name=value`` stands where the first part naming ``name``
     stood (each part's name decoded as yarl reads it), the others naming
-    it go, and it is appended when none does. Every other part is kept
-    byte for byte: a flag without ``=``, ``%20`` or ``+``, a ``;``.
+    it go, and it is appended when none does. Every other part of
+    ``query`` is kept byte for byte: a flag without ``=``, ``%20`` or
+    ``+``, a ``;``.
     """
     pair = URL.build(query={name: value}).raw_query_string
     parts: list[str] = []
@@ -246,8 +247,11 @@ def requested(url: str, params: Mapping[str, str]) -> URL:
 
     The one rule for what a request names (see :func:`_resource`). Each of
     ``params`` replaces every value the URL's own query gives its name, in
-    the place of the first, and the rest of the query is sent as written
-    (see :func:`_with_param`): the request carries one value per name, the
+    the place of the first, and the rest of the query is sent as yarl
+    normalizes it when it parses ``url`` -- an escaped unreserved
+    character decoded (``%7e`` as ``~``), a stray ``%`` escaped (``%zz``
+    as ``%25zz``) -- and not otherwise rewritten (see
+    :func:`_with_param`): the request carries one value per name, the
     given one -- an API key in place of a placeholder the producer URL
     holds under the key's name, as a header key replaces a custom header
     of its name. :func:`get_withholding` sends exactly this URL, so the URL
