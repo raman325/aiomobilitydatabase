@@ -2427,17 +2427,19 @@ def _spans(
 class _Placements(NamedTuple):
     """Where a detour can place a trip's times, read from its calls alone.
 
-    ``moves``: each time the trip's rebuild can hold, by the scheduled time
-    it comes from (counted as the calls' times are, an arrival before its
-    departure) and the seconds it is moved, those clustered (see
-    :func:`_clusters`) -- so a trip's bound costs its times and their
-    clusters, however many replacements one is moved to time -- or None
-    where the modifications share a start or overlap, so that one's
-    replacements can time another's (see :func:`_placements`). ``spread``
-    bounds every move either way.
+    ``moves``: by the stop a time is placed at, each time the trip's
+    rebuild can hold there, by the scheduled time it comes from (counted
+    as the calls' times are, an arrival before its departure) and the
+    seconds it is moved, those clustered (see :func:`_clusters`) -- so a
+    question about some stops reads theirs alone, however many others
+    replacements time -- and ``extent``, by each scheduled time, its least
+    and greatest move at any stop; both None where the modifications share
+    a start or overlap, so that one's replacements can time another's (see
+    :func:`_placements`). ``spread`` bounds every move either way.
     """
 
-    moves: tuple[tuple[int, tuple[tuple[int, int], ...]], ...] | None
+    moves: Mapping[str, tuple[tuple[int, tuple[tuple[int, int], ...]], ...]] | None
+    extent: tuple[tuple[int, int, int], ...] | None
     spread: tuple[int, int]
 
 
@@ -2472,10 +2474,10 @@ def _placements(
     """
     spans = _spans(calls, modifications)
 
-    def travels(modification: Modification) -> list[int]:
-        """Return the travel times of its replacements that can be placed."""
+    def travels(modification: Modification) -> list[tuple[str, int]]:
+        """Return the stops and travel times of its replacements placed."""
         return [
-            replacement.travel_time_to_stop
+            (replacement.stop_id, replacement.travel_time_to_stop)
             for replacement in modification.replacements
             if replacement.travel_time_to_stop is not None
             and (replacement.stop_id in rt_stops or replacement.stop_id in static_stops)
@@ -2483,7 +2485,7 @@ def _placements(
 
     least = most = 0
     for _start, _kept, resume, modification in spans:
-        each = [0, *travels(modification)]
+        each = [0, *(travel for _stop, travel in travels(modification))]
         if resume < len(calls):  # a delay moves only calls after its span
             each.append(modification.propagated_delay_seconds)
         least += min(each)
@@ -2494,7 +2496,7 @@ def _placements(
         later[0] == earlier[0] or earlier[2] > later[0]
         for earlier, later in itertools.pairwise(spans)
     ):
-        return _Placements(None, spread)
+        return _Placements(None, None, spread)
     origins: list[list[int]] = []
     count = 0
     for call in calls:
@@ -2506,15 +2508,15 @@ def _placements(
         ]
         count += len(here)
         origins.append(here)
-    moves: list[tuple[int, int]] = []
+    moves: list[tuple[str, int, int]] = []
     delay_from = [0] * (len(calls) + 1)
     replaced = [False] * len(calls)
     before = 0  # the delays of the spans before this one
     for start, kept, resume, modification in spans:
         anchor = start - 1 if start > 0 else start
         moves.extend(
-            (origin, travel + before)
-            for travel in travels(modification)
+            (stop_id, origin, travel + before)
+            for stop_id, travel in travels(modification)
             for origin in origins[anchor]
         )
         before += modification.propagated_delay_seconds
@@ -2525,12 +2527,23 @@ def _placements(
     for index in range(len(calls)):
         delay += delay_from[index]
         if not replaced[index]:
-            moves.extend((origin, delay) for origin in origins[index])
-    by_origin: dict[int, list[int]] = {}
-    for origin, move in moves:
-        by_origin.setdefault(origin, []).append(move)
+            moves.extend(
+                (calls[index].stop_id, origin, delay) for origin in origins[index]
+            )
+    by_stop: dict[str, dict[int, list[int]]] = {}
+    extent: dict[int, tuple[int, int]] = {}
+    for stop_id, origin, move in moves:
+        by_stop.setdefault(stop_id, {}).setdefault(origin, []).append(move)
+        low, high = extent.get(origin, (move, move))
+        extent[origin] = (min(low, move), max(high, move))
     return _Placements(
-        tuple((origin, _clusters(each)) for origin, each in by_origin.items()),
+        {
+            stop_id: tuple(
+                (origin, _clusters(each)) for origin, each in by_origin.items()
+            )
+            for stop_id, by_origin in by_stop.items()
+        },
+        tuple((origin, low, high) for origin, (low, high) in extent.items()),
         spread,
     )
 
@@ -2553,13 +2566,18 @@ class _PlacementCache:
 
     Each entity's placements on one shape of calls (see
     :func:`_placements`) are read once, and only for a family a query may
-    reach (see :attr:`_Family.bound`): never every trip an entity names
-    times its modifications.
+    reach (see :meth:`_Family.bound`): never every trip an entity names
+    times its modifications; and their moves at the stops a query asks
+    about, once per stops asked (:meth:`at_stops`).
     """
 
     rt_stops: Mapping[str, Stop]
     static_stops: Mapping[str, Stop]
     found: dict[tuple[int, _Shape], _Placements] = field(default_factory=dict)
+    at: dict[
+        tuple[int, _Shape, frozenset[str]],
+        tuple[tuple[int, tuple[tuple[int, int], ...]], ...],
+    ] = field(default_factory=dict)
 
     def of(self, claim: _Claim, reference: TripInstanceCalls) -> _Placements:
         """Return ``claim``'s placements on a trip calling as ``reference`` does."""
@@ -2572,6 +2590,35 @@ class _PlacementCache:
                 self.static_stops,
             )
         return self.found[key]
+
+    def at_stops(
+        self, claim: _Claim, reference: TripInstanceCalls, stops: frozenset[str]
+    ) -> tuple[tuple[int, tuple[tuple[int, int], ...]], ...]:
+        """Return the moves of ``claim``'s placements at ``stops``, by origin.
+
+        Each scheduled time a time placed at one of ``stops`` comes from,
+        and the clusters of its moves there, joined over them: read once
+        per entity, trips calling alike and stops -- the fewer of
+        ``stops`` and the stops placed at looked up in the other. ``moves``
+        not None (see :class:`_Placements`).
+        """
+        shape = _shape(reference.calls)
+        key = (claim.order, shape, stops)
+        if key not in self.at:
+            moves = self.of(claim, reference).moves
+            assert moves is not None
+            if len(stops) <= len(moves):
+                chosen = [moves[stop] for stop in stops if stop in moves]
+            else:
+                chosen = [found for stop, found in moves.items() if stop in stops]
+            by_origin: dict[int, list[tuple[int, int]]] = {}
+            for found in chosen:
+                for origin, clusters in found:
+                    by_origin.setdefault(origin, []).extend(clusters)
+            self.at[key] = tuple(
+                (origin, _merged(clusters)) for origin, clusters in by_origin.items()
+            )
+        return self.at[key]
 
 
 def _clusters(offsets: Iterable[int]) -> tuple[tuple[int, int], ...]:
@@ -2693,6 +2740,16 @@ class _JourneyWant:
 
 
 type _Want = _BoardWant | _JourneyWant
+
+
+def _want_stops(want: _Want) -> frozenset[str]:
+    """Return the stops whose calls' times say whether ``want`` shows a run.
+
+    A board's calls at its stops; a journey's boardings, at its origin.
+    """
+    if isinstance(want, _JourneyWant):
+        return frozenset((want.origin,))
+    return want.stops
 
 
 def _punctured(lo: int, hi: int, points: Iterable[int]) -> list[tuple[int, int]]:
@@ -2824,6 +2881,10 @@ def _shown_calls(
 # its date's midnight, UTC, than the widest UTC offset (+14 hours, or -12)
 # and the widest daylight-saving shift (2 hours) together.
 _DAY_START_SPREAD = 16 * 3600
+# Of the dates _Family.span finds, those this far from either end may meet
+# no run there (a day starts within _DAY_START_SPREAD of its midnight); any
+# between them does.
+_SPAN_EDGE = 3
 _ONE_DAY_SECS = 86_400
 # Datetime's last whole second, in seconds from its first instant.
 _LAST_SECOND = date.max.toordinal() * _ONE_DAY_SECS - 1
@@ -2889,17 +2950,18 @@ class _Family:
     arrival, a run near an end of datetime the times past it. So
     ``static``, the least and greatest offset of the reference's scheduled
     times (one losing the fewest), bounds every run's; ``times`` are them
-    all, in order. :attr:`bound` holds every offset a run's rebuilt times
-    can take, read from the trip's static calls alone (see
+    all, in order. :meth:`bound` holds every offset a run's rebuilt times
+    at some stops can take, read from the trip's static calls alone (see
     :func:`_placements`), as runs of offsets no more than a day apart (see
     :func:`_clusters`), so a call moved far leaves no span of days between
-    reached. A bound, never a prediction: it says which runs may show a
+    reached, nor do calls at other stops; :attr:`extent`, the least and
+    greatest at any. A bound, never a prediction: it says which runs may show a
     call in a slice of a query's window, and each of those is rebuilt on
     its own day (see :meth:`_Detours.cover`), which says what it shows.
     Read only for a family a slice may reach, by ``loose``: ``static``
     widened by the entity's spread on the trip's calls
-    (:meth:`_Claim.spread`), which holds :attr:`bound` and costs one pass
-    over them. ``placements`` reads them, once per entity and trips
+    (:meth:`_Claim.spread`), which holds :attr:`extent` and costs one
+    pass over them. ``placements`` reads them, once per entity and trips
     calling alike. ``stops`` holds the trip's stops; a run can call at
     those and the entity's replacements, ``claim.stops`` -- both shared,
     by every family of the trip and of the entity (see :class:`_Trip`),
@@ -2920,19 +2982,53 @@ class _Family:
     placements: _PlacementCache
     last: date
     stops: frozenset[str]
+    bounds: dict[frozenset[str], tuple[tuple[int, int], ...]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
 
     @cached_property
-    def bound(self) -> tuple[tuple[int, int], ...]:
-        """Return the offsets its runs' rebuilt times can take (see above)."""
-        moves, (least, most) = self.placements.of(self.claim, self.reference)
-        if moves is None:
+    def extent(self) -> tuple[int, int] | None:
+        """Return the least and greatest offset its runs' rebuilt times take.
+
+        At any stop (see above); None where they have none. From each
+        scheduled time's least and greatest move: its times, however many
+        replacements they time.
+        """
+        placements = self.placements.of(self.claim, self.reference)
+        if placements.extent is None:
             low, high = self.static
-            return ((low + least, high + most),) if self.times else ()
-        return _merged(
-            (self.times[origin] + low, self.times[origin] + high)
-            for origin, clusters in moves
-            for low, high in clusters
+            least, most = placements.spread
+            return (low + least, high + most) if self.times else None
+        if not placements.extent:
+            return None
+        return (
+            min(self.times[origin] + low for origin, low, _high in placements.extent),
+            max(self.times[origin] + high for origin, _low, high in placements.extent),
         )
+
+    def bound(self, stops: frozenset[str]) -> tuple[tuple[int, int], ...]:
+        """Return the offsets its runs' rebuilt times at ``stops`` can take.
+
+        As runs of offsets no more than a day apart, ascending (see
+        above): from the clusters of the moves placing a time at one of
+        ``stops``, each moved by the scheduled time it comes from -- those
+        of its times placed there, however many other stops replacements
+        time. Kept per stops asked.
+        """
+        if stops not in self.bounds:
+            placements = self.placements.of(self.claim, self.reference)
+            if placements.moves is None:
+                extent = self.extent
+                self.bounds[stops] = () if extent is None else (extent,)
+            else:
+                self.bounds[stops] = _merged(
+                    (self.times[origin] + low, self.times[origin] + high)
+                    for origin, clusters in self.placements.at_stops(
+                        self.claim, self.reference, stops
+                    )
+                    for low, high in clusters
+                )
+        return self.bounds[stops]
 
     def starts(self) -> tuple[int, int]:
         """Return the least and greatest start of one of its runs in a day."""
@@ -2961,6 +3057,27 @@ class _Family:
                 )
             )
         return sorted(found)
+
+    def span(
+        self, lo: datetime, hi: datetime, offsets: tuple[int, int]
+    ) -> tuple[int, int]:
+        """Return where among its dates :meth:`days` finds ``offsets``'s.
+
+        As indices ``[start, stop)`` into ``claim.dates``: by bisection
+        alone, however many dates lie between.
+        """
+        first, last = self.starts()
+        least, most = offsets
+        dates = self.claim.dates
+        return (
+            bisect.bisect_left(
+                dates, _date_near(lo, -(last + most + _DAY_START_SPREAD))
+            ),
+            bisect.bisect_right(
+                dates,
+                min(_date_near(hi, _DAY_START_SPREAD - first - least), self.last),
+            ),
+        )
 
     def reach(
         self,
@@ -3035,7 +3152,7 @@ class _Family:
 
         As ordinals: on every day from the first to the last, each run's
         every scheduled time -- or ``rebuilt``, every time its detour can
-        give it (see :attr:`bound`) -- has an instant, give or take where a
+        give it (see :attr:`extent`) -- has an instant, give or take where a
         day starts (see ``_DAY_START_SPREAD``). Scheduled, those on which
         every run exists (a run with a time past an end has none); rebuilt,
         those on which no run's rebuild loses a time past an end (see
@@ -3043,8 +3160,8 @@ class _Family:
         """
         first, last = self.starts()
         low, high = self.static
-        if rebuilt and self.bound:
-            low, high = self.bound[0][0], self.bound[-1][1]
+        if rebuilt and self.extent is not None:
+            low, high = self.extent
         least = first + low - _DAY_START_SPREAD
         most = last + high + _DAY_START_SPREAD
         # A day's midnight, UTC, is (ordinal - 1) days after datetime's first
@@ -3055,10 +3172,10 @@ class _Family:
         """Return the latest a call of one of its runs can depart.
 
         An upper bound: its last date's latest start, as late as that day
-        can begin, plus the latest of :attr:`bound`; never past the last
+        can begin, plus the latest of :attr:`extent`; never past the last
         instant a query reads. None where no rebuilt run has a time.
         """
-        return self.latest(self.bound[-1][1]) if self.bound else None
+        return None if self.extent is None else self.latest(self.extent[1])
 
     def latest(self, offset: int) -> datetime:
         """Return the latest a time at ``offset`` of one of its runs can be.
@@ -3120,7 +3237,7 @@ def _family(
     None where its start_times cannot name a plain trip's run, or where
     none of its dates falls before the trip's service ends.
     ``placements`` reads where the detour can place the trip's times, if
-    a query asks (see :attr:`_Family.bound`): nothing is rebuilt here, a
+    a query asks (see :meth:`_Family.bound`): nothing is rebuilt here, a
     query rebuilds the runs it reaches.
     """
     if template is None:
@@ -3205,8 +3322,9 @@ class _Detours:
     call a slice of the query's window can show, or a scheduled row the
     slice read, which a detour hides wherever it moves the run. Which of
     an entity's days and runs a slice can reach, each of ``families`` says
-    from where its detour can place its times (``bound``) -- by bisection over the
-    entity's dates, then by start -- so a slice's work is the runs that
+    from where its detour can place its times at the stops asked about
+    (:meth:`_Family.bound`) -- by bisection over the entity's dates, then
+    by start -- so a slice's work is the runs that
     can show a call there, never the trips times the days a message
     names, nor the trips times the modifications. A
     repeating trip's runs of one day are a :class:`_Repeating`, made as a
@@ -3522,33 +3640,66 @@ class _Detours:
                 family.template is None or claim.start_secs is not None
             ):
                 todo[source, day, start] = claim
-        # Which runs can show a wanted call there is bounded from where each
-        # family's detour can place its times (see _Family.bound) alone: by
-        # bisection over its dates, then on each day by start. Where those
-        # are is read only for a day some run of which its loose bound
-        # places there. Only the runs within are rebuilt, each on its own
-        # day, which says what it shows.
-        reached: list[tuple[_Family, list[date]]] = []
-        for family in self.families:
-            if any(family.may_show(want) for want in wants) and (
-                days := family.days(lo, hi, [family.loose])
-            ):
-                reached.append((family, days))
+        # Which runs can show a wanted call there: see _reached. Only the
+        # runs within are rebuilt, each on its own day, which says what it
+        # shows.
+        reached = await self._reached(lo, hi, wants)
         day_starts = await self._day_starts(
-            (family.source, day) for family, days in reached for day in days
+            (family.source, day) for family, _bound, days in reached for day in days
         )
-        for family, days in reached:
+        for family, bound, days in reached:
             for day in days:
                 day_start = day_starts.get((family.source, day))
-                if day_start is not None and family.meets(
-                    day_start, lo, hi, [family.loose]
-                ):
+                if day_start is not None and family.meets(day_start, lo, hi, bound):
                     todo.update(
                         await self._showing(
-                            family, day, day_start, lo=lo, hi=hi, wants=wants
+                            family,
+                            day,
+                            day_start,
+                            lo=lo,
+                            hi=hi,
+                            wants=wants,
+                            bound=bound,
                         )
                     )
         await self._build(todo)
+
+    async def _reached(
+        self, lo: datetime, hi: datetime, wants: Sequence[_Want]
+    ) -> list[tuple[_Family, tuple[tuple[int, int], ...], list[date]]]:
+        """Return each family a run of which may show a wanted call in a slice.
+
+        With where its detour can place its times at the stops ``wants``
+        asks about (see :meth:`_Family.bound`), and its dates a run of
+        which can place one there -- found by bisection over its dates
+        from those, never every date its loose bound reaches. Those are
+        read only for a family its loose bound says can reach the slice at
+        all: a few of its days at either end of those it reaches read
+        where they start (see ``_SPAN_EDGE``), and any between meets it.
+        """
+        stops = frozenset().union(*(_want_stops(want) for want in wants))
+        near: list[tuple[_Family, list[date] | None]] = []
+        for family in self.families:
+            if any(family.may_show(want) for want in wants):
+                start, stop = family.span(lo, hi, family.loose)
+                if stop - start > 2 * _SPAN_EDGE:
+                    near.append((family, None))
+                elif start < stop:
+                    near.append((family, list(family.claim.dates[start:stop])))
+        edge_starts = await self._day_starts(
+            (family.source, day) for family, edge in near for day in edge or ()
+        )
+        reached: list[tuple[_Family, tuple[tuple[int, int], ...], list[date]]] = []
+        for family, edge in near:
+            if edge is not None and not any(
+                (day_start := edge_starts.get((family.source, day))) is not None
+                and family.meets(day_start, lo, hi, [family.loose])
+                for day in edge
+            ):
+                continue
+            if days := family.days(lo, hi, bound := family.bound(stops)):
+                reached.append((family, bound, days))
+        return reached
 
     async def _showing(
         self,
@@ -3559,18 +3710,20 @@ class _Detours:
         lo: datetime,
         hi: datetime,
         wants: Sequence[_Want],
+        bound: Sequence[tuple[int, int]],
     ) -> dict[TripUpdateKey, _Claim]:
         """Return ``family``'s runs on ``day`` that may show a wanted call there.
 
-        With their modifications: each run whose times, moved as far as
-        its entity's detour can (see :meth:`_Family.reach`), can fall in
-        ``[lo, hi]`` -- to be rebuilt, which says what it shows -- but of a
+        With their modifications: each run whose times at the stops wanted,
+        moved as far as its entity's detour can (``bound``, see
+        :meth:`_Family.bound`), can fall in ``[lo, hi]`` (see
+        :meth:`_Family.reach`) -- to be rebuilt, which says what it shows -- but of a
         repeating trip's runs an entity rebuilds whole, only those whose
         rebuild shows a call ``wants`` does (see :meth:`_starts_showing`).
         """
         claim = family.claim
         source = family.source
-        reach = family.reach(day_start, lo, hi, family.bound)
+        reach = family.reach(day_start, lo, hi, bound)
         if family.template is None:
             _named, slot = family.slot(None)
             if (

@@ -3971,3 +3971,165 @@ def test_an_entity_s_days_read_only_its_trips_services_exceptions() -> None:
     # About 37,000 steps (22,000 with one service); 1,200,000 when the
     # days read every service's exceptions: services times days.
     assert _services_with_exceptions(400) < 100_000
+
+
+def _delayed_for_days(n: int) -> int:
+    """Steps a board at S0 takes, 07:50 to 08:20 on the last of n days: one
+    entity delays n trips from S2 on by n days, on each of the n days, and
+    leaves S0 alone. Up to 50, the board is also the one built up front.
+    """
+    first = date(2026, 1, 5)
+    days = [first + timedelta(days=d) for d in range(n)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(n)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            f"P{k},08:20:00,08:20:00,S2,3\n"
+            for k in range(n)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20200101,20401231\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    selection = message.entity.add(id="a").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(f"P{k}" for k in range(n))
+    selection.service_dates.extend(f"{day:%Y%m%d}" for day in days)
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.propagated_modification_delay = 86400 * n
+    last = days[-1]
+    start = datetime(last.year, last.month, last.day, 7, 50, tzinfo=UTC)
+    boards = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["S0"], limit=None)],
+            start=start,
+            end=start + timedelta(minutes=30),
+        )
+        boards.append([_arrival(row) for row in rows])
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    assert len(boards[0]) == n
+    if n <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = boards
+        assert lazy == built
+    return taken
+
+
+def test_a_board_reads_the_days_a_detour_places_its_stops_times_on() -> None:
+    """One entity delays 400 trips by 400 days from S2 on, on each of 400
+    days: a board at S0, which it leaves alone, reads the day each trip's
+    run calls there -- not every day the delay could reach, for every
+    trip.
+    """
+    _delayed_for_days(20)
+    # About 600,000 steps, linear in trips and days; 12,100,000 when each
+    # trip read every day its delay reaches: trips times days.
+    assert _delayed_for_days(400) < 1_000_000
+
+
+def _replacements_apart(
+    trips: int, replacements: int, days: int, at: datetime
+) -> tuple[int, list[tuple[object, ...]]]:
+    """Steps a board at X0 takes, 30 minutes from ``at``, and its rows: one
+    entity sends ``trips`` trips from 2026-01-01 on, ``days`` days, by
+    ``replacements`` stops X0.. in S1's place, each two days after the
+    one before. Up to 10 trips and days, the board is also the one built
+    up front.
+    """
+    files = _feed(
+        stops="stop_id,stop_name,stop_lat,stop_lon\nS0,0,0,0\nS1,1,0,0\n",
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{t},Plain\n" for t in range(trips)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{t},08:00:00,08:00:00,S0,1\nP{t},08:10:00,08:10:00,S1,2\n"
+            for t in range(trips)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20000101,20991231\n",
+    )
+    first = date(2026, 1, 1)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    for k in range(replacements):
+        stop = message.entity.add(id=f"x{k}").stop
+        stop.stop_id = f"X{k}"
+        stop.stop_lat = 1.0
+        stop.stop_lon = 1.0
+    selection = message.entity.add(id="mod").trip_modifications
+    selection.selected_trips.add().trip_ids.extend(f"P{t}" for t in range(trips))
+    selection.service_dates.extend(
+        f"{first + timedelta(days=d):%Y%m%d}" for d in range(days)
+    )
+    modification = selection.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    modification.end_stop_selector.stop_sequence = 2
+    for k in range(replacements):
+        replacement = modification.replacement_stops.add()
+        replacement.stop_id = f"X{k}"
+        replacement.travel_time_to_stop = 2 * 86400 * k
+    boards = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["X0"], limit=None)],
+            start=at,
+            end=at + timedelta(minutes=30),
+        )
+        boards.append([_arrival(row) for row in rows])
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    if trips <= 10 and days <= 10:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = boards
+        assert lazy == built
+    return taken, boards[0]
+
+
+def test_a_board_reads_where_a_detour_places_its_stops_times_alone() -> None:
+    """One entity sends a trip on 400 days by 400 replacements, two days
+    apart: a board at the first, on the last day, reads where the detour
+    places its time -- not where each other replacement's is, on every
+    day.
+    """
+    last = datetime(2026, 1, 10, 8, tzinfo=UTC)
+    _replacements_apart(1, 10, 10, last)
+    # About 124,000 steps, linear in days and replacements; 6,600,000 when
+    # every replacement's times were read on every day: days times
+    # replacements.
+    taken, rows = _replacements_apart(1, 400, 400, last + timedelta(days=390))
+    assert len(rows) == 1
+    assert taken < 300_000
+
+
+def test_a_board_between_where_a_detour_places_times_reads_no_run() -> None:
+    """One entity sends 400 trips on one day by 400 replacements, two days
+    apart: a board at the first, the day after, between where its time and
+    the next one's are, reads no trip's run -- nor the other replacements'
+    times for every trip.
+    """
+    between = datetime(2026, 1, 2, 20, tzinfo=UTC)
+    assert _replacements_apart(10, 10, 1, between)[1] == []
+    # About 306,000 steps, linear in trips and replacements; 3,800,000
+    # when every trip read every replacement's times: trips times
+    # replacements.
+    taken, rows = _replacements_apart(400, 400, 1, between)
+    assert rows == []
+    assert taken < 600_000
