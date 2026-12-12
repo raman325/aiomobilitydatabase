@@ -611,8 +611,7 @@ def _datable(row: OnDemandRow) -> DatableCall | None:
         end_window_secs=end,
         pickup_booking_rule=None,
         drop_off_booking_rule=None,
-        frequencies=tuple((f.start, f.end, f.headway) for f in row.frequencies),
-        template_departure_secs=row.template_departure_secs,
+        repetitions=row.repetitions,
     )
 
 

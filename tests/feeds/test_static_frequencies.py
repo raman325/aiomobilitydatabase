@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
@@ -242,7 +242,10 @@ def test_frequency_template_without_anchor_raises(tmp_path: Path) -> None:
 
 
 _ROW = st.tuples(
-    st.integers(0, 60), st.integers(1, 60), st.integers(1, 15), st.sampled_from([0, 1])
+    st.integers(0, 60),
+    st.integers(1, 60),
+    st.integers(1, 15),
+    st.sampled_from([0, 1, None]),
 ).map(lambda cells: _FrequencyRow(cells[0], cells[0] + cells[1], cells[2], cells[3]))
 _SECS = st.integers(-5, 130)
 
@@ -252,25 +255,47 @@ _SECS = st.integers(-5, 130)
     st.none() | _SECS,
     st.none() | _SECS,
     _SECS,
+    st.lists(_SECS, max_size=8, unique=True).map(sorted),
 )
+# A start at a slot's very end names the next repetition, not this one.
+@example([_FrequencyRow(0, 20, 10, 0)], None, None, 0, [0, 10])
 def test_repetitions_answer_as_their_rows_read_one_by_one(
-    rows: list[_FrequencyRow], lo: int | None, hi: int | None, secs: int
+    rows: list[_FrequencyRow],
+    lo: int | None,
+    hi: int | None,
+    secs: int,
+    named: list[int],
 ) -> None:
-    """Rows overlapping or not, every question answers what reading each
-    row in file order answers: the first listed row holding a start makes
-    it."""
+    """Rows overlapping, repeated or not, every question answers what
+    reading each row in file order answers: the first listed row holding a
+    start makes it -- that very row, its exact_times and headway the
+    repetition's."""
     repetitions = _Repetitions("T", 0, tuple(rows))
 
     def maker(start: int) -> _FrequencyRow | None:
         return next((row for row in rows if row.holds(start)), None)
 
     every = [start for start in range(130) if maker(start) is not None]
-    assert repetitions.starts(lo, hi) == [
+
+    def slot_end(start: int) -> int:
+        """Only an exact_times=0 repetition's slot spans its headway, cut
+        at the next start."""
+        row = maker(start)
+        assert row is not None
+        if row.exact_times != 0:
+            return start + 1
+        following = [later for later in every if later > start]
+        return min([start + row.headway, *following[:1]])
+
+    found = repetitions.starts(lo, hi)
+    expected = [
         (start, maker(start))
         for start in every
         if (lo is None or start >= lo) and (hi is None or start <= hi)
     ]
-    assert repetitions.row_of(secs) == maker(secs)
+    assert found == expected
+    assert all(row is made for (_, row), (_, made) in zip(found, expected, strict=True))
+    assert repetitions.row_of(secs) is maker(secs)
     assert repetitions.latest_by(secs) == max(
         (start for start in every if start <= secs), default=None
     )
@@ -278,6 +303,14 @@ def test_repetitions_answer_as_their_rows_read_one_by_one(
     assert repetitions.earliest_from(secs) == min(
         (start for start in every if start >= secs), default=None
     )
+    assert [repetitions.slot_end(start) for start in every] == [
+        slot_end(start) for start in every
+    ]
+    assert list(repetitions.named_by(named)) == [
+        start
+        for start in every
+        if any(start <= name < slot_end(start) for name in named)
+    ]
 
 
 def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:

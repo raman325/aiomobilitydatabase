@@ -474,15 +474,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop
   groups with their `stop_ids`), and `transit.booking_rules` (every
-  `booking_rules.txt` column; `BookingType` for `booking_type`). A Feature
-  without an id, or with a geometry that is not a well-formed Polygon or
-  MultiPolygon (a position past ±90/±180 as written counts, as for stops), is
-  skipped whole -- including a polygon that is not valid as
-  GTFS-Flex requires (OGC Simple Features 6.1.11): a ring crossing itself or
-  another, a hole outside its exterior or overlapping another hole, or holes
-  touching the exterior and each other so as to cut the zone in two. A
-  `locations.geojson` that is not a GeoJSON FeatureCollection fails the
-  build.
+  `booking_rules.txt` column; `BookingType` for `booking_type`). A
+  Feature's id and its `stop_name`/`stop_desc` are read as CSV cells are:
+  trimmed, and absent when blank, so a padded id is the zone a
+  `location_id` names. A Feature without an id, or with a geometry that is
+  not a well-formed Polygon or MultiPolygon (a position past ±90/±180 as
+  written counts, as for stops), is skipped whole -- including a polygon
+  that is not valid as GTFS-Flex requires (OGC Simple Features 6.1.11): a
+  ring crossing itself or another, a hole outside its exterior or
+  overlapping another hole, or holes touching the exterior and each other
+  so as to cut the zone in two. A `locations.geojson` that is not a GeoJSON
+  FeatureCollection fails the build.
 - **On-demand service in a zone**: `locations_in(zone)` picks the Flex zones
   a `Circle` overlaps (its centre inside one, or the zone's edge within the
   radius; GeoJSON edges are straight lines in longitude and latitude, scaled

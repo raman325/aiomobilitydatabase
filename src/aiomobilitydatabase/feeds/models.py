@@ -1278,9 +1278,10 @@ class FlexLocation:
 
     A locations.geojson Feature: ``id`` is the one ``stop_times.location_id``
     names, ``name``/``description`` its ``stop_name``/``stop_desc``
-    properties, and ``polygons`` its Polygon (one) or MultiPolygon (each
-    part). A Feature without an id or with any malformed ring is not kept:
-    a zone with only some of its parts would be smaller than the producer's.
+    properties -- each trimmed and None when blank, as a CSV cell is -- and
+    ``polygons`` its Polygon (one) or MultiPolygon (each part). A Feature
+    without an id or with any malformed ring is not kept: a zone with only
+    some of its parts would be smaller than the producer's.
     """
 
     id: str

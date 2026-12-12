@@ -96,8 +96,7 @@ def repeated_rows(rows: list[OnDemandRow]) -> list[OnDemandRow]:
                     start_window_secs=_moved_secs(row.start_window_secs, shift),
                     end_window_secs=_moved_secs(row.end_window_secs, shift),
                     exact_times=None if exact_times is None else exact_times == 1,
-                    frequencies=(),
-                    template_departure_secs=None,
+                    repetitions=None,
                 )
             )
     return found
