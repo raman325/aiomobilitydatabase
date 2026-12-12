@@ -937,10 +937,8 @@ class _DirectUrls:
     cache_key: str | None = None
 
 
-def _shifted(when: datetime | None, seconds: int) -> datetime | None:
+def _shifted(when: datetime, seconds: int) -> datetime | None:
     """Return ``when`` moved by ``seconds``; None if it has no such instant."""
-    if when is None:
-        return None
     try:
         return when + timedelta(seconds=seconds)
     except OverflowError:
