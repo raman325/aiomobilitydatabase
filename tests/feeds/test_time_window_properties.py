@@ -214,6 +214,7 @@ async def _uncapped[T](
         transit_module._horizons = _horizons
         del handle._addressed_runs
         del handle._detoured_runs
+        del handle._detours
         del index._scan_start
         del index._scan_end
         del index._long_reach_days
@@ -403,13 +404,18 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
     runs at all: no read leaves a run's schedule out (``skips``), no
     query rebuilds one (``cover``), no detour bounds a scan (``ceiling``)
     and no scope reads one (``every_run``). Each scheduled row a detour
-    hides is hidden as any realtime trip hides the run it ``replaces``,
-    and alert scopes read where the built runs call. The real method
-    still runs, and must find no detoured run TripUpdates address that
-    this one missed. Undone by deleting ``handle._detoured_runs``.
+    hides is hidden as any realtime trip hides the run it ``replaces``.
+    Alert scopes read where the built runs call, and where every other
+    entity naming one of them sends it, as that entity rebuilds it on its
+    day. The real method still runs, and must find no detoured run
+    TripUpdates address that this one missed. Undone by deleting
+    ``handle._detoured_runs`` and ``handle._detours``.
     """
     index = handle._index
     original = TransitFeedHandle._detoured_runs.__get__(handle)
+    original_detours = TransitFeedHandle._detours.__get__(handle)
+    # Every entity's rebuild of each run it names that a later one takes.
+    overridden: list[Any] = []
 
     async def every_run(
         updates: Any,
@@ -439,17 +445,28 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
             stop_updates=(), delay_seconds=None, vehicle_id=None
         )
         built: dict[Any, Any] = {}
+        overridden.clear()
         for instance in index.instance_trip_calls(sorted(runs)):
             source = instance.source_trip_id
             day = instance.service_date
             slot = run_slot(slots, plain_starts, source, instance.start_secs)
-            owner = None
-            for claim in claims:
-                if source in claim.trip_ids and day in claim.days and claim.names(slot):
-                    owner = claim
+            naming = [
+                claim
+                for claim in claims
+                if source in claim.trip_ids and day in claim.days and claim.names(slot)
+            ]
             run = (source, day, instance.start_secs)
-            if owner is None or run in removed:
+            if not naming or run in removed:
                 continue  # a removed or replaced run is not rebuilt
+            *others, owner = naming
+            for claim in others:
+                calls = rebuilt_reference(
+                    instance, claim.modifications, rt_stops, stops_by_id
+                )
+                if calls != instance.calls:
+                    overridden.append(
+                        transit_module._detoured_run(instance, calls, no_update)
+                    )
             calls = rebuilt_reference(
                 instance, owner.modifications, rt_stops, stops_by_id
             )
@@ -474,7 +491,17 @@ def naive_detoured_runs(handle: TransitFeedHandle) -> None:
         assert not missed, missed
         return built, []  # nothing left to rebuild lazily, nor to hide
 
+    async def detours(*args: Any, **kwargs: Any) -> Any:
+        found = await original_detours(*args, **kwargs)
+
+        async def every_entity_s_run() -> list[Any]:
+            return list(overridden)
+
+        found.every_run = every_entity_s_run
+        return found
+
     handle._detoured_runs = every_run  # type: ignore[method-assign]
+    handle._detours = detours  # type: ignore[method-assign]
 
 
 def _trip_ids(index: StaticIndex) -> list[str]:

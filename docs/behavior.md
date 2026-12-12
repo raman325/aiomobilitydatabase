@@ -410,7 +410,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   one entity on a service date; where a feed assigns one anyway, each run
   takes the detour of the last entity selecting it, in feed order, as the
   later of two TripUpdates for a run wins: several entities' modifications
-  are never combined. An entity's trips and dates select its runs whatever
+  are never combined. Board alerts are the exception: their scope counts
+  every entity naming a run (see below). An entity's trips and dates select its runs whatever
   its modifications, so one none of whose modifications applies (each
   naming no call of the trip, or dropped as read) still takes them, and
   leaves them on their schedule. A
@@ -653,9 +654,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
   DUPLICATED copies, and trips a TripModifications detour rebuilds (as on
   any of its days: where the detour has a trip call, as the schedule's
-  calls are where its trips call, whichever days they run; a detour only
-  where it rebuilds a run, so not where a later entity takes every run it
-  names, and only where those runs call, so not where a run so near an end
+  calls are where its trips call, whichever days they run; a detour where
+  its entity would rebuild a run it names, on a day the trip runs, even
+  one a later entity takes -- so where a feed assigns one run to several
+  entities, against the spec's "MUST NOT", the scope holds where any of
+  their detours sends it, a superset of the board's calls, never missing
+  one; and only where those runs call, so not where a run so near an end
   of datetime that a time moves past it would) -- read as `get_arrivals`
   reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the

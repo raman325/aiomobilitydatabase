@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import random
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Sequence, Set
 from datetime import UTC, date, datetime, timedelta
@@ -802,19 +803,19 @@ def _popup_then_delay(
 
 
 @pytest.mark.parametrize(
-    ("popup", "delay", "taken"),
+    ("popup", "delay"),
     [
         # P's run of 07-30: the later entity takes it.
-        ([("P", ["30"])], [("P", ["30"])], False),
+        ([("P", ["30"])], [("P", ["30"])]),
         # The later takes 07-30's; the first still has 07-31's.
-        ([("P", ["30", "31"])], [("P", ["30"])], True),
+        ([("P", ["30", "31"])], [("P", ["30"])]),
         # Every one of F's runs on 07-30 is the later entity's, the one the
         # first names among them.
-        ([("F@08:10:00", ["30"])], [("F", ["30"])], False),
+        ([("F@08:10:00", ["30"])], [("F", ["30"])]),
         # The first names one of F's runs; the later names another.
-        ([("F", ["30"])], [("F@08:10:00", ["30"])], True),
+        ([("F", ["30"])], [("F@08:10:00", ["30"])]),
         # The later names the first's every run, by its start.
-        ([("F@08:10:00", ["30"])], [("F@08:10:00", ["30"])], False),
+        ([("F@08:10:00", ["30"])], [("F@08:10:00", ["30"])]),
     ],
     ids=[
         "the later takes its run",
@@ -824,16 +825,15 @@ def _popup_then_delay(
         "the later names its own",
     ],
 )
-def test_an_alert_scope_takes_only_the_entity_a_run_takes(
+def test_an_alert_scope_holds_every_entity_naming_a_run(
     popup: list[tuple[str, list[str]]],
     delay: list[tuple[str, list[str]]],
-    taken: bool,
 ) -> None:
-    """A board's alert scope holds where detoured runs call: those of the
-    entity each run takes -- the last selecting it -- alone. An entity a
-    later one overrides on every run it names sends none by POPUP, so
-    POPUP's board is in no scope of route R's; one still taking a run
-    does.
+    """A board's alert scope holds where detoured runs call: those of
+    every entity naming a run where it runs, even one a later entity
+    takes -- which of them takes each run is no question a scope asks.
+    The first entity sends its runs by POPUP, so POPUP's board is in
+    route R's scope whatever the later one names, as one built up front.
     """
     files = _feed(
         stops=_STOPS,
@@ -854,11 +854,14 @@ def test_an_alert_scope_takes_only_the_entity_a_run_takes(
         for sent in (message, _popup_then_delay(popup, []), _popup_then_delay([], [])):
             [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [sent])
             scopes.append(scope.entries)
+        _up_front(handle)
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
 
     _run(_build_index_from_files(files), body, message)
-    both, first_alone, neither = scopes
+    both, first_alone, neither, up_front = scopes
     assert first_alone != neither  # the first alone sends its runs by POPUP
-    assert both == (first_alone if taken else neither)
+    assert both == first_alone == up_front
 
 
 def test_a_board_shows_none_of_an_entity_a_later_one_overrides_on_a_day() -> None:
@@ -969,30 +972,27 @@ def test_a_detour_on_days_its_trips_never_run_asks_each_service_once() -> None:
     steps_taken(lambda: _run(index, body, message), budget=100_000)
 
 
-def test_an_entity_a_later_one_overrides_everywhere_is_asked_once() -> None:
+def test_an_entity_a_later_one_overrides_everywhere_still_counts() -> None:
     """One entity sends 120 trips by POPUP on 120 days; a later one names
     the same trips' runs, by their start, on the same days, and sends them
-    by S2: every run is the later one's, so POPUP is in no alert scope and
-    S2 is. That the first takes no run is found once for every trip it
-    shares the later one with, not once per trip and day.
+    by S2: every run is the later one's, yet both POPUP and S2 are in
+    route R's alert scope -- each entity counts on every run it names --
+    found per entity and trip, not per trip and day.
     """
     index = _build_index_from_files(_MANY_FILES)
     june = date(2026, 6, 1)
     message = _naming_many([("POPUP", june, None), ("S2", june, "08:00:00")])
-    later_alone = _naming_many([("S2", june, "08:00:00")])
 
     async def body(handle: TransitFeedHandle) -> None:
         boards = [(("POPUP",), ("R",)), (("S2",), ("R",))]
         both = await handle._board_scopes(boards, [message])
-        alone = await handle._board_scopes(boards, [later_alone])
-        assert [scope.entries for scope in both] == [scope.entries for scope in alone]
-        # Route R calls at S2, never at POPUP.
+        # Route R calls at POPUP and S2.
         assert [
             any(entry[1:] == ("R", 3, None, stop) for entry in scope.entries)
             for scope, stop in zip(both, ["POPUP", "S2"], strict=True)
-        ] == [False, True]
+        ] == [True, True]
 
-    # About 175,000 steps; one question per trip and day, 780,000.
+    # About 185,000 steps; one question per trip and day, 780,000.
     steps_taken(lambda: _run(index, body, message), budget=400_000)
 
 
@@ -1098,21 +1098,18 @@ def test_an_alert_scope_holds_no_run_past_datetime(
 
 
 @pytest.mark.parametrize(
-    ("later", "popup"),
-    [
-        (["22:00:00", "22:30:00", "23:00:00", "23:30:00"], False),
-        (["22:00:00", "22:30:00", "23:00:00"], True),
-    ],
-    ids=["every run there is", "all but one"],
+    ("named", "popup"),
+    [(["24:00:00", "24:30:00"], False), (["23:30:00", "24:00:00"], True)],
+    ids=["none there is", "one there is"],
 )
 def test_an_alert_scope_holds_no_repetition_past_datetime(
-    later: list[str], popup: bool
+    named: list[str], popup: bool
 ) -> None:
     """F repeats every half hour from 22:00 to 26:00, reaching S1 ten
     minutes on: on the last day there is, the runs from 24:00 have no
-    instant, so none. One entity sends every run that day by POPUP; a
-    later one names some by start. Where it names every run there is,
-    the first rebuilds none, and POPUP is in no alert scope.
+    instant, so none. One entity sends the runs it names by start that
+    day by POPUP. Where it names none there is, it rebuilds none, and
+    POPUP is in no alert scope.
     """
     files = _feed(
         stops=_STOPS,
@@ -1124,10 +1121,10 @@ def test_an_alert_scope_holds_no_repetition_past_datetime(
         frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
         "F,22:00:00,26:00:00,1800,1\n",
     )
-    message = _popup_then_delay([("F", [])], [("F", [])])
-    for entity in message.entity[1:]:
-        entity.trip_modifications.service_dates.append("99991231")
-    message.entity[2].trip_modifications.start_times.extend(later)
+    message = _popup_then_delay([("F", [])], [])
+    selection = message.entity[1].trip_modifications
+    selection.service_dates.append("99991231")
+    selection.start_times.extend(named)
     boards = [(("POPUP",), ("R",))]
     scopes = []
 
@@ -1143,22 +1140,20 @@ def test_an_alert_scope_holds_no_repetition_past_datetime(
 
 
 @pytest.mark.parametrize(
-    ("later", "popup"),
+    ("named", "popup"),
     [
         (["03:30:00"], True),
-        (["02:00:00", "02:30:00", "03:00:00", "03:30:00"], False),
+        (["00:00:00", "01:30:00"], False),
     ],
-    ids=["the last", "every one from 02:00"],
+    ids=["the last", "only those before 02:00"],
 )
-def test_an_alert_scope_reads_the_latest_run_taken_at_the_start(
-    later: list[str], popup: bool
+def test_an_alert_scope_reads_the_latest_run_named_at_the_start(
+    named: list[str], popup: bool
 ) -> None:
     """F repeats every half hour from 00:00 to 04:00 on the first day there
-    is. One entity sends every run by POPUP two hours before S0, in S0's
-    place: before datetime, so no call, on the runs before 02:00. A later
-    entity names some runs by start. Where it names every run from 02:00,
-    the first keeps only runs that never reach POPUP, and POPUP is in no
-    alert scope.
+    is. One entity sends the runs it names by start by POPUP two hours
+    before S0, in S0's place: before datetime, so no call, on the runs
+    before 02:00. Where it names only those, POPUP is in no alert scope.
     """
     files = _feed(
         stops=_STOPS,
@@ -1171,14 +1166,14 @@ def test_an_alert_scope_reads_the_latest_run_taken_at_the_start(
         frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
         "F,00:00:00,04:00:00,1800,1\n",
     )
-    message = _popup_then_delay([("F", [])], [("F", [])])
-    for entity in message.entity[1:]:
-        entity.trip_modifications.service_dates.append("00010101")
-    first = message.entity[1].trip_modifications.modifications[0]
+    message = _popup_then_delay([("F", [])], [])
+    selection = message.entity[1].trip_modifications
+    selection.service_dates.append("00010101")
+    selection.start_times.extend(named)
+    first = selection.modifications[0]
     first.start_stop_selector.stop_sequence = 1
     first.end_stop_selector.stop_sequence = 1
     first.replacement_stops[0].travel_time_to_stop = -7200
-    message.entity[2].trip_modifications.start_times.extend(later)
     boards = [(("POPUP",), ("R",))]
     scopes = []
 
@@ -3478,10 +3473,9 @@ def test_an_alert_scope_reads_each_canceled_day_once() -> None:
     _popup_scope_steps(message, budget=1_000_000)
 
 
-def test_an_alert_scope_meets_entities_of_different_days_by_day() -> None:
-    """1,000 entities each send P by POPUP on a day of its own: no one
-    meets another, and finding that takes each entity's days, not every
-    later entity for each.
+def test_an_alert_scope_reads_entities_of_different_days_by_day() -> None:
+    """1,000 entities each send P by POPUP on a day of its own: the scope
+    reads each entity's days, not every later entity for each.
     """
     first = date(2001, 1, 1)
     message = gtfs_realtime_pb2.FeedMessage()
@@ -3697,7 +3691,7 @@ def test_an_alert_scope_finds_no_day_of_a_service_by_arithmetic() -> None:
     assert _services_detoured(400, saturdays=True, every=7) < 400_000
 
 
-def _rivals_of_many_trips(n: int, m: int) -> int:
+def _shared_by_many_trips(n: int, m: int) -> int:
     """Steps POPUP's alert scope takes: A sends n trips by POPUP on m days;
     B names the same trips and days but no run (its start names none);
     and each trip has an entity of its own on another day -- so n lists of
@@ -3755,28 +3749,29 @@ def _rivals_of_many_trips(n: int, m: int) -> int:
     return taken
 
 
-def test_an_entity_s_rivals_are_read_once_for_every_list_they_share() -> None:
+def test_entities_sharing_every_trip_cost_their_trips_and_days() -> None:
     """A and B name the same 400 trips on the same 2,000 days, and each
-    trip has an entity of its own besides: A's rivals on every trip are B
-    alone, read once, their shared days once -- not once per trip.
+    trip has an entity of its own besides: the scope reads each entity's
+    trips and days, never their product -- nor, for each trip, the days
+    another entity naming it shares.
     """
-    _rivals_of_many_trips(40, 40)
-    # About 1,135,000 steps, linear in trips and days; 4,290,000 when each
-    # trip's list read A and B's shared days again (1,900,000 when only
-    # the answer was kept, not the days): trips times days.
-    assert _rivals_of_many_trips(400, 2000) < 1_400_000
+    _shared_by_many_trips(40, 40)
+    # About 1,005,000 steps, linear in trips and days (1,120,000 when A's
+    # rivals were read for each list of them); 4,290,000 when each trip's
+    # list read A and B's shared days again: trips times days.
+    assert _shared_by_many_trips(400, 2000) < 1_400_000
 
 
-def _runs_left_by_many(
-    n: int, *, dwell: bool, unnamed: bool, listed: bool = False
+def _runs_named_by_many(
+    n: int, *, dwell: bool, own: str | None, listed: bool = False
 ) -> int:
     """Steps POPUP's alert scope takes: F starts every minute, n+10 runs
     (the first ten, with ``dwell``, start in S0's dwell); A sends every run
     by POPUP on n days; B names n of the runs on the same days (from the
     eleventh with ``dwell``, else from the first) and delays them. With
-    ``unnamed``, each day also has an entity of its own whose start names
-    no run; with ``listed``, A names its runs by their starts. Up to 50,
-    the scope is also the one built up front.
+    ``own``, each day also has an entity of its own naming that start;
+    with ``listed``, A names its runs by their starts. Up to 50, the scope
+    is also the one built up front.
     """
     files = _feed(
         stops=_STOPS,
@@ -3809,13 +3804,13 @@ def _runs_left_by_many(
     delay = b.modifications.add()
     delay.start_stop_selector.stop_sequence = 2
     delay.propagated_modification_delay = 60
-    if unnamed:
+    if own is not None:
         for d, day in enumerate(days):
-            own = message.entity.add(id=f"c{d}").trip_modifications
-            own.selected_trips.add().trip_ids.append("F")
-            own.service_dates.append(f"{day:%Y%m%d}")
-            own.start_times.append("99:99:99")
-            delay = own.modifications.add()
+            mine = message.entity.add(id=f"c{d}").trip_modifications
+            mine.selected_trips.add().trip_ids.append("F")
+            mine.service_dates.append(f"{day:%Y%m%d}")
+            mine.start_times.append(own)
+            delay = mine.modifications.add()
             delay.start_stop_selector.stop_sequence = 2
             delay.propagated_modification_delay = 60
     scopes = []
@@ -3838,29 +3833,161 @@ def _runs_left_by_many(
     return taken
 
 
-def test_the_runs_later_entities_leave_one_are_found_once_for_every_day() -> None:
-    """A sends every run of F by POPUP on 400 days; B takes the 400 runs of
-    the latest span on each: the first run B leaves A in that span is found
-    once, not again on every day.
+def test_an_entity_s_first_run_is_found_once_whatever_later_ones_name() -> None:
+    """A sends every run of F by POPUP on 400 days; B names the 400 runs
+    of the latest span on each: A's first run in that span is found once,
+    whatever B names, not again on every day.
     """
-    _runs_left_by_many(40, dwell=True, unnamed=False)
-    # About 183,000 steps, linear in days and runs; 18,600,000 when each
-    # day walked B's runs again: days times runs.
-    assert _runs_left_by_many(400, dwell=True, unnamed=False) < 400_000
+    _runs_named_by_many(40, dwell=True, own=None)
+    # About 51,000 steps, linear in days and runs (184,000 when A's runs
+    # were searched for those B leaves it); 18,600,000 when each day
+    # walked B's runs again: days times runs.
+    assert _runs_named_by_many(400, dwell=True, own=None) < 400_000
 
 
-@pytest.mark.parametrize("listed", [False, True], ids=["every run", "by start"])
-def test_a_list_of_later_entities_costs_the_runs_they_name(listed: bool) -> None:
-    """As above, B taking the first 400 runs, and each of the 400 days with
-    an entity of its own naming no run: each day's list is read for the
-    runs its entities name, not every run once per list -- whether A names
-    every run or lists their starts.
+@pytest.mark.parametrize(
+    ("own", "listed"),
+    [
+        ("99:99:99", False),
+        ("99:99:99", True),
+        ("RUN", False),
+        ("RUN", True),
+    ],
+    ids=[
+        "naming none",
+        "naming none, by start",
+        "naming a run",
+        "naming a run, by start",
+    ],
+)
+def test_an_alert_scope_asks_no_entity_which_later_one_takes_a_run(
+    own: str, listed: bool
+) -> None:
+    """As above, B naming the first 400 runs, and each of the 400 days
+    with an entity of its own naming no run, or the run after B's -- so
+    400 lists of later entities, each naming a run of A's. A counts on
+    every run it names (see :meth:`_Detours.every_run`): the scope reads
+    A's first run once, never which later entity takes each, so its cost
+    is the message, not the lists times the runs they name -- whether A
+    names every run or lists their starts.
     """
-    _runs_left_by_many(40, dwell=False, unnamed=True, listed=listed)
-    # About 545,000 steps (665,000 by start), linear in days and runs;
-    # 16,900,000 (28,000,000) when each list walked every run A names:
-    # lists times runs.
-    assert _runs_left_by_many(400, dwell=False, unnamed=True, listed=listed) < 1_000_000
+    _runs_named_by_many(
+        40, dwell=False, own=_clock(60 * 41) if own == "RUN" else own, listed=listed
+    )
+    # About 375,000 steps naming none, 950,000 naming a run (400,000 and
+    # 975,000 by start), linear in days and runs; 6,970,000 naming a run
+    # (18,100,000 by start) when each list was asked which runs it left
+    # A: lists times runs.
+    assert (
+        _runs_named_by_many(
+            400,
+            dwell=False,
+            own=_clock(60 * 401) if own == "RUN" else own,
+            listed=listed,
+        )
+        < 2_000_000
+    )
+
+
+def test_a_span_an_entity_names_no_run_of_reads_no_day() -> None:
+    """F repeats every minute from 00:00 to 01:00, the runs before 00:10
+    starting in S0's dwell: two timing spans. One entity sends the 00:00
+    run alone by POPUP on 2,000 days. That it names no run of the later
+    span is asked once, not of each of its days.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\nR,S,F,Loop\n",
+        stop_times=_HEADER + "F,08:00:00,08:10:00,S0,1\nF,08:20:00,08:20:00,S1,2\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20000101,20401231\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "F,00:00:00,01:00:00,60,1\n",
+    )
+    first = date(2001, 1, 1)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", [first + timedelta(days=d) for d in range(2000)])
+    selection = message.entity[-1].trip_modifications
+    selection.selected_trips[0].trip_ids[0] = "F"
+    selection.start_times.append("00:00:00")
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        assert any(entry[-1] == "POPUP" for entry in scope.entries)
+
+    index = _build_index_from_files(files)
+    # About 62,000 steps; 389,000 when each day was searched for a run of
+    # the later span.
+    steps_taken(lambda: _run(index, body, message), budget=150_000)
+
+
+def _entities_naming_trips_at_random(entities: int, trips: int) -> int:
+    """Steps POPUP's alert scope takes: ``trips`` plain trips, and
+    ``entities`` entities on one day each sending a random half of them by
+    POPUP in S1's place -- so nearly every trip has a list of entities
+    naming it of its own. Up to 50 entities, the scope is also the one
+    built up front.
+    """
+    draw = random.Random(7)
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(trips)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(trips)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20200101,20401231\n",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for e in range(entities):
+        _popup_on(message, f"e{e}", [date(2026, 1, 1)])
+        named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+        del named[:]
+        named.extend(f"P{k}" for k in range(trips) if draw.random() < 0.5)
+    scopes = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        scopes.append(scope.entries)
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**9)
+    assert any(entry[-1] == "POPUP" for entry in scopes[0])
+    if entities <= 50:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = scopes
+        assert lazy == built
+    return taken
+
+
+def test_an_alert_scope_reads_each_entity_s_trips_once() -> None:
+    """800 entities on one day each send a random half of 10 trips by
+    POPUP: each counts on every run it names, so the scope reads each
+    entity's trips once -- never, for each, the later entities naming
+    the same trip.
+    """
+    _entities_naming_trips_at_random(40, 10)
+    # About 2,900,000 steps, doubling with the entities; 16,800,000 when
+    # each entity asked the later ones naming each of its trips which
+    # days they share, quadrupling.
+    assert _entities_naming_trips_at_random(800, 10) < 6_000_000
 
 
 def _services_ending_apart(n: int) -> int:
