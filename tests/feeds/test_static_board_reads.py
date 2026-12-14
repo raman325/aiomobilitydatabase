@@ -1,13 +1,13 @@
 """A static board reads its calls once per query window, never once per day.
 
 The board's window covers some service days; each day's calls used to be
-read by a query of their own, which found its rows among every call at the
-stop (an index on the stop and time cannot narrow to one day's services):
-a board over D dates of a feed running a service per date read D times D
-calls. Now the stored calls are read once per run of meeting windows and
-the frequency templates once, each row placed on its days in Python, so
-the reads grow with the calls at the stop alone. Counted in SQLite's own
-work (:func:`sql_ops_taken`), which no clock flake moves.
+read by a query of their own: a board over D dates of a feed running a
+service per date read D times D calls. Now the stored calls are read once
+per run of meeting windows and the frequency templates once, each row
+placed on its days in Python; and each read seeks the calls at the stop by
+the services running on its days (every call carries its trip's service),
+so a short board never reads another date's. Counted in SQLite's own work
+(:func:`sql_ops_taken`), which no clock flake moves.
 """
 
 from __future__ import annotations
@@ -140,6 +140,45 @@ def test_a_journey_board_reads_its_pair_s_journeys_once(window: str) -> None:
     assert sum(row.is_first for row in rows) <= len(days)
 
 
+# A short board's SQLite ops: the services running on its days are sought
+# at the stop, by stop and service, however many other dates' services
+# call there. Each budget fails when the stop's calls are read for every
+# service, then narrowed to the day's.
+_ONE_DAY_BUDGETS = {"board": 2_000, "journeys": 5_000}
+
+
+@pytest.mark.parametrize("dates", [_DATES, 4 * _DATES])
+def test_a_one_day_board_reads_its_day_s_services_alone(dates: int) -> None:
+    """A day's board costs the same over 160 dates as over 640."""
+    index = _a_service_per_date(dates)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(["A"], None, _MIDDLE, timedelta(days=1)),
+            budget=_ONE_DAY_BUDGETS["board"],
+        )
+    finally:
+        index.close()
+    assert len(rows) == _WINDOWS["one day"][2]
+
+
+@pytest.mark.parametrize("dates", [_DATES, 4 * _DATES])
+def test_a_one_day_journey_board_reads_its_day_s_services_alone(dates: int) -> None:
+    """So a day's journeys, the pair's first and last read for the first
+    time among them: of the services running that day alone."""
+    index = _a_service_per_date(dates)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_trips("A", "B", _MIDDLE, timedelta(days=1)),
+            budget=_ONE_DAY_BUDGETS["journeys"],
+        )
+    finally:
+        index.close()
+    assert len(rows) == _WINDOWS["one day"][2]
+    assert sum(row.is_first for row in rows) <= len({row.service_date for row in rows})
+
+
 @settings(_SETTINGS, max_examples=150)
 @given(
     zip_bytes=_feed_variant(),
@@ -257,6 +296,40 @@ def test_each_pair_s_first_and_last_are_its_own() -> None:
         "B": [("T", True, False), ("U", False, True)],
         "C": [("V", True, False), ("U", False, True)],
     }
+
+
+def test_a_day_s_first_and_last_count_every_service_running() -> None:
+    """Each service's first and last journey is read the first time a
+    board asks about it: a day running a service no earlier board did
+    still takes its first and last from every service running -- and a
+    later day from its own services alone, not every one read so far."""
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
+            trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\nR,W,U,H\n",
+            stop_times=_HEADER + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
+            "U,07:00:00,07:00:00,A,1\nU,07:10:00,07:10:00,B,2\n"
+            "U,09:00:00,09:00:00,A,3\nU,09:10:00,09:10:00,B,4\n",
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260101,20261231\n"
+            "W,0,0,1,0,0,0,0,20260101,20261231\n",
+        )
+    )
+
+    def flags(day: int) -> list[tuple[str, int, bool, bool]]:
+        start = datetime(2026, 6, day, 8, tzinfo=UTC)
+        return [
+            (row.trip_id, row.origin_stop_sequence, row.is_first, row.is_last)
+            for row in index.upcoming_trips("A", "B", start, timedelta(minutes=1))
+        ]
+
+    try:
+        # Tuesday runs S alone; Wednesday W too, whose U leaves first and last.
+        assert flags(2) == [("T", 1, True, True)]
+        assert flags(3) == [("T", 1, False, False)]
+        assert flags(9) == [("T", 1, True, True)]
+    finally:
+        index.close()
 
 
 def test_an_index_remembers_the_latest_pairs_only(

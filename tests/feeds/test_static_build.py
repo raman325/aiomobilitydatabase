@@ -713,18 +713,18 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_flex_stop_times_stop",
         "ix_flex_stop_times_trip",
         "ix_frequencies_trip",
-        "ix_stop_times_stop_departure",
+        "ix_stop_times_stop_service",
         "ix_stop_times_trip_sequence",
         "ix_template_flex_stop_times_group",
         "ix_template_flex_stop_times_location",
         "ix_template_flex_stop_times_stop",
         "ix_template_flex_stop_times_trip",
-        "ix_template_stop_times_stop",
+        "ix_template_stop_times_stop_service",
         "ix_template_stop_times_trip",
         "ix_trips_route_start",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        16,
+        17,
         {
             "agencies": [
                 "email",
@@ -816,11 +816,13 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
                 "type",
                 "url",
             ],
+            "services": ["service_id", "service_key"],
             "stop_times": [
                 "arrival_secs",
                 "departure_secs",
                 "drop_off_type",
                 "pickup_type",
+                "service_key",
                 "stop_headsign",
                 "stop_id",
                 "stop_sequence",
@@ -861,6 +863,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
                 "departure_secs",
                 "drop_off_type",
                 "pickup_type",
+                "service_key",
                 "stop_headsign",
                 "stop_id",
                 "stop_sequence",
@@ -1897,7 +1900,7 @@ def _damaged_reads() -> dict[str, Callable[[StaticIndex], object]]:
         "stop_times": lambda index: index.upcoming_departures(
             ["S1"], None, _NOW_UTC, timedelta(hours=4)
         ),
-        "ix_stop_times_stop_departure": lambda index: index.upcoming_departures(
+        "ix_stop_times_stop_service": lambda index: index.upcoming_departures(
             ["S1"], None, _NOW_UTC, timedelta(hours=4)
         ),
     }
