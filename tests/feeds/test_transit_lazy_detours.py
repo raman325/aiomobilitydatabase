@@ -4726,6 +4726,35 @@ def test_a_board_skips_the_days_taken_from_an_entity_without_copying_the_rest() 
     assert taken < 1.6 * without
 
 
+def test_a_board_skips_the_days_two_kinds_of_entities_take_in_turn_at_once() -> None:
+    """One entity sends 200 trips, each a second after the one before, by
+    POPUP on 360 days; a later one sends them every other day, and a last
+    one each trip's run by start on each day between but the last. Only
+    the last day is left the first, as when one later entity sends them
+    on every day but the last: each run skips what the two take together,
+    not the one's days and the other's in turn.
+    """
+    days = 360
+    alone, rows_alone = _named_again(
+        200, days, [("POPUP", 200, days), ("S2", 200, days - 1)], apart=1
+    )
+    taken, rows = _named_again(
+        200,
+        days,
+        [
+            ("POPUP", 200, days),
+            ("S2", 200, range(0, days, 2)),
+            ("S3", 200, range(1, days - 1, 2)),
+        ],
+        start={2: _STARTS[:200]},
+        apart=1,
+    )
+    assert rows == rows_alone == 200
+    # About 921,000 steps to 825,000 with one later entity; 1,547,000
+    # when each run read the two's days in turn: runs times days.
+    assert taken < 1.3 * alone
+
+
 def _sets_apart(trips: int) -> list[tuple[str, int | range, int | range]]:
     """One entity sending ``trips`` trips by POPUP on as many days; a later
     one sending each trip's run by S2, by start, on as many days after

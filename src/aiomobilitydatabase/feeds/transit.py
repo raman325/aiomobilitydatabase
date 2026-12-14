@@ -1907,19 +1907,37 @@ class _Left:
     ranges ``[start, stop)``, ascending and apart, each shared by every
     trip and run the same entities take from it (see :class:`_Owners`).
     Never subtracted up front: :meth:`pieces` skips them as it goes, by
-    bisection, so a run costs the places it reads, not those taken.
+    bisection, so a run costs the places it reads, not those taken --
+    from one list. Two are walked together, and one's ranges may each
+    meet the other's, leaving nothing between them to read: so once the
+    ranges walked have cost as much as joining the lists, they are
+    joined (``apart``) and read as one. However many trips and runs ask,
+    the lists cost at most about twice the cheaper of walking and
+    joining them.
     """
 
     size: int
     taken: tuple[tuple[tuple[int, int], ...], ...]
     known: bool | None = None  # whether any place is left, once read
+    apart: Sequence[tuple[int, int]] | None = None  # ``taken`` as one list
+    walked: int = 0  # the ranges walked while they were not
 
     def pieces(self, start: int, stop: int) -> Iterator[tuple[int, int]]:
         """Yield the places left in ``[start, stop)`` (within ``size``), as ranges."""
-        at = start
-        for low, high in heapq.merge(
-            *(_overlapping(taken, start, stop) for taken in self.taken)
+        if self.apart is None and (
+            len(self.taken) == 1
+            or self.walked >= sum(len(taken) for taken in self.taken)
         ):
+            self.apart = self.taken[0] if len(self.taken) == 1 else _joined(*self.taken)
+        if self.apart is not None:
+            ranges: Iterator[tuple[int, int]] = _overlapping(self.apart, start, stop)
+        else:
+            ranges = heapq.merge(
+                *(_overlapping(taken, start, stop) for taken in self.taken)
+            )
+        at = start
+        for low, high in ranges:
+            self.walked += 1
             if low > at:
                 yield at, low
             at = max(at, high)
