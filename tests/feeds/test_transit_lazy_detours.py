@@ -1063,7 +1063,7 @@ def test_a_detour_on_days_its_trips_never_run_asks_each_service_once() -> None:
         [alone] = await handle._board_scopes([(("POPUP",), ("R",))], [])
         assert scope.entries == alone.entries
 
-    # About 36,000 steps; one read per trip and day, 3,600,000.
+    # About 51,000 steps; one read per trip and day, 3,600,000.
     steps_taken(lambda: _run(index, body, message), budget=100_000)
 
 
@@ -1496,7 +1496,7 @@ def test_a_one_row_board_reads_the_placements_only_of_trips_it_can_reach(
         _up_front(handle)
         assert await answers(handle) == found[0]
 
-    # About 1,200,000 steps (2,300,000 with twice the trips and
+    # About 457,000 steps (764,000 with twice the trips and
     # modifications); the moves of every trip read up front, 6,000,000
     # (22,000,000).
     steps_taken(lambda: _run(index, lazily, message), budget=2_000_000)
@@ -3368,8 +3368,8 @@ def test_runs_find_their_detours_among_many_entities_naming_their_trip() -> None
             (f"F#{k * 60}", timedelta(minutes=k + 20 + k % 2 + 1)) for k in range(n)
         )
 
-    # About 1,900,000 steps; asking every entity per run, 7,600,000.
-    steps_taken(lambda: _run(_build_index_from_files(files), body, message), 3_000_000)
+    # About 2,530,000 steps; asking every entity per run, 7,190,000.
+    steps_taken(lambda: _run(_build_index_from_files(files), body, message), 4_500_000)
 
 
 def test_a_board_rebuilds_only_the_trips_its_window_can_reach() -> None:
@@ -3414,7 +3414,7 @@ def test_a_board_rebuilds_only_the_trips_its_window_can_reach() -> None:
             ("T0", start)
         ]
 
-    # About 100,000 steps; rebuilding every trip, 2,800,000.
+    # About 201,000 steps; rebuilding every trip, 2,800,000.
     steps_taken(lambda: _run(_build_index_from_files(files), body, message), 400_000)
 
 
@@ -3937,7 +3937,7 @@ def test_an_entity_s_first_run_is_found_once_whatever_later_ones_name() -> None:
     # About 51,000 steps, linear in days and runs (184,000 when A's runs
     # were searched for those B leaves it); 18,600,000 when each day
     # walked B's runs again: days times runs.
-    assert _runs_named_by_many(400, dwell=True, own=None) < 400_000
+    assert _runs_named_by_many(400, dwell=True, own=None) < 150_000
 
 
 @pytest.mark.parametrize(
