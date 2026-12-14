@@ -168,17 +168,20 @@ def test_a_run_day_index_takes_days_only_ascending(service_days: StaticIndex) ->
             service_days.run_day_index(days)
 
 
-def test_a_service_s_exceptions_past_as_many_as_the_days_are_read_too() -> None:
-    """Two days a month apart, and services with an exception on each day
-    between: more rows there than days, so the ones on the last day are
-    read too -- added, where nothing else runs the service, and removed,
-    where its calendar would run it -- not left out with those past the
-    first few between."""
+def test_a_service_s_exceptions_between_the_days_are_passed_over_whole() -> None:
+    """January's 1st, 3rd, 5th, 7th, 9th and 31st, and services with an
+    exception on each even day between, none on those days, and one on
+    the 31st: ADDED, where nothing else runs the service, and REMOVED,
+    where its calendar would. Their exceptions are sought until those
+    passed over cost as much as reading them, then read on the days --
+    more of them between the first day and the last than days, so each
+    day looked up, the 31st's too: never the first few rows between
+    alone."""
     january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
     between = "".join(
         f"{service},{day:%Y%m%d},{kind}\n"
         for service, kind in (("A", 1), ("R", 2))
-        for day in january[1:-1]
+        for day in january[1:-1:2]
     )
     index = _build_index_from_files(
         _feed(
@@ -190,17 +193,17 @@ def test_a_service_s_exceptions_past_as_many_as_the_days_are_read_too() -> None:
             ),
             calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
             "saturday,sunday,start_date,end_date\n"
-            "R,1,1,1,1,1,1,1,20260101,20260131\n",
+            "R,1,1,1,1,1,1,1,20260131,20260131\n",
             calendar_dates="service_id,date,exception_type\n"
             + between
             + "A,20260131,1\nR,20260131,2\n",
         )
     )
     try:
-        days = index.run_day_index([january[0], january[-1]])
-        assert days.first("A") == 1
-        assert days.first("R") == 0
-        assert days.first("R", 1) is None
+        days = index.run_day_index([*january[:10:2], january[-1]])
+        assert days.first("A") == 5
+        assert days.first("R") is None
+        assert set(days.exceptions) == {"A", "R"}  # read, both
     finally:
         index.close()
 

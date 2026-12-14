@@ -4856,13 +4856,14 @@ def test_a_board_reads_what_one_set_takes_once_for_every_set_beside_it() -> None
 
 
 def _own_services(
-    trips: int, days: int, *, added: range | None = None
+    trips: int, days: int | Sequence[int], *, added: Sequence[int] | None = None
 ) -> tuple[int, int]:
     """Steps and SQLite ops POPUP's alert scope takes: ``trips`` trips,
     each of its own service running daily by calendar -- or with none,
     ADDED on the ``added`` days instead; one entity sending every one by
-    POPUP on ``days`` days. The services' last dates, read once an index
-    for every message (the feed's size), are read before."""
+    POPUP on ``days`` days (the first so many, or those). The services'
+    last dates, read once an index for every message (the feed's size),
+    are read before."""
     first = date(2026, 1, 1)
     running = (
         {
@@ -4897,7 +4898,8 @@ def _own_services(
     stop.stop_id = "POPUP"
     stop.stop_lat = 1.0
     stop.stop_lon = 1.0
-    _popup_on(message, "a", [first + timedelta(days=day) for day in range(days)])
+    listed = range(days) if isinstance(days, int) else days
+    _popup_on(message, "a", [first + timedelta(days=day) for day in listed])
     named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
     del named[:]
     named.extend(f"P{k}" for k in range(trips))
@@ -4916,11 +4918,11 @@ def _own_services(
     return taken, ops
 
 
-def test_an_entity_s_days_read_each_service_s_exceptions_from_the_fewer_rows() -> None:
+def test_an_entity_s_days_seek_each_service_s_exceptions_once_where_none() -> None:
     """One entity sends 400 trips, each of its own service with no
-    exceptions, on 400 days: each service's exceptions are read from its
-    rows among the days -- none -- not looked up day by day: services
-    times days inside SQLite, which the library's steps don't see.
+    exceptions, on 400 days: each service's exceptions are sought once,
+    finding none -- not looked up day by day: services times days inside
+    SQLite, which the library's steps don't see.
     """
     taken, ops = _own_services(400, 400)
     # About 439,000 steps and 83,000 SQLite ops; 566,000 ops when every
@@ -4952,6 +4954,24 @@ def test_an_entity_s_days_find_each_service_s_one_exception_by_seeking_it() -> N
     # when each day on the way was sought from.
     assert taken < 420_000
     assert ops < 85_000
+
+
+def test_an_entity_s_weekends_read_each_weekday_service_s_exceptions_once() -> None:
+    """One entity sends 200 trips, each of its own service with no
+    calendar but ADDED on every weekday, on each weekend day of two
+    years: none runs on any, but each has exceptions between each two.
+    Each service's are sought a few times, then read on the days at
+    once: not a seek per day for every service.
+    """
+    weeks = range(0, 728, 7)  # 2026-01-01 is a Thursday: days 2 and 3 a weekend
+    weekends = [week + day for week in weeks for day in (2, 3)]
+    weekdays = [week + day for week in weeks for day in (0, 1, 4, 5, 6)]
+    taken, ops = _own_services(200, weekends, added=weekdays)
+    # About 152,000 steps and 760,000 SQLite ops, each service's days
+    # looked up on it; 784,000 steps when each service sought its next
+    # exception from each day.
+    assert taken < 300_000
+    assert ops < 1_500_000
 
 
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:

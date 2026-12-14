@@ -4020,11 +4020,12 @@ class _Detours:
         names a run there at all is asked once, of any day; its dates are
         indexed once (:class:`RunDayIndex`) for every trip it names, and
         each service finds where it runs among them from where asked --
-        its calendar by arithmetic, its exceptions by seeks -- each search
-        resumed after the last day found, never reading past it: so the
-        work is the entity's trips and the days yielded, not their
-        product, plus the days and runs passed over -- the days a
-        service's exceptions remove, or step past (see
+        its calendar by arithmetic, its exceptions by seeks, or once a few
+        have passed over days, read on the days at once -- each search
+        resumed after the last day found: so the work is the entity's
+        trips and the days yielded, not their product, plus the days and
+        runs passed over -- the days a service's exceptions remove, a few
+        seeks step past, or its exceptions read at once hold (see
         :class:`RunDayIndex`), and on each day yielded the runs realtime
         removes.
         """
