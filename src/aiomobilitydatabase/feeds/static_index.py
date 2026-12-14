@@ -1680,18 +1680,169 @@ def _less(
     return parts
 
 
-def _skipped_on(
+def _skips_by_day(
     skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
-    service_date: date,
-) -> dict[str, Sequence[tuple[int, int]]]:
-    """Return the skipped start ranges of one service day, by trip."""
-    if not skip:
-        return {}
-    return {
-        trip_id: ranges
-        for (trip_id, day), ranges in skip.items()
-        if day == service_date
-    }
+) -> dict[date, dict[str, Sequence[tuple[int, int]]]]:
+    """Return the skipped start ranges by service day, then by trip."""
+    days: dict[date, dict[str, Sequence[tuple[int, int]]]] = {}
+    for (trip_id, day), ranges in (skip or {}).items():
+        days.setdefault(day, {})[trip_id] = ranges
+    return days
+
+
+# The stop pairs whose journeys' first and last per service an index keeps
+# (see StaticIndex._pair_extremes): a handle's journey boards, many times
+# over; the oldest is let go past it.
+_PAIRS_REMEMBERED = 256
+
+# A journey candidate in the order first/last are taken by: the origin's
+# departure (seconds from the day's start), trip id, origin stop_sequence.
+type _PairCandidate = tuple[int, str, int]
+
+
+class _BoardDay(NamedTuple):
+    """One service day a board reads (see StaticIndex._service_day_windows).
+
+    ``lo`` and ``hi`` are the board's window in seconds from the day's
+    start, both ends inclusive; ``active`` the services running that day.
+    """
+
+    service_date: date
+    day_start: datetime
+    active: set[str]
+    lo: float
+    hi: float
+
+
+def _window_runs(days: Sequence[_BoardDay]) -> list[tuple[float, float, list[int]]]:
+    """Return the days whose windows meet, together: ``(lo, hi, positions)``.
+
+    A run's window is the union of its days' (each in seconds from its own
+    day's start), and the runs' windows are apart, so a stored time falls
+    in at most one: a call read once per run is read once. A long window's
+    days overlap one another and make one run; a short one's lie apart.
+    """
+    runs: list[tuple[float, float, list[int]]] = []
+    for n in sorted(range(len(days)), key=lambda n: days[n].lo):
+        day = days[n]
+        if runs and day.lo <= runs[-1][1]:
+            lo, hi, members = runs[-1]
+            members.append(n)
+            runs[-1] = (lo, max(hi, day.hi), members)
+        else:
+            runs.append((day.lo, day.hi, [n]))
+    return runs
+
+
+def _days_running(
+    days: Sequence[_BoardDay], positions: Iterable[int]
+) -> dict[str, list[int]]:
+    """Map each service to the positions, of ``positions``, of the days it runs."""
+    running: dict[str, list[int]] = {}
+    for n in sorted(positions):
+        for service_id in days[n].active:
+            running.setdefault(service_id, []).append(n)
+    return running
+
+
+def _first_and_last(
+    extremes: Mapping[str, tuple[_PairCandidate, _PairCandidate]],
+    active: Iterable[str],
+) -> tuple[tuple[str, int], tuple[str, int]]:
+    """Return a day's first and last journey identities (trip, origin sequence).
+
+    The least first and the greatest last of the day's services that have
+    a journey (see :meth:`StaticIndex._pair_extremes`).
+    """
+    held = [extremes[service_id] for service_id in active if service_id in extremes]
+    _secs, first_trip, first_sequence = min(first for first, _ in held)
+    _secs, last_trip, last_sequence = max(last for _, last in held)
+    return (first_trip, first_sequence), (last_trip, last_sequence)
+
+
+def _repeated_departure(
+    row: Sequence[Any], repetitions: _Repetitions, secs: int, frequency: _FrequencyRow
+) -> tuple[Any, ...] | None:
+    """Return a template call on the repetition at ``secs``, as a stored row.
+
+    None when the call is untimed on that repetition.
+    """
+    arrival, departure = _repeated_times(row[6], row[7], secs - repetitions.anchor)
+    if departure is None:
+        return None
+    return (
+        repetition_trip_id(row[0], secs),
+        *row[1:6],
+        arrival,
+        departure,
+        row[8],
+        secs,
+        *row[10:15],
+        _repeated_timepoint(row[15], frequency.exact_times),
+        *row[16:],
+    )
+
+
+def _scheduled_departures(
+    day: _BoardDay, rows: Iterable[Sequence[Any]]
+) -> list[ScheduledDeparture]:
+    """Return board rows on their service day, none past the end of datetime."""
+    found: list[ScheduledDeparture] = []
+    for (
+        trip_id,
+        route_id,
+        service_id,
+        headsign,
+        stop_id,
+        stop_sequence,
+        arr_secs,
+        dep_secs,
+        source_trip_id,
+        start_secs,
+        wheelchair,
+        bikes,
+        direction_id,
+        pickup_type,
+        drop_off_type,
+        timepoint,
+        stop_headsign,
+        trip_short_name,
+        block_id,
+    ) in rows:
+        try:
+            departure = day.day_start + timedelta(seconds=dep_secs)
+            arrival = (
+                day.day_start + timedelta(seconds=arr_secs)
+                if arr_secs is not None
+                else None
+            )
+        except OverflowError:
+            continue  # past the end of datetime: no instant to show
+        found.append(
+            ScheduledDeparture(
+                trip_id=trip_id,
+                route_id=route_id,
+                service_id=service_id,
+                headsign=headsign,
+                stop_id=stop_id,
+                stop_sequence=stop_sequence,
+                arrival=arrival,
+                departure=departure,
+                source_trip_id=source_trip_id,
+                start_secs=start_secs,
+                service_date=day.service_date,
+                wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
+                bikes_allowed=_enum_or_none(BikesAllowed, bikes),
+                direction_id=direction_id,
+                pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
+                drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
+                timepoint_exact=_timepoint_exact(timepoint),
+                stop_headsign=stop_headsign,
+                trip_short_name=trip_short_name,
+                block_id=block_id,
+            )
+        )
+    return found
 
 
 def _landing_extremes(
@@ -2456,6 +2607,11 @@ class StaticIndex:
         # The feed's repeating trips, read once; each one's rows, once asked.
         self._frequency_trip_ids: frozenset[str] | None = None
         self._frequency_trips: dict[str, _Repetitions] = {}
+        # Each stop pair's journeys' first and last per service (see
+        # _pair_extremes): the latest pairs asked about.
+        self._pair_extremes_of: dict[
+            tuple[str, str], dict[str, tuple[_PairCandidate, _PairCandidate]]
+        ] = {}
 
     # -- construction ------------------------------------------------------
 
@@ -5545,8 +5701,8 @@ class StaticIndex:
 
     def _service_day_windows(
         self, now_utc: datetime, lookahead: timedelta, grace: timedelta
-    ) -> Iterator[tuple[date, datetime, set[str], float, float]]:
-        """Yield ``(service_date, day_start_utc, active_ids, window_lo, window_hi)``.
+    ) -> Iterator[_BoardDay]:
+        """Yield each service day the window reads (see :class:`_BoardDay`).
 
         The window runs from ``now_utc - grace`` to ``now_utc + lookahead``.
         Shared by ``upcoming_departures`` and ``upcoming_trips`` so the
@@ -5556,10 +5712,12 @@ class StaticIndex:
         upcoming), plus the few earlier days a long-reaching stop time lands
         from (:meth:`_long_reach_days`), through one day AFTER the window's
         local end date (:meth:`_scan_end`) -- all within the feed's first
-        and last service days, however far the window reaches past them. Empty days
-        cost one cheap indexed query; silently narrower bounds cost dropped
-        departures (hypothesis-found bug, 2026-07-31: the old hardcoded
-        local_today +/- 1 day tuple ignored `lookahead` entirely).
+        and last service days, however far the window reaches past them.
+        The days are only placed here; the calls are read once for them
+        all (see :meth:`_departures_in`), so a spare day costs no read,
+        while silently narrower bounds cost dropped departures
+        (hypothesis-found bug, 2026-07-31: the old hardcoded local_today
+        +/- 1 day tuple ignored `lookahead` entirely).
         """
         # In UTC: two aware datetimes sharing a tzinfo (a caller's instant
         # in the feed's own zone, and the local day starts) would otherwise
@@ -5594,7 +5752,7 @@ class StaticIndex:
             window_hi = (window_end - day_start_utc).total_seconds()
             if window_hi < 0:
                 continue
-            yield service_date, day_start_utc, active, window_lo, window_hi
+            yield _BoardDay(service_date, day_start_utc, active, window_lo, window_hi)
 
     def upcoming_departures(
         self,
@@ -5631,26 +5789,13 @@ class StaticIndex:
         day's start, inclusive) -- solved around, not read and dropped, so
         a skipped range costs nothing however many repetitions it holds.
         """
-        results: list[ScheduledDeparture] = []
-        for (
-            service_date,
-            day_start_utc,
-            active,
-            window_lo,
-            window_hi,
-        ) in self._service_day_windows(now_utc, lookahead, grace):
-            results.extend(
-                self._departures_on(
-                    service_date,
-                    day_start_utc,
-                    active,
-                    stop_ids=stop_ids,
-                    route_ids=route_ids,
-                    headsigns=headsigns,
-                    window=(window_lo, window_hi),
-                    skip=_skipped_on(skip, service_date),
-                )
-            )
+        results = self._departures_in(
+            list(self._service_day_windows(now_utc, lookahead, grace)),
+            stop_ids=stop_ids,
+            route_ids=route_ids,
+            headsigns=headsigns,
+            skip=skip,
+        )
         # Total sort key: departure alone ties frequently (same-minute
         # departures across trips/stops); trip_id/stop_id break ties so
         # repeated identical queries never flap between orderings, even if
@@ -5670,26 +5815,18 @@ class StaticIndex:
                 per_stop_counts[dep.stop_id] = count + 1
         return limited
 
-    def _departures_on(
-        self,
-        service_date: date,
-        day_start_utc: datetime,
-        active: set[str],
-        *,
+    @staticmethod
+    def _departure_sql(
         stop_ids: Sequence[str],
         route_ids: Sequence[str] | None,
         headsigns: Sequence[str] | None,
-        window: tuple[float, float] | None = None,
-        trip_ids: Sequence[str] | None = None,
-        skip: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-    ) -> list[ScheduledDeparture]:
-        """One service day's timed departures at ``stop_ids`` (see callers).
+        services: Iterable[str],
+    ) -> tuple[str, list[object]]:
+        """Return a board's call query, ``{calls}`` its table, and its params.
 
-        Those departing within ``window`` (seconds from the day's start,
-        both ends inclusive), or else those of ``trip_ids``; never a
-        repetition ``skip`` leaves out (see :meth:`upcoming_departures`).
+        The timed calls at ``stop_ids`` of trips of ``services`` passing the
+        board's filters; a caller adds what narrows them further.
         """
-        rows: list[ScheduledDeparture] = []
         sql = (
             "SELECT st.trip_id, t.route_id, t.service_id, t.headsign, st.stop_id, "
             "st.stop_sequence, "
@@ -5701,147 +5838,103 @@ class StaticIndex:
             f"WHERE st.stop_id IN {_IDS} AND t.service_id IN {_IDS} "
             "AND st.departure_secs IS NOT NULL"
         )
-        params: list[object] = [_ids(stop_ids), _ids(active)]
+        params: list[object] = [_ids(stop_ids), _ids(services)]
         if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
         if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
-        if window is not None:
-            stored = self._select(
+        return sql, params
+
+    def _departures_in(
+        self,
+        days: Sequence[_BoardDay],
+        *,
+        stop_ids: Sequence[str],
+        route_ids: Sequence[str] | None,
+        headsigns: Sequence[str] | None,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+    ) -> list[ScheduledDeparture]:
+        """Return the board's timed departures on ``days``, each in its window.
+
+        Read once per window, never once per day: the stored calls by one
+        statement per run of days whose windows meet (see
+        :func:`_window_runs`; each call read at most once), the templates
+        by one, each row then placed on every day whose service runs it
+        and whose window holds it. So the reads grow with the calls at the
+        stops, not with those times the days the window spans. A day's
+        rows come in the order its own query would read them: its stored
+        calls, then its repetitions. Never a repetition ``skip`` leaves out
+        (see :meth:`upcoming_departures`).
+        """
+        placed: list[list[tuple[Any, ...]]] = [[] for _ in days]
+        for lo, hi, members in _window_runs(days):
+            running = _days_running(days, members)
+            sql, params = self._departure_sql(stop_ids, route_ids, headsigns, running)
+            for row in self._select(
                 sql.format(calls="stop_times")
                 + " AND st.departure_secs >= ? AND st.departure_secs <= ?",
-                [*params, *window],
-            )
-        else:
-            assert trip_ids is not None
-            stored = self._select(
-                sql.format(calls="stop_times") + f" AND st.trip_id IN {_IDS}",
-                [*params, _ids(trip_ids)],
-            )
-        for (
-            trip_id,
-            route_id,
-            service_id,
-            headsign,
-            stop_id,
-            stop_sequence,
-            arr_secs,
-            dep_secs,
-            source_trip_id,
-            start_secs,
-            wheelchair,
-            bikes,
-            direction_id,
-            pickup_type,
-            drop_off_type,
-            timepoint,
-            stop_headsign,
-            trip_short_name,
-            block_id,
-        ) in itertools.chain(
-            stored,
-            self._repeated_departures(
-                sql.format(calls="template_stop_times"),
-                params,
-                window,
-                trip_ids,
-                skip or {},
-            ),
-        ):
-            try:
-                departure = day_start_utc + timedelta(seconds=dep_secs)
-                arrival = (
-                    day_start_utc + timedelta(seconds=arr_secs)
-                    if arr_secs is not None
-                    else None
-                )
-            except OverflowError:
-                continue  # past the end of datetime: no instant to show
-            rows.append(
-                ScheduledDeparture(
-                    trip_id=trip_id,
-                    route_id=route_id,
-                    service_id=service_id,
-                    headsign=headsign,
-                    stop_id=stop_id,
-                    stop_sequence=stop_sequence,
-                    arrival=arrival,
-                    departure=departure,
-                    source_trip_id=source_trip_id,
-                    start_secs=start_secs,
-                    service_date=service_date,
-                    wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
-                    bikes_allowed=_enum_or_none(BikesAllowed, bikes),
-                    direction_id=direction_id,
-                    pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
-                    drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
-                    timepoint_exact=_timepoint_exact(timepoint),
-                    stop_headsign=stop_headsign,
-                    trip_short_name=trip_short_name,
-                    block_id=block_id,
-                )
-            )
-        return rows
-
-    def _repeated_departures(
-        self,
-        sql: str,
-        params: Sequence[object],
-        window: tuple[float, float] | None,
-        trip_ids: Sequence[str] | None,
-        skip: Mapping[str, Sequence[tuple[int, int]]],
-    ) -> list[tuple[Any, ...]]:
-        """Return the repetitions' departures, rows as _departures_on reads them.
-
-        ``sql`` reads the template calls passing the board's filters. Each
-        call is placed on the repetitions whose departure there falls in
-        ``window`` (solved for, not searched) and that ``skip`` leaves in,
-        or on the repetitions among ``trip_ids``.
-        """
-        named = {} if trip_ids is None else self._named_repetitions(trip_ids)
-        if window is None:
-            sql += f" AND st.trip_id IN {_IDS}"
-            params = [*params, _ids(r.trip_id for r, _, _ in named.values())]
-        templates = self._select(sql, params)
+                [*params, lo, hi],
+            ):
+                for n in running[row[2]]:
+                    if days[n].lo <= row[7] <= days[n].hi:
+                        placed[n].append(row)
+        running = _days_running(days, range(len(days)))
+        sql, params = self._departure_sql(stop_ids, route_ids, headsigns, running)
+        templates = self._select(sql.format(calls="template_stop_times"), params)
         trips = self._frequency_trips_of(row[0] for row in templates)
-        found: list[tuple[Any, ...]] = []
+        skips = _skips_by_day(skip)
         for row in templates:
             repetitions = trips[row[0]]
-            starts = (
-                [
-                    (secs, frequency)
-                    for r, secs, frequency in named.values()
-                    if r.trip_id == repetitions.trip_id
-                ]
-                if window is None
-                else _starts_landing(
+            pieces = _time_pieces(row[7], row[6], repetitions.anchor)
+            for n in running[row[2]]:
+                day = days[n]
+                for secs, frequency in _starts_landing(
                     repetitions,
-                    _time_pieces(row[7], row[6], repetitions.anchor),
-                    *window,
-                    skip=skip.get(row[0], ()),
-                )
-            )
-            for secs, frequency in starts:
-                arrival, departure = _repeated_times(
-                    row[6], row[7], secs - repetitions.anchor
-                )
-                if departure is not None:
-                    found.append(
-                        (
-                            repetition_trip_id(row[0], secs),
-                            *row[1:6],
-                            arrival,
-                            departure,
-                            row[8],
-                            secs,
-                            *row[10:15],
-                            _repeated_timepoint(row[15], frequency.exact_times),
-                            *row[16:],
-                        )
-                    )
-        return found
+                    pieces,
+                    day.lo,
+                    day.hi,
+                    skip=skips.get(day.service_date, {}).get(row[0], ()),
+                ):
+                    repeated = _repeated_departure(row, repetitions, secs, frequency)
+                    if repeated is not None:
+                        placed[n].append(repeated)
+        return [
+            departure
+            for day, rows in zip(days, placed, strict=True)
+            for departure in _scheduled_departures(day, rows)
+        ]
+
+    def _departures_on(
+        self,
+        day: _BoardDay,
+        *,
+        stop_ids: Sequence[str],
+        route_ids: Sequence[str] | None,
+        headsigns: Sequence[str] | None,
+        trip_ids: Sequence[str],
+    ) -> list[ScheduledDeparture]:
+        """One service day's timed departures of ``trip_ids`` at ``stop_ids``.
+
+        Any time of day: the stored calls, then the repetitions'.
+        """
+        sql, params = self._departure_sql(stop_ids, route_ids, headsigns, day.active)
+        rows = self._select(
+            sql.format(calls="stop_times") + f" AND st.trip_id IN {_IDS}",
+            [*params, _ids(trip_ids)],
+        )
+        named = self._named_repetitions(trip_ids)
+        for row in self._select(
+            sql.format(calls="template_stop_times") + f" AND st.trip_id IN {_IDS}",
+            [*params, _ids(r.trip_id for r, _, _ in named.values())],
+        ):
+            for repetitions, secs, frequency in named.values():
+                if repetitions.trip_id == row[0]:
+                    repeated = _repeated_departure(row, repetitions, secs, frequency)
+                    if repeated is not None:
+                        rows.append(repeated)
+        return _scheduled_departures(day, rows)
 
     def instance_departures(
         self,
@@ -5874,9 +5967,7 @@ class StaticIndex:
             trip_ids = sorted(by_day[service_date])
             rows.extend(
                 self._departures_on(
-                    service_date,
-                    day_start,
-                    active,
+                    _BoardDay(service_date, day_start, active, 0, 0),
                     stop_ids=stop_ids,
                     route_ids=route_ids,
                     headsigns=headsigns,
@@ -5887,78 +5978,74 @@ class StaticIndex:
         return rows
 
     # Shared origin->destination candidate predicate: right direction, both
-    # ends timed and usable (see _USABLE_PAIR_SQL), service active. Kept as
-    # one fragment so the row query and the first/last-of-day extremes
-    # query can NEVER drift apart (the flags are only correct if both
-    # queries agree on what a candidate is).
+    # ends timed and usable (see _USABLE_PAIR_SQL). Kept as one fragment so
+    # the row query and the first/last-of-day extremes query can NEVER
+    # drift apart (the flags are only correct if both queries agree on what
+    # a candidate is); each narrows it to the services it reads.
     _PAIR_CANDIDATES_SQL = (
         "FROM stop_times o "
         "JOIN stop_times d ON d.trip_id = o.trip_id "
         "JOIN trips t ON t.id = o.trip_id "
         "WHERE o.stop_id = ? AND d.stop_id = ? "
         "AND o.stop_sequence < d.stop_sequence "
-        f"{_USABLE_PAIR_SQL} "
-        f"AND t.service_id IN {_IDS}"
+        f"{_USABLE_PAIR_SQL}"
     )
 
-    def _pair_day_extremes(
-        self,
-        origin_stop_id: str,
-        destination_stop_id: str,
-        active: set[str],
-    ) -> tuple[tuple[str, int], tuple[str, int]]:
-        """Return one service day's first/last departure identities for the pair.
+    def _pair_extremes(
+        self, origin_stop_id: str, destination_stop_id: str
+    ) -> dict[str, tuple[_PairCandidate, _PairCandidate]]:
+        """Return each service's first and last journey for the pair, any day.
 
-        The identities are (trip_id, origin stop_sequence) computed over the
-        WHOLE service day, not the query window: a journey is one origin
-        call, which its trip and sequence name (sequences never repeat
-        within a trip).
-
-        Ordered by (departure_secs, trip_id, stop_sequence), a total order
-        over these identities -- each one group of the journeys query -- so
-        exactly one journey is the first and exactly one is the last even
-        when departures tie. Callers
-        only invoke this for days that produced candidate rows, so both
-        LIMIT-1 queries always find a row. Each slice of the active services
-        gives its own extreme (see :meth:`_select`); the day's is the
-        extreme of those, under the same order.
+        Over the WHOLE service day, not a query's window: a journey is one
+        origin call, which its trip and sequence name (sequences never
+        repeat within a trip), ordered by (departure_secs, trip_id,
+        stop_sequence) -- a total order, so exactly one journey is a day's
+        first and one its last even when departures tie. A frequency
+        trip's origin call counts at its first and last repetition timing
+        both ends. A day's first is the least of its services' firsts, its
+        last the greatest of their lasts (see :func:`_first_and_last`): so
+        the pair is read once, every service together, and remembered for
+        the next query -- never once per day.
         """
-        params = [origin_stop_id, destination_stop_id, _ids(active)]
-        candidates: list[tuple[int, str, int]] = []
-        for direction in ("ASC", "DESC"):
-            candidates.extend(
-                self._select(
-                    "SELECT o.departure_secs, o.trip_id, o.stop_sequence "
-                    f"{self._PAIR_CANDIDATES_SQL} "
-                    f"ORDER BY o.departure_secs {direction}, o.trip_id {direction}, "
-                    f"o.stop_sequence {direction} LIMIT 1",
-                    params,
-                )
-            )
-        # A frequency trip's: each origin call's earliest and latest, on
-        # its first and last repetition timing both ends.
-        for journey in self._template_journeys(
-            origin_stop_id, destination_stop_id, active
+        key = (origin_stop_id, destination_stop_id)
+        if (known := self._pair_extremes_of.get(key)) is not None:
+            return known
+        extremes: dict[str, tuple[_PairCandidate, _PairCandidate]] = {}
+
+        def add(service_id: str, candidate: _PairCandidate) -> None:
+            first, last = extremes.get(service_id, (candidate, candidate))
+            extremes[service_id] = (min(first, candidate), max(last, candidate))
+
+        for service_id, *candidate in self._query(
+            "SELECT DISTINCT t.service_id, o.departure_secs, o.trip_id, "
+            f"o.stop_sequence {self._PAIR_CANDIDATES_SQL}",
+            key,
         ):
-            candidates.extend(
-                (
-                    secs,
-                    repetition_trip_id(journey.repetitions.trip_id, start),
-                    journey.origin[0],
+            add(service_id, tuple(candidate))
+        for journey in self._template_journeys(
+            origin_stop_id, destination_stop_id, None
+        ):
+            for secs, start in _landing_extremes(
+                journey.repetitions, journey.departures, journey.floor
+            ):
+                add(
+                    journey.service_id,
+                    (
+                        secs,
+                        repetition_trip_id(journey.repetitions.trip_id, start),
+                        journey.origin[0],
+                    ),
                 )
-                for secs, start in _landing_extremes(
-                    journey.repetitions, journey.departures, journey.floor
-                )
-            )
-        _secs, first_trip, first_sequence = min(candidates)
-        _secs, last_trip, last_sequence = max(candidates)
-        return (first_trip, first_sequence), (last_trip, last_sequence)
+        if len(self._pair_extremes_of) >= _PAIRS_REMEMBERED:
+            del self._pair_extremes_of[next(iter(self._pair_extremes_of))]
+        self._pair_extremes_of[key] = extremes
+        return extremes
 
     def _template_journeys(
         self,
         origin_stop_id: str,
         destination_stop_id: str,
-        active: set[str] | None,
+        active: Iterable[str] | None,
         trip_ids: Iterable[str] | None = None,
     ) -> list[_TemplateJourney]:
         """Return the frequency trips' origin calls toward the destination.
@@ -6016,35 +6103,20 @@ class StaticIndex:
             )
         return journeys
 
-    def _trips_on(
-        self,
-        service_date: date,
-        day_start_utc: datetime,
-        active: set[str],
-        *,
-        origin_stop_id: str,
-        destination_stop_id: str,
-        window: tuple[float, float] | None = None,
-        trip_ids: Sequence[str] | None = None,
-        skip: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-    ) -> list[ScheduledTrip]:
-        """One service day's origin->destination journeys (see callers).
+    def _journey_sql(self, by_window: bool) -> str:
+        """Return the stored journeys' query, by window or by ``trip_ids``.
 
-        Those whose origin departure falls within ``window`` (seconds from
-        the day's start, both ends inclusive), or else those of
-        ``trip_ids``; never a repetition ``skip`` leaves out (see
-        :meth:`upcoming_departures`).
+        One journey per origin call, the destination call first reached.
+        The IS NOT NULL clauses (in the shared candidate predicate)
+        guarantee ScheduledTrip's non-optional datetimes: a stop_time
+        without a departure at the origin (or an arrival at the
+        destination) can never produce a row. The bare d.* columns are
+        well-defined under GROUP BY because the query has exactly one
+        min/max aggregate: SQLite documents that they then come from the
+        row MIN(d.arrival_secs) selected, i.e. the destination call
+        actually ridden to.
         """
-        found: list[ScheduledTrip] = []
-        # The IS NOT NULL clauses (in the shared candidate predicate)
-        # guarantee ScheduledTrip's non-optional datetimes: a stop_time
-        # without a departure at the origin (or an arrival at the
-        # destination) can never produce a row. The bare d.* columns are
-        # well-defined under GROUP BY because the query has exactly one
-        # min/max aggregate: SQLite documents that they then come from
-        # the row MIN(d.arrival_secs) selected, i.e. the destination
-        # call actually ridden to.
-        sql = (
+        return (
             "SELECT o.trip_id, t.route_id, t.service_id, t.headsign, "
             "o.departure_secs, MIN(d.arrival_secs) AS arrival_secs, "
             "t.id, NULL AS start_secs, "
@@ -6052,10 +6124,10 @@ class StaticIndex:
             "o.pickup_type, o.drop_off_type, o.timepoint, o.stop_headsign, "
             "d.pickup_type, d.drop_off_type, d.timepoint, d.stop_headsign, "
             "o.stop_sequence, d.stop_sequence, t.short_name, t.block_id "
-            f"{self._PAIR_CANDIDATES_SQL} "
+            f"{self._PAIR_CANDIDATES_SQL} AND t.service_id IN {_IDS} "
             + (
                 "AND o.departure_secs >= ? AND o.departure_secs <= ? "
-                if window is not None
+                if by_window
                 else f"AND o.trip_id IN {_IDS} "
             )
             # One journey per origin call, which its trip and stop_sequence
@@ -6063,110 +6135,167 @@ class StaticIndex:
             # has one service, so no slice of either id list splits a group.
             + "GROUP BY o.trip_id, o.stop_sequence"
         )
-        params: list[object] = [origin_stop_id, destination_stop_id, _ids(active)]
-        named: dict[str, tuple[_Repetitions, int, _FrequencyRow]] = {}
-        if window is not None:
-            params.extend(window)
-        else:
-            assert trip_ids is not None
-            params.append(_ids(trip_ids))
-            named = self._named_repetitions(trip_ids)
-        rows = self._select(sql, params)
-        for journey in self._template_journeys(
-            origin_stop_id,
-            destination_stop_id,
-            active,
-            None if window is not None else {r.trip_id for r, _, _ in named.values()},
-        ):
-            starts = (
-                _starts_landing(
-                    journey.repetitions,
-                    journey.departures,
-                    *window,
-                    journey.floor,
-                    skip=(skip or {}).get(journey.repetitions.trip_id, ()),
+
+    def _trips_in(
+        self,
+        days: Sequence[_BoardDay],
+        *,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+    ) -> list[ScheduledTrip]:
+        """Return the pair's journeys on ``days``, each leaving in its window.
+
+        Read once per window, as :meth:`_departures_in` reads a board: the
+        stored journeys by one statement per run of days whose windows
+        meet, the templates' by one, each placed on the days whose service
+        runs it and whose window holds its origin departure; first and
+        last of day from :meth:`_pair_extremes`. Never a repetition
+        ``skip`` leaves out (see :meth:`upcoming_departures`).
+        """
+        placed: list[list[tuple[Any, ...]]] = [[] for _ in days]
+        pair = (origin_stop_id, destination_stop_id)
+        for lo, hi, members in _window_runs(days):
+            running = _days_running(days, members)
+            for row in self._select(
+                self._journey_sql(by_window=True), [*pair, _ids(running), lo, hi]
+            ):
+                for n in running[row[2]]:
+                    if days[n].lo <= row[4] <= days[n].hi:
+                        placed[n].append(row)
+        running = _days_running(days, range(len(days)))
+        skips = _skips_by_day(skip)
+        for journey in self._template_journeys(*pair, running.keys()):
+            for n in running[journey.service_id]:
+                day = days[n]
+                placed[n].extend(
+                    ride
+                    for secs, frequency in _starts_landing(
+                        journey.repetitions,
+                        journey.departures,
+                        day.lo,
+                        day.hi,
+                        journey.floor,
+                        skip=skips.get(day.service_date, {}).get(
+                            journey.repetitions.trip_id, ()
+                        ),
+                    )
+                    if (ride := journey.ride(secs, frequency)) is not None
                 )
-                if window is not None
-                else [
-                    (secs, frequency)
-                    for r, secs, frequency in named.values()
-                    if r.trip_id == journey.repetitions.trip_id
-                ]
-            )
+        return self._scheduled_trips(days, placed, *pair)
+
+    def _trips_on(
+        self,
+        day: _BoardDay,
+        *,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        trip_ids: Sequence[str],
+    ) -> list[ScheduledTrip]:
+        """One service day's origin->destination journeys of ``trip_ids``."""
+        pair = (origin_stop_id, destination_stop_id)
+        rows = self._select(
+            self._journey_sql(by_window=False),
+            [*pair, _ids(day.active), _ids(trip_ids)],
+        )
+        named = self._named_repetitions(trip_ids)
+        for journey in self._template_journeys(
+            *pair, day.active, {r.trip_id for r, _, _ in named.values()}
+        ):
             rows.extend(
                 ride
-                for secs, frequency in starts
-                if (ride := journey.ride(secs, frequency)) is not None
+                for r, secs, frequency in named.values()
+                if r.trip_id == journey.repetitions.trip_id
+                and (ride := journey.ride(secs, frequency)) is not None
             )
-        if not rows:
+        return self._scheduled_trips([day], [rows], *pair)
+
+    def _scheduled_trips(
+        self,
+        days: Sequence[_BoardDay],
+        placed: Sequence[Sequence[tuple[Any, ...]]],
+        origin_stop_id: str,
+        destination_stop_id: str,
+    ) -> list[ScheduledTrip]:
+        """Return each day's journey rows as trips, flagged first/last of day."""
+        if not any(placed):
             return []
-        first_key, last_key = self._pair_day_extremes(
-            origin_stop_id, destination_stop_id, active
-        )
-        for (
-            trip_id,
-            route_id,
-            service_id,
-            headsign,
-            dep_secs,
-            arr_secs,
-            source_trip_id,
-            start_secs,
-            wheelchair,
-            bikes,
-            direction_id,
-            o_pickup,
-            o_drop_off,
-            o_timepoint,
-            o_stop_headsign,
-            d_pickup,
-            d_drop_off,
-            d_timepoint,
-            d_stop_headsign,
-            o_sequence,
-            d_sequence,
-            trip_short_name,
-            block_id,
-        ) in rows:
-            try:
-                departure = day_start_utc + timedelta(seconds=dep_secs)
-                arrival = day_start_utc + timedelta(seconds=arr_secs)
-            except OverflowError:
-                continue  # past the end of datetime: no instant to show
-            found.append(
-                ScheduledTrip(
-                    trip_id=trip_id,
-                    route_id=route_id,
-                    service_id=service_id,
-                    headsign=headsign,
-                    origin_stop_id=origin_stop_id,
-                    destination_stop_id=destination_stop_id,
-                    departure=departure,
-                    arrival=arrival,
-                    source_trip_id=source_trip_id,
-                    start_secs=start_secs,
-                    service_date=service_date,
-                    origin_stop_sequence=o_sequence,
-                    destination_stop_sequence=d_sequence,
-                    wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
-                    bikes_allowed=_enum_or_none(BikesAllowed, bikes),
-                    direction_id=direction_id,
-                    origin_pickup_type=_enum_or_none(PickupDropOffType, o_pickup),
-                    origin_drop_off_type=_enum_or_none(PickupDropOffType, o_drop_off),
-                    origin_timepoint_exact=_timepoint_exact(o_timepoint),
-                    origin_stop_headsign=o_stop_headsign,
-                    destination_pickup_type=_enum_or_none(PickupDropOffType, d_pickup),
-                    destination_drop_off_type=_enum_or_none(
-                        PickupDropOffType, d_drop_off
-                    ),
-                    destination_timepoint_exact=_timepoint_exact(d_timepoint),
-                    destination_stop_headsign=d_stop_headsign,
-                    is_first=(trip_id, o_sequence) == first_key,
-                    is_last=(trip_id, o_sequence) == last_key,
-                    trip_short_name=trip_short_name,
-                    block_id=block_id,
+        extremes = self._pair_extremes(origin_stop_id, destination_stop_id)
+        found: list[ScheduledTrip] = []
+        for day, rows in zip(days, placed, strict=True):
+            if not rows:
+                continue
+            first_key, last_key = _first_and_last(extremes, day.active)
+            for (
+                trip_id,
+                route_id,
+                service_id,
+                headsign,
+                dep_secs,
+                arr_secs,
+                source_trip_id,
+                start_secs,
+                wheelchair,
+                bikes,
+                direction_id,
+                o_pickup,
+                o_drop_off,
+                o_timepoint,
+                o_stop_headsign,
+                d_pickup,
+                d_drop_off,
+                d_timepoint,
+                d_stop_headsign,
+                o_sequence,
+                d_sequence,
+                trip_short_name,
+                block_id,
+            ) in rows:
+                try:
+                    departure = day.day_start + timedelta(seconds=dep_secs)
+                    arrival = day.day_start + timedelta(seconds=arr_secs)
+                except OverflowError:
+                    continue  # past the end of datetime: no instant to show
+                found.append(
+                    ScheduledTrip(
+                        trip_id=trip_id,
+                        route_id=route_id,
+                        service_id=service_id,
+                        headsign=headsign,
+                        origin_stop_id=origin_stop_id,
+                        destination_stop_id=destination_stop_id,
+                        departure=departure,
+                        arrival=arrival,
+                        source_trip_id=source_trip_id,
+                        start_secs=start_secs,
+                        service_date=day.service_date,
+                        origin_stop_sequence=o_sequence,
+                        destination_stop_sequence=d_sequence,
+                        wheelchair_accessible=_enum_or_none(
+                            WheelchairAccess, wheelchair
+                        ),
+                        bikes_allowed=_enum_or_none(BikesAllowed, bikes),
+                        direction_id=direction_id,
+                        origin_pickup_type=_enum_or_none(PickupDropOffType, o_pickup),
+                        origin_drop_off_type=_enum_or_none(
+                            PickupDropOffType, o_drop_off
+                        ),
+                        origin_timepoint_exact=_timepoint_exact(o_timepoint),
+                        origin_stop_headsign=o_stop_headsign,
+                        destination_pickup_type=_enum_or_none(
+                            PickupDropOffType, d_pickup
+                        ),
+                        destination_drop_off_type=_enum_or_none(
+                            PickupDropOffType, d_drop_off
+                        ),
+                        destination_timepoint_exact=_timepoint_exact(d_timepoint),
+                        destination_stop_headsign=d_stop_headsign,
+                        is_first=(trip_id, o_sequence) == first_key,
+                        is_last=(trip_id, o_sequence) == last_key,
+                        trip_short_name=trip_short_name,
+                        block_id=block_id,
+                    )
                 )
-            )
         return found
 
     def instance_trips(
@@ -6196,9 +6325,7 @@ class StaticIndex:
             trip_ids = sorted(by_day[service_date])
             rows.extend(
                 self._trips_on(
-                    service_date,
-                    day_start,
-                    active,
+                    _BoardDay(service_date, day_start, active, 0, 0),
                     origin_stop_id=origin_stop_id,
                     destination_stop_id=destination_stop_id,
                     trip_ids=trip_ids,
@@ -6236,32 +6363,19 @@ class StaticIndex:
         whole day rather than the query window (legacy ``gtfs`` sensor
         parity): a row is first/last iff it is that day's first/last
         candidate departure for this pair, under the same candidate
-        predicate as the rows themselves. Each scanned day costs at most
-        two extra LIMIT-1 index lookups, and only when it produced rows.
+        predicate as the rows themselves: from each service's first and
+        last for the pair, read once per pair (see :meth:`_pair_extremes`).
         A >24:00:00 departure carries its own service day's flags, and
         frequency repetitions count as ordinary trips -- those ``skip``
         leaves out too (see :meth:`upcoming_departures`): they are left
         out of the rows, not of the day.
         """
-        results: list[ScheduledTrip] = []
-        for (
-            service_date,
-            day_start_utc,
-            active,
-            window_lo,
-            window_hi,
-        ) in self._service_day_windows(now_utc, lookahead, grace):
-            results.extend(
-                self._trips_on(
-                    service_date,
-                    day_start_utc,
-                    active,
-                    origin_stop_id=origin_stop_id,
-                    destination_stop_id=destination_stop_id,
-                    window=(window_lo, window_hi),
-                    skip=_skipped_on(skip, service_date),
-                )
-            )
+        results = self._trips_in(
+            list(self._service_day_windows(now_utc, lookahead, grace)),
+            origin_stop_id=origin_stop_id,
+            destination_stop_id=destination_stop_id,
+            skip=skip,
+        )
         # Total sort key, matching upcoming_departures's rationale: arrival
         # is the third component because a degenerate loop trip can depart
         # the origin twice at the identical instant.
