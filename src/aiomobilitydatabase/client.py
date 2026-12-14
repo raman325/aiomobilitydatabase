@@ -980,7 +980,10 @@ class MobilityDatabaseClient:
         its longitudes pole to pole (each a float step wider; a query two
         boxes share is asked once). Together they return every feed whose
         box meets one, a box of zero width or height (a segment or a point)
-        too, on GEOS 3.11 and 3.14 alike (see ``_zone_queries``). Every
+        too, on GEOS 3.11 and 3.14 alike -- except a flat box reaching
+        past a pole or past 180 degrees, which lies in none of the bands
+        asked about and is returned only where the API's GEOS finds it
+        crossing the query box (see ``_zone_queries``). Every
         page of each is read in turn, one request at a time; a feed found
         more than once is one feed. At a full page adding no feed id to
         those its query has given, the query

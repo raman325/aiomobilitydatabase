@@ -18,6 +18,7 @@ from aiomobilitydatabase.feeds.gbfs import (
     _endpoints_from_discovery,
     _iso_date,
     _localized,
+    _one_language,
     _plain_text,
     _record_id,
     _rental_uris,
@@ -1018,6 +1019,16 @@ async def test_languages_listing_as_many_are_told_apart_by_their_tag(
         handle = await _created(_Version("2.3", listed[::-1] if reverse else listed))
         winner = min(first, second)
         assert handle._endpoints == {"system_information": f"https://e.com/{winner}/si"}
+
+
+def test_a_padded_tag_ties_by_the_tag_it_reads_as() -> None:
+    """A tie between " fr" and "de" goes to "de": the tag as read, not as
+    listed, decides it (" fr" sorts first as written)."""
+    tables = {
+        " fr": {"system_information": "https://e.com/fr/si"},
+        "de": {"system_information": "https://e.com/de/si"},
+    }
+    assert _one_language(tables) == {"system_information": "https://e.com/de/si"}
 
 
 @pytest.mark.parametrize("untagged", [None, "", "  "])

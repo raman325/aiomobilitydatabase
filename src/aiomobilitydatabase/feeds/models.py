@@ -856,10 +856,10 @@ class VehiclePosition:
     can't be read, spelled as the spec's fields of the VehiclePosition
     message, in this record's order: ``position.latitude`` and
     ``position.longitude`` (a position that is no place: both listed,
-    both None), ``position.bearing``, ``position.speed`` and
-    ``position.odometer`` (not finite), ``trip.start_date`` and
-    ``trip.start_time`` (they don't parse, or a time past what a duration
-    holds: the vehicle then rides no run), and ``timestamp`` (no datetime
+    both None), ``position.bearing`` and ``position.speed`` (not finite),
+    ``trip.start_date`` and ``trip.start_time`` (they don't parse, or a
+    time past what a duration holds: the vehicle then rides no run),
+    ``position.odometer`` (not finite), and ``timestamp`` (no datetime
     holds it: None, where the message's stands in only for a vehicle that
     sends none). None there means unknown, not absent.
     """
