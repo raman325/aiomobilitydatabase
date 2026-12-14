@@ -179,6 +179,51 @@ def test_a_one_day_journey_board_reads_its_day_s_services_alone(dates: int) -> N
     assert sum(row.is_first for row in rows) <= len({row.service_date for row in rows})
 
 
+def _a_calendar_row_per_date(dates: int) -> StaticIndex:
+    """Service V{j} runs on date j alone, by its calendar.txt row, with a
+    plain trip P{j} (A 08:00, B 08:10); warmed as _a_service_per_date is."""
+    days = [_FIRST + timedelta(days=j) for j in range(dates)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"R,V{j},P{j},H\n" for j in range(dates)),
+            stop_times=_HEADER
+            + "".join(
+                f"P{j},08:00:00,08:00:00,A,1\nP{j},08:10:00,08:10:00,B,2\n"
+                for j in range(dates)
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(
+                f"V{j},1,1,1,1,1,1,1,{day:%Y%m%d},{day:%Y%m%d}\n"
+                for j, day in enumerate(days)
+            ),
+        )
+    )
+    index.upcoming_departures(["B"], None, _MIDDLE, timedelta(hours=1))
+    return index
+
+
+@pytest.mark.parametrize("dates", [_DATES, 4 * _DATES])
+def test_a_board_reads_the_calendar_once(dates: int) -> None:
+    """A board over every date of a calendar.txt row per date reads the
+    rows once for its days, not once a day: its ops per date stay flat
+    however many dates (and rows) there are."""
+    index = _a_calendar_row_per_date(dates)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(
+                ["A"], None, _FIRST_MIDNIGHT, timedelta(days=dates + 2)
+            ),
+            budget=150 * dates,
+        )
+    finally:
+        index.close()
+    assert len(rows) == dates
+
+
 @settings(_SETTINGS, max_examples=150)
 @given(
     zip_bytes=_feed_variant(),

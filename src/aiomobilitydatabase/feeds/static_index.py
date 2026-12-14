@@ -5020,32 +5020,92 @@ class StaticIndex:
 
     def active_service_ids(self, service_date: date) -> set[str]:
         """Service IDs active on the given local service date."""
-        datestr = _gtfs_date(service_date)
-        weekday_col = _WEEKDAY_COLUMNS[service_date.weekday()]
-        active = {
-            row[0]
-            for row in self._query(
-                f"SELECT service_id FROM calendar WHERE {weekday_col} = 1 "
-                "AND start_date <= ? AND end_date >= ?",
-                (datestr, datestr),
-            )
-        }
-        exceptions = self._query(
-            "SELECT service_id, exception_type FROM calendar_dates WHERE date = ?",
-            (datestr,),
+        [active] = self._active_on([service_date])
+        return active
+
+    def _active_on(self, days: Sequence[date]) -> list[set[str]]:
+        """Return the services active on each of ``days`` (ascending, distinct).
+
+        A calendar row's service runs on the days of its weekdays within
+        its range; an ADDED exception adds a day, a REMOVED one takes it
+        away. The calendar rows in force on the days are read in two
+        statements, not one a day: those in force from the first day to
+        the last, each added to every day of its weekdays whole, then the
+        others, each placed on its days by bisection; the exceptions on the
+        days in one. So the days cost about the calendar's rows plus the
+        days, never the one times the other.
+        """
+        active: list[set[str]] = [set() for _ in days]
+        if not days:
+            return active
+        texts = [_gtfs_date(day) for day in days]
+        weekdays: list[tuple[list[int], list[str]]] = [([], []) for _ in range(7)]
+        for position, day in enumerate(days):
+            positions, on = weekdays[day.weekday()]
+            positions.append(position)
+            on.append(texts[position])
+        # Only the weekdays the days fall on are read.
+        present = [weekday for weekday in range(7) if weekdays[weekday][0]]
+        flags = ", ".join(_WEEKDAY_COLUMNS[weekday] for weekday in present)
+        running = " OR ".join(f"{_WEEKDAY_COLUMNS[weekday]} = 1" for weekday in present)
+        first, last = texts[0], texts[-1]
+        # Most rows are in force from the first day to the last: each added
+        # to every day of its weekdays whole.
+        rows = self._query(
+            f"SELECT service_id, {flags} FROM calendar WHERE ({running}) "
+            "AND start_date <= ? AND end_date >= ?",
+            (first, last),
         )
-        # Two passes -- all additions, then all removals -- so a service
-        # with BOTH exception types for the same date resolves the same way
-        # regardless of which row the source CSV happened to list first.
-        # GTFS doesn't define a tiebreak for this producer error, so
-        # "removed wins" is the conservative choice (never show a trip that
-        # might not run).
-        for service_id, exception_type in exceptions:
-            if exception_type == _EXCEPTION_SERVICE_ADDED:
-                active.add(service_id)
-        for service_id, exception_type in exceptions:
-            if exception_type == _EXCEPTION_SERVICE_REMOVED:
-                active.discard(service_id)
+        for at, weekday in enumerate(present, 1):
+            whole = [row[0] for row in rows if row[at] == 1]
+            for position in weekdays[weekday][0]:
+                active[position].update(whole)
+        # The others, each placed on its weekdays' days in its range: none
+        # when there is one day.
+        if len(days) > 1:
+            for service_id, start, end, *runs in self._query(
+                f"SELECT service_id, start_date, end_date, {flags} FROM calendar "
+                f"WHERE ({running}) AND start_date <= ? AND end_date >= ? "
+                "AND (start_date > ? OR end_date < ?)",
+                (last, first, first, last),
+            ):
+                for weekday, flag in zip(present, runs, strict=True):
+                    if flag == 1:
+                        positions, on = weekdays[weekday]
+                        for at in range(
+                            bisect.bisect_left(on, start), bisect.bisect_right(on, end)
+                        ):
+                            active[positions[at]].add(service_id)
+        return self._with_exceptions(active, texts)
+
+    def _with_exceptions(
+        self, active: list[set[str]], texts: list[str]
+    ) -> list[set[str]]:
+        """Return ``active`` (each day's calendar services) with its exceptions.
+
+        The days are ``texts`` (as GTFS writes them), their exceptions read
+        at once.
+        """
+        exceptions: dict[str, list[tuple[str, int]]] = {}
+        for raw, service_id, exception_type in self._select(
+            "SELECT date, service_id, exception_type FROM calendar_dates "
+            f"WHERE date IN {_IDS}",
+            [_Ids(tuple(texts))],
+        ):
+            exceptions.setdefault(raw, []).append((service_id, exception_type))
+        for position, text in enumerate(texts):
+            # Two passes -- all additions, then all removals -- so a service
+            # with BOTH exception types for the same date resolves the same
+            # way regardless of which row the source CSV happened to list
+            # first. GTFS doesn't define a tiebreak for this producer error,
+            # so "removed wins" is the conservative choice (never show a
+            # trip that might not run).
+            for service_id, exception_type in exceptions.get(text, ()):
+                if exception_type == _EXCEPTION_SERVICE_ADDED:
+                    active[position].add(service_id)
+            for service_id, exception_type in exceptions.get(text, ()):
+                if exception_type == _EXCEPTION_SERVICE_REMOVED:
+                    active[position].discard(service_id)
         return active
 
     def _first_service_date(self) -> date | None:
@@ -5815,8 +5875,7 @@ class StaticIndex:
         ]
         # Plus the few earlier days a long-reaching stop time can land from.
         days[:0] = sorted(self._long_reach_days(window_start, window_end, scan_start))
-        for service_date in days:
-            active = self.active_service_ids(service_date)
+        for service_date, active in zip(days, self._active_on(days), strict=True):
             if not active:
                 continue
             try:
