@@ -442,7 +442,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   query rebuilds only the runs that can show a call in the slices of its
   window it reads -- found from each trip's schedule and how far the
   entity's modifications can move it, read once, and the entity's dates
-  searched, never walked; each run is then rebuilt on its own day, so a
+  searched by bisection: of a trip's dates a slice reaches, past a few
+  only those its service runs on are read where they start, found from
+  its calendar by arithmetic and by seeking its exceptions -- or, once a
+  few seeks have passed over dates, by reading its exceptions on the
+  entity's dates in one statement; each run is then rebuilt on its own
+  day, so a
   repetition starting before its first stop's dwell ends, whose
   departure stands in for its arrival, is timed as itself -- and never
   reads the schedule a repeating trip's detour hides, so its work grows
