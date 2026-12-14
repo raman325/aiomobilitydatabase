@@ -4974,6 +4974,96 @@ def test_an_entity_s_weekends_read_each_weekday_service_s_exceptions_once() -> N
     assert ops < 1_500_000
 
 
+def _dated_trips_board(
+    count: int, stop_id: str, *, repeating: bool = False
+) -> tuple[int, int, int]:
+    """Steps, SQLite ops and rows of ``stop_id``'s board over ``count``
+    dates: a feed with no calendar gives each date its own service, and
+    each its own trip -- repeating every half hour from 08:00 to 09:00,
+    where ``repeating``; one entity sends every trip by POPUP, in S1's
+    place, on all the dates. The services' last dates, read once an index
+    for every message (the feed's size), are read before."""
+    first = date(2026, 1, 5)
+    days = [first + timedelta(days=day) for day in range(count)]
+    starts = ("00:00:00", "00:10:00") if repeating else ("08:00:00", "08:10:00")
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{day},P{day},Plain\n" for day in range(count)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{day},{starts[0]},{starts[0]},S0,1\nP{day},{starts[1]},{starts[1]},S1,2\n"
+            for day in range(count)
+        ),
+        calendar_dates="service_id,date,exception_type\n"
+        + "".join(f"S{day},{run:%Y%m%d},1\n" for day, run in enumerate(days)),
+        **(
+            {
+                "frequencies": "trip_id,start_time,end_time,headway_secs,exact_times\n"
+                + "".join(f"P{day},08:00:00,09:00:00,1800,1\n" for day in range(count))
+            }
+            if repeating
+            else {}
+        ),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", days)
+    named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+    del named[:]
+    named.extend(f"P{day}" for day in range(count))
+    start = datetime(2026, 1, 5, tzinfo=UTC)
+    found: list[int] = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery([stop_id], limit=None)],
+            start=start,
+            end=start + timedelta(days=count),
+        )
+        found.append(len(rows))
+
+    index = _build_index_from_files(files)
+    index._service_last_dates()
+    (_, taken), ops = sql_ops_taken(
+        index._conn,
+        lambda: steps_taken(lambda: _run(index, body, message), budget=10**8),
+        budget=10**9,
+    )
+    return taken, ops, found[0]
+
+
+def test_a_board_reads_each_named_trip_on_the_days_its_service_runs() -> None:
+    """A feed with no calendar gives each of 640 dates its own service,
+    and each its own trip; one entity sends every trip by POPUP on all
+    the dates. POPUP's board over them reads each trip on the one day it
+    runs: not every trip on every date the entity lists, dates squared.
+    """
+    taken, ops, rows = _dated_trips_board(640, "POPUP")
+    assert rows == 640
+    # About 2,670,000 steps and 368,000 SQLite ops; 5,050,000 steps when
+    # every trip was read on every day in the board's slices.
+    assert taken < 3_800_000
+    assert ops < 700_000
+
+
+def test_a_board_skips_each_repeating_trip_on_the_days_its_service_runs() -> None:
+    """As above, each trip repeating twice a day: S1's board leaves out
+    the runs the detour moves off S1 on the one day each trip runs, not
+    every trip on every date the entity lists. (Its SQLite ops are the
+    schedule's own read at S1, which grows as without the detour.)
+    """
+    taken, _ops, rows = _dated_trips_board(640, "S1", repeating=True)
+    assert rows == 0
+    # About 4,600,000 steps; 7,120,000 when every trip was skipped on
+    # every day in the board's slices.
+    assert taken < 5_800_000
+
+
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:
     """An entity sends every run of P on three days; later ones name P's
     run starting at 100 on the second day, and at 200 on the third. Each

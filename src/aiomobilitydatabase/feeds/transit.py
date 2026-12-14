@@ -3121,6 +3121,10 @@ _DAY_START_SPREAD = 16 * 3600
 # no run there (a day starts within _DAY_START_SPREAD of its midnight); any
 # between them does.
 _SPAN_EDGE = 3
+# Of a family's dates a slice reaches, as many as are each read where they
+# start; past that, those its trip's service runs on are found first (see
+# _Detours._running_days).
+_FEW_DAYS = 4
 _ONE_DAY_SECS = 86_400
 # Datetime's last whole second, in seconds from its first instant.
 _LAST_SECOND = date.max.toordinal() * _ONE_DAY_SECS - 1
@@ -3133,6 +3137,13 @@ def _date_near(when: datetime, seconds: int) -> date:
         return (when + timedelta(seconds=seconds)).date()
     except OverflowError:
         return date.max if seconds > 0 else date.min
+
+
+def _runs_at(
+    asks: Sequence[tuple[RunDayIndex, str, Sequence[tuple[int, int]]]],
+) -> list[list[int]]:
+    """Return where each service runs among its index's days at its places."""
+    return [running.runs(service, places) for running, service, places in asks]
 
 
 def _latest_start(template: FrequencyTemplate) -> int:
@@ -3273,29 +3284,30 @@ class _Family:
         rows = self.template.repetitions.rows
         return min(row.start for row in rows), _latest_start(self.template)
 
-    def days(
+    def places(
         self,
         lo: datetime,
         hi: datetime,
         offsets: Sequence[tuple[int, int]],
         left: _Left,
-    ) -> list[date]:
-        """Return its dates a run of which can place a time there.
+    ) -> list[tuple[int, int]]:
+        """Return where among its dates a run can place a time there, as ranges.
 
         Those whose runs can place one of ``offsets`` -- ``bound``, or
         ``static`` for the schedule -- within ``[lo, hi]`` (give or take
         where a day starts, see ``_DAY_START_SPREAD``), found by bisection,
         a range of offsets at a time; of those, only the places among its
         dates ``left`` holds (see :meth:`_Owners.left`), found by bisection
-        too -- never a date between two of them. Ascending.
+        too -- never a date between two of them. Ascending; which of them
+        its trip's service runs on, :meth:`_Detours._running_days` finds.
         """
-        reached = _joined(sorted(self.span(lo, hi, offset) for offset in offsets))
-        dates = self.claim.dates
-        found: list[date] = []
-        for start, stop in reached:
-            for low, high in left.pieces(start, stop):
-                found.extend(dates[low:high])
-        return found
+        return [
+            piece
+            for start, stop in _joined(
+                sorted(self.span(lo, hi, offset) for offset in offsets)
+            )
+            for piece in left.pieces(start, stop)
+        ]
 
     def span(
         self, lo: datetime, hi: datetime, offsets: tuple[int, int]
@@ -3759,17 +3771,24 @@ class _Detours:
         """Return the starts whose schedule a detour hides in ``[lo, hi]``.
 
         By trip and day, of the repeating trips' days whose scheduled times
-        can fall there: each detoured piece's (see :meth:`_pieces`), less
+        can fall there and whose service runs (see :meth:`_running_days`):
+        each detoured piece's (see :meth:`_pieces`), less
         the starts handled one by one. A scheduled read leaves these out
         by range (see :meth:`StaticIndex.upcoming_departures`), so the rows
         a detour hides cost nothing to not show, however many there are.
         """
-        reached = [
-            (family, family.days(lo, hi, [family.static], left))
+        wanted = [
+            (family, family.places(lo, hi, [family.static], left))
             for family in self.families
             if family.template is not None
             and family.claim.start_secs is None
             and (left := self._left(family))
+        ]
+        reached = [
+            (family, days)
+            for (family, _places), days in zip(
+                wanted, await self._running_days(wanted), strict=True
+            )
         ]
         day_starts = await self._day_starts(
             (family.source, day) for family, days in reached for day in days
@@ -3858,10 +3877,11 @@ class _Detours:
         With where its detour can place its times at the stops ``wants``
         asks about (see :meth:`_Family.bound`), and its dates a run of
         which can place one there -- found by bisection over its dates
-        from those, never every date its loose bound reaches. Those are
-        read only for a family its loose bound says can reach the slice at
-        all: a few of its days at either end of those it reaches read
-        where they start (see ``_SPAN_EDGE``), and any between meets it.
+        from those, never every date its loose bound reaches -- that its
+        trip's service runs on (see :meth:`_running_days`). Those are read
+        only for a family its loose bound says can reach the slice at all:
+        a few of its days at either end of those it reaches read where
+        they start (see ``_SPAN_EDGE``), and any between meets it.
         """
         stops = frozenset().union(*(_want_stops(want) for want in wants))
         near: list[tuple[_Family, list[date] | None]] = []
@@ -3875,7 +3895,8 @@ class _Detours:
         edge_starts = await self._day_starts(
             (family.source, day) for family, edge in near for day in edge or ()
         )
-        reached: list[tuple[_Family, tuple[tuple[int, int], ...], list[date]]] = []
+        bounds: list[tuple[_Family, tuple[tuple[int, int], ...]]] = []
+        wanted: list[tuple[_Family, list[tuple[int, int]]]] = []
         for family, edge in near:
             if edge is not None and not any(
                 (day_start := edge_starts.get((family.source, day))) is not None
@@ -3884,9 +3905,58 @@ class _Detours:
             ):
                 continue
             bound = family.bound(stops)
-            if days := family.days(lo, hi, bound, self._left(family)):
-                reached.append((family, bound, days))
-        return reached
+            if places := family.places(lo, hi, bound, self._left(family)):
+                bounds.append((family, bound))
+                wanted.append((family, places))
+        return [
+            (family, bound, days)
+            for (family, bound), days in zip(
+                bounds, await self._running_days(wanted), strict=True
+            )
+            if days
+        ]
+
+    async def _run_index(self, claim: _Claim) -> RunDayIndex:
+        """Return ``claim``'s dates indexed to find where services run, once."""
+        if (running := self._day_index.get(claim.order)) is None:
+            running = self._day_index[claim.order] = await self.read(
+                self.index.run_day_index, list(claim.dates)
+            )
+        return running
+
+    async def _running_days(
+        self, wanted: Sequence[tuple[_Family, Sequence[tuple[int, int]]]]
+    ) -> list[list[date]]:
+        """Return each family's dates at its places its trip's service runs on.
+
+        Up to ``_FEW_DAYS`` of a family's, all: each is read where it
+        starts anyway, which says whether it runs. Past that, those its
+        service runs on are found first among its entity's dates
+        (:class:`RunDayIndex`, all in one read), so a family's days cost
+        the days it runs, never each one its entity lists -- a service
+        per date, as feeds listing every trip's dates in calendar_dates
+        often have, running on one of them.
+        """
+        many = [
+            sum(high - low for low, high in places) > _FEW_DAYS
+            for _family, places in wanted
+        ]
+        asks = [
+            (
+                await self._run_index(family.claim),
+                family.reference.service_id,
+                places,
+            )
+            for (family, places), sought in zip(wanted, many, strict=True)
+            if sought
+        ]
+        runs = iter(await self.read(_runs_at, asks) if asks else ())
+        return [
+            [family.claim.dates[n] for n in next(runs)]
+            if sought
+            else [day for low, high in places for day in family.claim.dates[low:high]]
+            for (family, places), sought in zip(wanted, many, strict=True)
+        ]
 
     async def _showing(
         self,
@@ -4035,10 +4105,7 @@ class _Detours:
         else:
             return  # it names none of the trip's runs there
         claim, service = family.claim, family.reference.service_id
-        if (running := self._day_index.get(claim.order)) is None:
-            running = self._day_index[claim.order] = await self.read(
-                self.index.run_day_index, list(claim.dates)
-            )
+        running = await self._run_index(claim)
         assert at.step == 1
         n, stop = at.start, at.stop
         while n < stop:

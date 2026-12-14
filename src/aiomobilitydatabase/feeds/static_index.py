@@ -2400,6 +2400,20 @@ class RunDayIndex:
             at = position + 1
         return None
 
+    def runs(self, service_id: str, places: Sequence[tuple[int, int]]) -> list[int]:
+        """Return the days at ``places`` (ranges, ascending) the service runs on.
+
+        Each found by :meth:`first` from the one before: so the days it
+        runs on, and those it passes over finding them.
+        """
+        found: list[int] = []
+        for start, stop in places:
+            at = start
+            while (position := self.first(service_id, at, stop)) is not None:
+                found.append(position)
+                at = position + 1
+        return found
+
     def _first_read(
         self, service_id: str, rows: list[tuple[Any, ...]], start: int, end: int
     ) -> int | None:
