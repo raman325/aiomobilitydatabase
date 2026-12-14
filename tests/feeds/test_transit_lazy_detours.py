@@ -15,7 +15,7 @@ import bisect
 import dataclasses
 import random
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Sequence, Set
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence, Set
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -31,6 +31,7 @@ from aiomobilitydatabase.feeds.models import (
     TripQuery,
     UpcomingTrip,
 )
+from aiomobilitydatabase.feeds.rt import trip_modifications_from_message
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds._steps import steps_taken
@@ -4351,3 +4352,176 @@ def test_a_board_between_where_a_detour_places_times_reads_no_run() -> None:
     taken, rows = _replacements_apart(400, 400, 1, between)
     assert rows == []
     assert taken < 600_000
+
+
+def _named_again(
+    trips: int,
+    days: int,
+    entities: Sequence[tuple[str, int, int]],
+    *,
+    board: str = "POPUP",
+    start: Mapping[int, str] | None = None,
+) -> tuple[int, int]:
+    """Steps POPUP's board takes, and its rows: ``trips`` plain trips P0..,
+    S0 at 08:00 then S1 at 08:10, every day of 2026; then ``entities``,
+    each (its replacement stop for S1 -- or "" to delay S1 a minute
+    instead -- the first trips it names, its first days), in feed order;
+    those ``start`` holds name only the runs of that start. The board
+    reads every day any names. Up to 20 trips, its rows are
+    also those built up front.
+    """
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(trips)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(trips)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\nS,1,1,1,1,1,1,1,20260101,20261231\n",
+    )
+    first = date(2026, 1, 1)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for n, (replacement_stop, named, listed) in enumerate(entities):
+        selection = message.entity.add(id=f"mod{n}").trip_modifications
+        selection.selected_trips.add().trip_ids.extend(f"P{k}" for k in range(named))
+        selection.service_dates.extend(
+            f"{first + timedelta(days=day):%Y%m%d}" for day in range(listed)
+        )
+        if start is not None and n in start:
+            selection.start_times.append(start[n])
+        modification = selection.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        if replacement_stop:
+            modification.end_stop_selector.stop_sequence = 2
+            replacement = modification.replacement_stops.add()
+            replacement.stop_id = replacement_stop
+            replacement.travel_time_to_stop = 300 + n
+        else:
+            modification.propagated_modification_delay = 60
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    boards: list[list[tuple[object, ...]]] = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery([board], limit=None)],
+            start=start,
+            end=start + timedelta(days=days),
+        )
+        boards.append([_arrival(row) for row in rows])
+
+    async def up_front(handle: TransitFeedHandle) -> None:
+        _up_front(handle)
+        await body(handle)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**10)
+    if trips <= 20:
+        _run(_build_index_from_files(files), up_front, message)
+        lazy, built = boards
+        assert lazy == built
+    return taken, len(boards[0])
+
+
+@pytest.mark.parametrize("by_start", [False, True], ids=["every run", "by start"])
+def test_a_board_reads_no_day_a_later_entity_takes_every_run_on(
+    by_start: bool,
+) -> None:
+    """One entity sends 200 trips by POPUP on 200 days; a later one names
+    the same trips and days -- every run, or each trip's one run by its
+    start -- and delays them instead, taking every run: POPUP's board is
+    empty, found once for the trips the two share -- not by asking, for
+    each trip and day, which entity takes its run.
+    """
+    start = {1: "08:00:00"} if by_start else None
+    assert _named_again(10, 10, [("POPUP", 10, 10), ("", 10, 10)], start=start)[1] == 0
+    # About 283,000 steps (286,000 by start), linear in trips and days;
+    # 4,030,000 (5,230,000) when each trip's day asked which entity takes
+    # it: trips times days.
+    taken, rows = _named_again(
+        200, 200, [("POPUP", 200, 200), ("", 200, 200)], start=start
+    )
+    assert rows == 0
+    assert taken < 1_000_000
+
+
+@pytest.mark.parametrize(
+    ("named", "listed"), [(199, 200), (200, 199)], ids=["trips", "days"]
+)
+def test_a_board_reads_the_runs_a_later_entity_leaves_alone(
+    named: int, listed: int
+) -> None:
+    """As above, but the later entity names all but the last trip, or
+    lists all but the last day: POPUP's board shows the 200 runs left,
+    reading those alone -- not every trip on every day.
+    """
+    small = _named_again(10, 10, [("POPUP", 10, 10), ("", named - 190, listed - 190)])
+    assert small[1] == 10
+    # About 583,000 steps (721,000 by days), linear in trips and days;
+    # 4,290,000 (4,150,000) when each trip's day asked which entity takes
+    # it: trips times days.
+    taken, rows = _named_again(200, 200, [("POPUP", 200, 200), ("", named, listed)])
+    assert rows == 200
+    assert taken < 1_500_000
+
+
+def test_a_board_reads_each_trip_s_day_once_however_many_entities_name_it() -> None:
+    """40 entities each send the same 40 trips by POPUP, each by its own
+    time, on the same 40 days: each run takes the last, and POPUP's board
+    reads each trip's day once -- each earlier entity's days found taken
+    once for all its trips, not once per trip and day.
+    """
+    _named_again(10, 10, [("POPUP", 10, 10)] * 10)
+    # About 2,190,000 steps, linear in the message and rows; 6,990,000
+    # when each entity asked of each trip's day which takes it: entities
+    # times trips times days.
+    taken, rows = _named_again(40, 40, [("POPUP", 40, 40)] * 40)
+    assert rows == 1600
+    assert taken < 3_500_000
+
+
+def test_a_board_of_an_entity_published_again_and_again_costs_it_once() -> None:
+    """One entity sends 20 trips by POPUP on 40 days, published 20 times
+    over: POPUP's board reads its runs once, as if it were published once
+    -- every copy but the last found taken once for all its trips.
+    """
+    once, rows = _named_again(20, 40, [("POPUP", 20, 40)])
+    again, rows_again = _named_again(20, 40, [("POPUP", 20, 40)] * 20)
+    assert rows == rows_again == 800
+    # About 961,000 steps to 786,000 once; 2,130,000 when each copy asked
+    # of each trip's day which takes it.
+    assert again < 1.5 * once
+
+
+def test_a_board_finds_an_entity_s_days_taken_by_the_next_copy_alone() -> None:
+    """One entity sends a trip by POPUP on 100 days, published 200 times
+    over: each copy's days are found taken by the next copy alone, not
+    by every later one -- copies times days, not their square.
+    """
+    _named_again(1, 10, [("POPUP", 1, 10)] * 10)
+    # About 800,000 steps; 1,930,000 when each copy's day asked which
+    # copy takes it, and 11,100,000 when every later copy's days were read
+    # for each: copies squared times days.
+    taken, rows = _named_again(1, 100, [("POPUP", 1, 100)] * 200)
+    assert rows == 100
+    assert taken < 1_200_000
+
+
+def test_the_entities_assigning_a_trip_on_a_day_are_found_once_per_group() -> None:
+    """Two trips the same entities name share the entities assigning them
+    on a day, found once for both -- not once per trip, which many trips
+    named by many entities would make trips times days times entities.
+    """
+    message = _naming_many([("POPUP", date(2026, 6, 1), None)] * 3)
+    owners = transit_module._Owners(trip_modifications_from_message(message))
+    day = date(2026, 6, 2)
+    assert owners.day("P0", day) is owners.day("P1", day)
+    assert [claim.order for claim in owners.day("P0", day).later] == []
+    assert owners.day("P0", day).whole is owners.claims[2]

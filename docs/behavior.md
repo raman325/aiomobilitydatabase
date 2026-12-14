@@ -411,7 +411,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   takes the detour of the last entity selecting it, in feed order, as the
   later of two TripUpdates for a run wins: several entities' modifications
   are never combined. Board alerts are the exception: their scope counts
-  every entity naming a run (see below). An entity's trips and dates select its runs whatever
+  every entity naming a run (see below). A feed breaking that rule costs
+  about its size where later entities repeat, replace or override whole
+  sets of an earlier one's trips and days, but can, in adversarial
+  shapes, cost more than its size. An entity's trips and dates select its runs whatever
   its modifications, so one none of whose modifications applies (each
   naming no call of the trip, or dropped as read) still takes them, and
   leaves them on their schedule. A
