@@ -4773,9 +4773,9 @@ def _sets_apart(trips: int) -> list[tuple[str, int | range, int | range]]:
 def test_a_board_reads_an_entity_s_days_once_for_trips_no_two_name_alike() -> None:
     """As above, with 300 trips: no two trips are named by the same
     entities, so each run asks a set of entities of its own -- the second
-    and its trip's own -- of the first's days. POPUP's board reads the
-    first's days shared with the second once, for every set the second
-    is in, not once per set.
+    and its trip's own -- of the first's days. POPUP's board compares the
+    first's days with the second's -- sharing none -- once, for every set
+    the second is in, not once per set.
     """
     start = {1: _STARTS[:10], **{2 + k: [_STARTS[k]] for k in range(10)}}
     small = _named_again(10, 10, _sets_apart(10), start=start, apart=1)
@@ -4788,6 +4788,71 @@ def test_a_board_reads_an_entity_s_days_once_for_trips_no_two_name_alike() -> No
     # the message read); 1,049,000 when each set indexed its entities'
     # days, and 2,373,000 when each run read them: trips times days.
     assert taken < 1.6 * alone
+
+
+def test_a_board_reads_what_one_set_of_entities_takes_once_for_every_group() -> None:
+    """One entity sends 400 trips, each a second after the one before, by
+    POPUP on 720 days, and a later one every other day; then one more per
+    trip, sending its run by start on a day after those: no two trips
+    are named by the same entities, but each group's entities naming
+    every run are the same two. What the second takes from the first is
+    read once, as one set's, for every group: POPUP's board costs about
+    as without the second.
+    """
+    days = 720
+    entities: list[tuple[str, int | range, int | range]] = [
+        ("POPUP", 400, days),
+        ("S2", 400, range(1, days, 2)),
+        *(("S3", range(k, k + 1), range(days + k, days + k + 1)) for k in range(400)),
+    ]
+    start = {2 + k: _STARTS[k] for k in range(400)}
+    without, rows_without = _named_again(
+        400,
+        1,
+        [entities[0], *entities[2:]],
+        start={k - 1: v for k, v in start.items()},
+        apart=1,
+    )
+    taken, rows = _named_again(400, 1, entities, start=start, apart=1)
+    assert rows == rows_without == 400
+    # About 1,025,000 steps to 935,000 without the second; 1,613,000
+    # when each group made a set of its own, read again, and 2,755,000
+    # when each run read what the set takes: groups times days.
+    assert taken < 1.3 * without
+
+
+def test_a_board_reads_what_one_set_takes_once_for_every_set_beside_it() -> None:
+    """One entity sends 400 trips, each a second after the one before, by
+    POPUP on 720 days, and a later one every other day; nine more each
+    send by start, on the third day, the runs of the trips with a bit of
+    their number set: each trip's run on the first day is asked of the two
+    and a set of the nine of its own. What the second takes from the
+    first is read once for every set beside it, and the two lists are
+    joined only once walking them costs as much: POPUP's board, of the
+    first day, costs about as without the second.
+    """
+    days = 720
+    entities: list[tuple[str, int | range, int | range]] = [
+        ("POPUP", 400, days),
+        ("S2", 400, range(1, days, 2)),
+        *(("S3", 400, range(2, 3)) for _ in range(9)),
+    ]
+    start = {
+        2 + bit: [_STARTS[k] for k in range(400) if k >> bit & 1] for bit in range(9)
+    }
+    without, rows_without = _named_again(
+        400,
+        1,
+        [entities[0], *entities[2:]],
+        start={k - 1: v for k, v in start.items()},
+        apart=1,
+    )
+    taken, rows = _named_again(400, 1, entities, start=start, apart=1)
+    assert rows == rows_without == 400
+    # About 1,421,000 steps to 1,326,000 without the second; 3,151,000
+    # when each run read again what the second takes, and 1,991,000 when
+    # each set beside it joined the two's lists: sets times days.
+    assert taken < 1.25 * without
 
 
 def _own_services(
