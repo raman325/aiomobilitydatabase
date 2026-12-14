@@ -2215,15 +2215,21 @@ class RunDayIndex:
     :meth:`StaticIndex.run_days` reads it: one whose start can be dated,
     on which :meth:`StaticIndex.active_service_ids` holds the service --
     its calendar row's weekday within its range, or an ADDED exception, a
-    REMOVED one winning. Found by arithmetic, never by walking the days:
-    for each weekday the service's row runs on, a bisection to the first
-    such day in its range from a position on, and the first ADDED day
-    after it; each day passed over is one an exception removes or whose
-    start can't be dated -- so however many days the service never runs
-    on, a search costs O(log days) plus those. A service's calendar row
-    and its exceptions on the days are read the first time it is asked
-    about, by its id (see :meth:`_exception_rows`): never another
-    service's.
+    REMOVED one winning. Found from where asked, never reading the days
+    or the service's exceptions past the first it runs on: its calendar
+    days by arithmetic -- for each weekday its row runs on, a bisection
+    to the first such day in range -- and its exceptions on the days by
+    leapfrogging, each seek on (service_id, date) to the next exception
+    from a day on, each bisection to the next day from an exception on
+    (see :meth:`_next_exception`). Each day a search passes over is one
+    an exception removes, one only ADDED on whose start can't be dated,
+    or one of the calendar's whose start can't be dated; each seek
+    meeting no day steps past a day the service has no exception on and
+    an exception date that is none of the days. So a search costs
+    O(log days) for each of those, and nothing for the days after the
+    one found: a service with an exception on every day finds it at
+    once. A service's calendar row is read the first time it is asked
+    about, by its id: never another service's.
     """
 
     index: StaticIndex
@@ -2232,77 +2238,26 @@ class RunDayIndex:
     weekdays: list[tuple[list[int], list[str]]]
     undated: frozenset[int]  # the days whose start can't be dated
     calendars: dict[str, list[tuple[Any, ...]]] = dataclass_field(default_factory=dict)
-    # Each service's ADDED days, ascending, and its REMOVED ones, as read.
-    exceptions: dict[str, tuple[list[int], set[int]]] = dataclass_field(
-        default_factory=dict
-    )
 
-    def _read(self, service_id: str) -> tuple[list[int], set[int]]:
-        """Return the service's ADDED and REMOVED days among the days."""
-        if service_id not in self.exceptions:
-            kinds: dict[int, set[int]] = {}
-            for raw, kind in self._exception_rows(service_id):
-                position = bisect.bisect_left(self.texts, raw)
-                if position < len(self.texts) and self.texts[position] == raw:
-                    kinds.setdefault(position, set()).add(kind)
-            added = sorted(
-                position
-                for position, found in kinds.items()
-                if _EXCEPTION_SERVICE_ADDED in found
-                and _EXCEPTION_SERVICE_REMOVED not in found
-            )
-            removed = {
-                position
-                for position, found in kinds.items()
-                if _EXCEPTION_SERVICE_REMOVED in found
-            }
-            self.exceptions[service_id] = (added, removed)
+    def _calendar(self, service_id: str) -> list[tuple[Any, ...]]:
+        """Return the service's calendar rows, read once."""
+        if service_id not in self.calendars:
             self.calendars[service_id] = self.index._query(
                 "SELECT monday, tuesday, wednesday, thursday, friday, saturday, "
                 "sunday, start_date, end_date FROM calendar WHERE service_id = ?",
                 (service_id,),
             )
-        return self.exceptions[service_id]
+        return self.calendars[service_id]
 
-    def _exception_rows(self, service_id: str) -> list[tuple[Any, ...]]:
-        """Return the service's exceptions on the days, maybe with others.
-
-        Its rows between the first day and the last, read on (service_id,
-        date) while they are no more than the days; past that, each day
-        looked up on it instead. So a service costs at most about twice
-        the fewer of its rows there and the days, never one for the
-        other: neither every exception between two days years apart, nor
-        a lookup per day for a service with none.
-        """
-        if not self.texts:
-            return []
-        rows = self.index._query(
-            "SELECT date, exception_type FROM calendar_dates "
-            "WHERE service_id = ? AND date BETWEEN ? AND ? LIMIT ?",
-            (service_id, self.texts[0], self.texts[-1], len(self.texts) + 1),
-        )
-        if len(rows) <= len(self.texts):
-            return rows
-        return self.index._select(
-            "SELECT date, exception_type FROM calendar_dates "
-            f"WHERE service_id = ? AND date IN {_IDS}",
-            (service_id, _Ids(tuple(self.texts))),
-        )
-
-    def first(
-        self, service_id: str, start: int = 0, stop: int | None = None
+    def _next_calendar_day(
+        self, rows: list[tuple[Any, ...]], start: int, end: int
     ) -> int | None:
-        """Return the position of the first day in ``[start, stop)`` it runs on.
+        """Return the first day in ``[start, end)`` a calendar row runs on.
 
-        None if none (``stop`` None: to the last day).
+        Its weekday, in its range, and its start dated; exceptions aside.
         """
-        added, removed = self._read(service_id)
-        end = len(self.texts) if stop is None else min(stop, len(self.texts))
-        n = bisect.bisect_left(added, start)
-        while n < len(added) and added[n] < end and added[n] in self.undated:
-            n += 1
-        best = added[n] if n < len(added) and added[n] < end else None
-        for row in self.calendars[service_id]:
+        best: int | None = None
+        for row in rows:
             first, last = row[7], row[8]
             if first is None or last is None:
                 continue
@@ -2318,11 +2273,63 @@ class RunDayIndex:
                     and dates[n] <= last
                     and positions[n] < (end if best is None else best)
                 ):
-                    if positions[n] not in removed and positions[n] not in self.undated:
+                    if positions[n] not in self.undated:
                         best = positions[n]
                         break
                     n += 1
         return best
+
+    def _next_exception(
+        self, service_id: str, start: int, end: int
+    ) -> tuple[int, set[int]] | None:
+        """Return the first day in ``[start, end)`` the service has exceptions on.
+
+        Its position and their kinds; None if none. Leapfrogged: a seek on
+        (service_id, date) to the service's first exception date from a
+        day on, then a bisection to the first day from that date on, until
+        the two meet -- so never an exception or a day between two met.
+        """
+        at = start
+        while at < end:
+            rows = self.index._query(
+                "SELECT date, exception_type FROM calendar_dates "
+                "WHERE service_id = ? AND date = (SELECT date FROM calendar_dates "
+                "WHERE service_id = ? AND date >= ? ORDER BY date LIMIT 1)",
+                (service_id, service_id, self.texts[at]),
+            )
+            if not rows:
+                return None
+            raw = rows[0][0]
+            at = bisect.bisect_left(self.texts, raw, at, end)
+            if at < end and self.texts[at] == raw:
+                return at, {kind for _, kind in rows}
+        return None
+
+    def first(
+        self, service_id: str, start: int = 0, stop: int | None = None
+    ) -> int | None:
+        """Return the position of the first day in ``[start, stop)`` it runs on.
+
+        None if none (``stop`` None: to the last day).
+        """
+        rows = self._calendar(service_id)
+        end = len(self.texts) if stop is None else min(stop, len(self.texts))
+        at = start
+        while at < end:
+            running = self._next_calendar_day(rows, at, end)
+            found = self._next_exception(
+                service_id, at, end if running is None else running + 1
+            )
+            if found is None:
+                return running
+            position, kinds = found
+            if _EXCEPTION_SERVICE_REMOVED not in kinds and (
+                position == running
+                or (_EXCEPTION_SERVICE_ADDED in kinds and position not in self.undated)
+            ):
+                return position
+            at = position + 1
+        return None
 
 
 class StaticIndex:

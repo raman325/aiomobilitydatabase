@@ -4014,10 +4014,14 @@ class _Detours:
         entity names it too (see :meth:`every_run`). Whether the entity
         names a run there at all is asked once, of any day; its dates are
         indexed once (:class:`RunDayIndex`) for every trip it names, and
-        each service finds where it runs among them by arithmetic, each
-        search resumed after the last day found: so the work is the
-        entity's trips and the days it lists, never their product, plus
-        the runs passed over on each day yielded, which realtime removes.
+        each service finds where it runs among them from where asked --
+        its calendar by arithmetic, its exceptions by seeks -- each search
+        resumed after the last day found, never reading past it: so the
+        work is the entity's trips and the days yielded, not their
+        product, plus the days and runs passed over -- the days a
+        service's exceptions remove, or step past (see
+        :class:`RunDayIndex`), and on each day yielded the runs realtime
+        removes.
         """
         since, upto = (None, None) if starts is None else starts
         for _start in self._runs_named(family, since=since, upto=upto):

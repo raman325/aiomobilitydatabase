@@ -4790,11 +4790,31 @@ def test_a_board_reads_an_entity_s_days_once_for_trips_no_two_name_alike() -> No
     assert taken < 1.6 * alone
 
 
-def _own_services(trips: int, days: int) -> tuple[int, int]:
+def _own_services(
+    trips: int, days: int, *, added: range | None = None
+) -> tuple[int, int]:
     """Steps and SQLite ops POPUP's alert scope takes: ``trips`` trips,
-    each of its own service running daily by calendar; one entity sending
-    every one by POPUP on ``days`` days."""
+    each of its own service running daily by calendar -- or with none,
+    ADDED on the ``added`` days instead; one entity sending every one by
+    POPUP on ``days`` days. The services' last dates, read once an index
+    for every message (the feed's size), are read before."""
     first = date(2026, 1, 1)
+    running = (
+        {
+            "calendar_dates": "service_id,date,exception_type\n"
+            + "".join(
+                f"S{k},{first + timedelta(days=day):%Y%m%d},1\n"
+                for k in range(trips)
+                for day in added
+            )
+        }
+        if added is not None
+        else {
+            "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(f"S{k},1,1,1,1,1,1,1,20200101,20991231\n" for k in range(trips))
+        }
+    )
     files = _feed(
         stops=_STOPS,
         trips="route_id,service_id,trip_id,trip_headsign\n"
@@ -4804,9 +4824,7 @@ def _own_services(trips: int, days: int) -> tuple[int, int]:
             f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
             for k in range(trips)
         ),
-        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
-        "sunday,start_date,end_date\n"
-        + "".join(f"S{k},1,1,1,1,1,1,1,20200101,20991231\n" for k in range(trips)),
+        **running,
     )
     message = gtfs_realtime_pb2.FeedMessage()
     message.header.gtfs_realtime_version = "2.0"
@@ -4824,6 +4842,7 @@ def _own_services(trips: int, days: int) -> tuple[int, int]:
         assert any(entry[-1] == "POPUP" for entry in scope.entries)
 
     index = _build_index_from_files(files)
+    index._service_last_dates()
     (_, taken), ops = sql_ops_taken(
         index._conn,
         lambda: steps_taken(lambda: _run(index, body, message), budget=10**8),
@@ -4839,10 +4858,35 @@ def test_an_entity_s_days_read_each_service_s_exceptions_from_the_fewer_rows() -
     times days inside SQLite, which the library's steps don't see.
     """
     taken, ops = _own_services(400, 400)
-    # About 453,000 steps and 83,000 SQLite ops; 566,000 ops when every
+    # About 439,000 steps and 83,000 SQLite ops; 566,000 ops when every
     # day was looked up for every service.
     assert taken < 1_000_000
     assert ops < 170_000
+
+
+def test_an_entity_s_days_find_where_each_listed_service_runs_from_its_first() -> None:
+    """One entity sends 200 trips, each of its own service with no
+    calendar but an ADDED exception on every day, on 400 days: each
+    service's first day running is found from its first exception, never
+    reading the others: not services times days, inside SQLite or out.
+    """
+    taken, ops = _own_services(200, 400, added=range(400))
+    # About 208,000 steps and 41,000 SQLite ops; 1,407,000 and 598,000
+    # when each service's exceptions on the days were read whole.
+    assert taken < 420_000
+    assert ops < 85_000
+
+
+def test_an_entity_s_days_find_each_service_s_one_exception_by_seeking_it() -> None:
+    """As above, each service ADDED on the last of the 400 days alone:
+    each finds it by one seek of its exceptions from the first day, not
+    a seek from each day on the way.
+    """
+    taken, ops = _own_services(200, 400, added=range(399, 400))
+    # About 208,000 steps and 41,000 SQLite ops; 2,914,000 and 2,747,000
+    # when each day on the way was sought from.
+    assert taken < 420_000
+    assert ops < 85_000
 
 
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:
