@@ -414,7 +414,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   every entity naming a run (see below). A feed breaking that rule costs
   about its size where later entities repeat, replace or override whole
   sets of an earlier one's trips and days, but can, in adversarial
-  shapes, cost more than its size. An entity's trips and dates select its runs whatever
+  shapes, cost more than its size. Likewise, many entities each naming
+  a different subset of the same trips' start times -- on days those
+  trips run or not -- can cost more than its size: what each such set of
+  entities takes from an earlier one is read once per set, not shared
+  between sets. An entity's trips and dates select its runs whatever
   its modifications, so one none of whose modifications applies (each
   naming no call of the trip, or dropped as read) still takes them, and
   leaves them on their schedule. A

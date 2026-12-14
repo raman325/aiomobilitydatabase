@@ -2046,9 +2046,14 @@ class _Owners:
     set of entities -- one :class:`_Takers`, shared by every group, trip
     and run the same entities serve -- and is sized by those entities'
     dates: never by trips, runs or days of anything else, nor their
-    product. A run's own answer is only which sets those are. Where a
-    feed assigns runs to several entities in shapes no set shares --
-    against the spec -- that can cost more than the message's size.
+    product. A run's own answer is only which sets those are. That bounds
+    each answer, not their total: an entity has one for each set of
+    entities meeting it, and each set reads what it takes afresh (see
+    :meth:`_taken`), sharing only the pairs' dates. So where many sets
+    meet one entity -- a feed assigning runs to several entities against
+    the spec, or many entities each naming a different subset of the
+    same trips' start times -- the whole can cost more than the
+    message's size.
     """
 
     def __init__(self, entities: Sequence[TripModifications]) -> None:

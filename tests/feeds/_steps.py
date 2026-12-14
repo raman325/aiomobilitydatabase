@@ -82,10 +82,13 @@ def sql_ops_taken[T](
 ) -> tuple[T, int]:
     """Return ``call()`` and the SQLite VM ops it ran on ``connection``.
 
-    Counted a hundred at a time by a progress handler, so to within a
-    hundred, in every thread the connection serves. Past ``budget``, the
-    count fails once the call returns: an interrupted query would raise
-    in the library, and its rows were read by then anyway.
+    Counted a hundred at a time by a progress handler, in every thread
+    the connection serves -- which SQLite calls every hundred ops of each
+    prepared statement (over its runs while sqlite3 keeps it cached), not
+    of them all: so each statement's ops, short by under a hundred. Enough
+    for a budget; not an exact count. Past ``budget``, the count fails
+    once the call returns: an interrupted query would raise in the
+    library, and its rows were read by then anyway.
     """
     every = 100
     ticks = itertools.count(1)
