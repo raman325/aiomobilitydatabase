@@ -1860,12 +1860,10 @@ def _ranges(places: Sequence[int]) -> list[tuple[int, int]]:
     return found
 
 
-def _joined(
-    one: Sequence[tuple[int, int]], other: Sequence[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    """Return the union of two lists of ranges, ascending and apart."""
+def _joined(*lists: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the union of lists of ranges, each ascending, ascending and apart."""
     found: list[tuple[int, int]] = []
-    for start, stop in heapq.merge(one, other):
+    for start, stop in heapq.merge(*lists):
         if found and start <= found[-1][1]:
             if stop > found[-1][1]:
                 found[-1] = (found[-1][0], stop)
@@ -1874,29 +1872,134 @@ def _joined(
     return found
 
 
-def _without(
-    ranges: Sequence[tuple[int, int]], places: Sequence[int]
-) -> tuple[tuple[int, int], ...]:
-    """Return ``ranges`` (apart, ascending) less ``places`` (ascending)."""
-    found: list[tuple[int, int]] = []
-    rest = iter(places)
-    place = next(rest, None)
-    for low, stop in ranges:
-        start = low
-        while place is not None and place < stop:
-            if place >= start:
-                if place > start:
-                    found.append((start, place))
-                start = place + 1
-            place = next(rest, None)
-        if start < stop:
-            found.append((start, stop))
-    return tuple(found)
-
-
 def _range_stop(found: tuple[int, int]) -> int:
     """Return where a range ``[start, stop)`` stops."""
     return found[1]
+
+
+def _overlapping(
+    ranges: Sequence[tuple[int, int]], start: int, stop: int
+) -> Iterator[tuple[int, int]]:
+    """Yield those of ``ranges`` (apart, ascending) meeting ``[start, stop)``.
+
+    Found by bisection: never a range before them.
+    """
+    n = bisect.bisect_right(ranges, start, key=_range_stop)
+    while n < len(ranges) and ranges[n][0] < stop:
+        yield ranges[n]
+        n += 1
+
+
+def _places_of(claim: _Claim, days: Iterable[date]) -> tuple[tuple[int, int], ...]:
+    """Return where among ``claim``'s dates ``days`` (ascending) fall, as ranges."""
+    return tuple(
+        _ranges(
+            [bisect.bisect_left(claim.dates, day) for day in days if day in claim.days]
+        )
+    )
+
+
+@dataclass(eq=False)
+class _Left:
+    """Where among an entity's dates later entities leave it a trip's runs.
+
+    Places ``[0, size)`` of its dates, less each of ``taken`` -- lists of
+    ranges ``[start, stop)``, ascending and apart, each shared by every
+    trip and run the same entities take from it (see :class:`_Owners`).
+    Never subtracted up front: :meth:`pieces` skips them as it goes, by
+    bisection, so a run costs the places it reads, not those taken.
+    """
+
+    size: int
+    taken: tuple[tuple[tuple[int, int], ...], ...]
+    known: bool | None = None  # whether any place is left, once read
+
+    def pieces(self, start: int, stop: int) -> Iterator[tuple[int, int]]:
+        """Yield the places left in ``[start, stop)`` (within ``size``), as ranges."""
+        at = start
+        for low, high in heapq.merge(
+            *(_overlapping(taken, start, stop) for taken in self.taken)
+        ):
+            if low > at:
+                yield at, low
+            at = max(at, high)
+        if at < stop:
+            yield at, stop
+
+    def __iter__(self) -> Iterator[tuple[int, int]]:
+        return self.pieces(0, self.size)
+
+    def __bool__(self) -> bool:
+        """Whether any place is left; read once."""
+        if self.known is None:
+            self.known = next(iter(self), None) is not None
+        return self.known
+
+
+@dataclass(eq=False)
+class _Takers:
+    """Entities that may take an earlier one's runs, as one set.
+
+    Those of a group naming every run (no start_times), or those of a
+    group naming one run by start (see :meth:`_Owners.left`): ``members``,
+    in feed order. One object per set of entities, whatever groups, trips
+    or runs it serves. ``size`` counts their dates.
+
+    What it takes from an earlier entity -- the places among that one's
+    dates a later member lists -- is read once per entity (``taken``):
+    from each later member's dates shared with it (read once a pair of
+    entities, from the fewer of their dates, and kept for every set
+    either is in, see :meth:`_Owners._shared_dates`), until that work for
+    the set (``spent``) has cost as much as indexing every member's dates
+    by day. Then the index is built (``latest``: each day's last member),
+    and every entity after reads it, from the fewer of its own dates and
+    those indexed. So the entities a set serves cost at most about twice
+    the cheaper of the two, however many trips and runs share it; and a
+    set sharing members with another reads none of their pairs again.
+    """
+
+    members: tuple[_Claim, ...]
+    orders: tuple[int, ...]
+    size: int
+    spent: int = 0
+    latest: dict[date, int] | None = None
+    taken: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
+class _Listers:
+    """A group's entities listing start times, to find those naming a run.
+
+    Each run's (:meth:`named`) asks them each, a search of its starts
+    (:meth:`_Claim.names`), until those questions have cost as much as
+    indexing every start of theirs once, which is then done; every run
+    after searches that index. The same bound as :class:`_DayClaims`.
+    """
+
+    members: tuple[_Claim, ...]
+    size: int  # the starts they list, counted with repeats
+    asked: int = 0
+    starts: list[tuple[int, int]] | None = None  # (start, entity's order)
+
+    def named(self, slot: tuple[int, int]) -> tuple[int, ...]:
+        """Return the places in the feed of those naming the run ``slot`` names."""
+        if self.starts is None:
+            self.asked += len(self.members)
+            found = tuple(claim.order for claim in self.members if claim.names(slot))
+            if self.asked >= self.size:
+                self.starts = sorted(
+                    (start, claim.order)
+                    for claim in self.members
+                    for start in claim.start_secs or ()
+                )
+            return found
+        lo, hi = slot
+        n = bisect.bisect_left(self.starts, (lo,))
+        named: set[int] = set()
+        while n < len(self.starts) and self.starts[n][0] < hi:
+            named.add(self.starts[n][1])
+            n += 1
+        return tuple(sorted(named))
 
 
 class _Owners:
@@ -1917,10 +2020,16 @@ class _Owners:
     listing the day, whichever are fewer -- never from an index by trip
     and day, which one entity naming many trips on many days would make
     the product of the two -- and its runs ask them as
-    :class:`_DayClaims` says. Which of an entity's days its group's later
-    entities leave it runs on is found once per entity and group
-    (:meth:`left`), so a query never walks the days they take. Where a
-    feed assigns runs to several entities in shapes no group shares --
+    :class:`_DayClaims` says. Which of an entity's days later entities
+    leave it a run on is read from the sets of entities taking it
+    (:meth:`left`, :class:`_Takers`).
+
+    Every answer about an entity's days is kept under that entity and a
+    set of entities -- one :class:`_Takers`, shared by every group, trip
+    and run the same entities serve -- and is sized by those entities'
+    dates: never by trips, runs or days of anything else, nor their
+    product. A run's own answer is only which sets those are. Where a
+    feed assigns runs to several entities in shapes no set shares --
     against the spec -- that can cost more than the message's size.
     """
 
@@ -1936,96 +2045,150 @@ class _Owners:
             for day in claim.dates:
                 self.by_date.setdefault(day, []).append(claim)
         # Each trip's entities, in feed order, one tuple for every trip the
-        # same ones name; and those of each listing start times.
+        # same ones name; those of each naming every run, as one set; and
+        # those listing start times.
         self.group_of: dict[str, int] = {}
         self.groups: list[tuple[_Claim, ...]] = []
-        self._listers: list[tuple[_Claim, ...]] = []
+        self._whole: list[_Takers | None] = []
+        self._listers: list[_Listers | None] = []
+        self._sets: dict[tuple[int, ...], _Takers] = {}
         numbered: dict[tuple[int, ...], int] = {}
         for trip_id, claims in self.by_trip.items():
             n = numbered.setdefault(tuple(c.order for c in claims), len(self.groups))
             if n == len(self.groups):
                 self.groups.append(tuple(claims))
+                self._whole.append(
+                    self._set(tuple(c.order for c in claims if c.start_secs is None))
+                )
+                listers = tuple(c for c in claims if c.start_secs is not None)
                 self._listers.append(
-                    tuple(claim for claim in claims if claim.start_secs is not None)
+                    _Listers(listers, sum(len(c.start_secs or ()) for c in listers))
+                    if listers
+                    else None
                 )
             self.group_of[trip_id] = n
         self._days: dict[tuple[int, date], _DayClaims] = {}
-        self._latest: dict[tuple[int, tuple[int, int] | None], dict[date, int]] = {}
-        self._left: dict[tuple[object, ...], tuple[tuple[int, int], ...]] = {}
+        self._named: dict[tuple[int, tuple[int, int]], _Takers | None] = {}
+        self._shared: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}
+        self._left: dict[tuple[int, _Takers | None, _Takers | None], _Left] = {}
 
-    def left(
-        self, claim: _Claim, trip_id: str, slot: tuple[int, int] | None
-    ) -> tuple[tuple[int, int], ...]:
+    def _set(self, orders: tuple[int, ...]) -> _Takers | None:
+        """Return the one set of the entities at ``orders`` (ascending), if any."""
+        if not orders:
+            return None
+        if (found := self._sets.get(orders)) is None:
+            members = tuple(self.claims[order] for order in orders)
+            found = self._sets[orders] = _Takers(
+                members, orders, sum(len(claim.dates) for claim in members)
+            )
+        return found
+
+    def left(self, claim: _Claim, trip_id: str, slot: tuple[int, int] | None) -> _Left:
         """Return where among ``claim``'s dates later entities leave it runs.
 
-        Of ``trip_id``, as ranges ``[start, stop)`` of places in its dates,
-        ascending and apart: every date but those a later entity naming
-        the trip lists and takes every run of it on -- one naming every run
+        Of ``trip_id``: every date but those a later entity naming the
+        trip lists and takes every run of it on -- one naming every run
         (no start_times), or, for a plain trip whose run ``slot`` names
         (None for a repeating trip), one naming that run. On the dates left
         a later entity listing start times may still take some runs, which
         each run asks (see :class:`_DayClaims`).
 
-        Read from the day side, never by walking rivals: each date's latest
-        entity of the group naming every run is indexed once a group
-        (:meth:`_latest_on`), so an entity's dates cost it once a group
-        however many others name the same trips. Where one of the group
-        lists start times, those naming ``slot`` are indexed once a group
-        and slot, and take from that only the dates they list later -- read
-        from the fewer of those and the entity's own.
+        The two kinds of takers are each one set (:class:`_Takers`): the
+        group's entities naming every run, and those of its listing start
+        times that name ``slot`` (:class:`_Listers`, once a group and
+        slot). What each takes from ``claim`` is read once per set, and the
+        answer is kept per entity and the two sets: every trip and run the
+        same entities take share it, never re-reading ``claim``'s dates.
         """
         n = self.group_of[trip_id]
-        key: tuple[object, ...] = (claim.order, n)
+        whole = self._whole[n]
+        named = None
+        if slot is not None and (listers := self._listers[n]) is not None:
+            if (n, slot) in self._named:
+                named = self._named[n, slot]
+            else:
+                named = self._named[n, slot] = self._set(listers.named(slot))
+        key = (claim.order, whole, named)
         if (found := self._left.get(key)) is None:
-            latest = self._latest_on(n, None)
-            found = self._left[key] = tuple(
-                _ranges(
-                    [
-                        place
-                        for place, day in enumerate(claim.dates)
-                        if latest.get(day, -1) <= claim.order
-                    ]
-                )
+            found = self._left[key] = _Left(
+                len(claim.dates),
+                tuple(
+                    taken
+                    for takers in (whole, named)
+                    if takers is not None and (taken := self._taken(takers, claim))
+                ),
             )
-        if slot is None or not self._listers[n]:
+        return found
+
+    def _taken(self, takers: _Takers, claim: _Claim) -> tuple[tuple[int, int], ...]:
+        """Return where among ``claim``'s dates a later one of ``takers`` lists one.
+
+        As ranges, ascending and apart: once per entity and set (see
+        :class:`_Takers`).
+        """
+        if (found := takers.taken.get(claim.order)) is not None:
             return found
-        key = (claim.order, n, slot)
-        if (by_slot := self._left.get(key)) is None:
-            latest = self._latest_on(n, slot)
+        later = takers.members[bisect.bisect_right(takers.orders, claim.order) :]
+        if not later:
+            found = ()
+        elif takers.latest is not None:
+            latest = takers.latest
             if len(latest) < len(claim.dates):
-                places = sorted(
-                    bisect.bisect_left(claim.dates, day)
-                    for day, order in latest.items()
-                    if order > claim.order and day in claim.days
+                found = _places_of(
+                    claim,
+                    sorted(day for day, order in latest.items() if order > claim.order),
                 )
             else:
-                places = [
-                    place
-                    for place, day in enumerate(claim.dates)
-                    if latest.get(day, -1) > claim.order
-                ]
-            by_slot = self._left[key] = _without(found, places)
-        return by_slot
-
-    def _latest_on(self, n: int, slot: tuple[int, int] | None) -> dict[date, int]:
-        """Return each date's latest entity of group ``n`` taking every run.
-
-        With ``slot`` None, of those naming every run (no start_times);
-        else of those listing start times that name the run ``slot``
-        names. Each date one of them lists maps to the last one's place in
-        the feed. Built once a group and slot, from those entities' dates.
-        """
-        if (found := self._latest.get((n, slot))) is None:
-            found = self._latest[n, slot] = {
-                day: rival.order
-                for rival in (
-                    self.groups[n]
-                    if slot is None
-                    else (rival for rival in self._listers[n] if rival.names(slot))
+                found = tuple(
+                    _ranges(
+                        [
+                            place
+                            for place, day in enumerate(claim.dates)
+                            if latest.get(day, -1) > claim.order
+                        ]
+                    )
                 )
-                if slot is not None or rival.start_secs is None
-                for day in rival.dates
-            }
+        else:
+            # Each pair not read before costs the fewer of the two's dates:
+            # read once, for every set either is in.
+            takers.spent += len(later) + sum(
+                min(len(claim.dates), len(rival.dates))
+                for rival in later
+                if (claim.order, rival.order) not in self._shared
+            )
+            lists = [self._shared_dates(claim, rival) for rival in later]
+            found = tuple(_joined(*lists))
+            takers.spent += sum(len(shared) for shared in lists)
+            if takers.spent >= takers.size:
+                takers.latest = {
+                    day: member.order
+                    for member in takers.members
+                    for day in member.dates
+                }
+        takers.taken[claim.order] = found
+        return found
+
+    def _shared_dates(
+        self, claim: _Claim, rival: _Claim
+    ) -> tuple[tuple[int, int], ...]:
+        """Return where among ``claim``'s dates ``rival`` lists one, as ranges.
+
+        Read once a pair, from the fewer of their dates.
+        """
+        if (found := self._shared.get((claim.order, rival.order))) is None:
+            found = self._shared[claim.order, rival.order] = (
+                _places_of(claim, rival.dates)
+                if len(rival.dates) < len(claim.dates)
+                else tuple(
+                    _ranges(
+                        [
+                            place
+                            for place, day in enumerate(claim.dates)
+                            if day in rival.days
+                        ]
+                    )
+                )
+            )
         return found
 
     def day(self, trip_id: str, service_date: date) -> _DayClaims:
@@ -3092,7 +3255,7 @@ class _Family:
         lo: datetime,
         hi: datetime,
         offsets: Sequence[tuple[int, int]],
-        left: Sequence[tuple[int, int]],
+        left: _Left,
     ) -> list[date]:
         """Return its dates a run of which can place a time there.
 
@@ -3103,14 +3266,12 @@ class _Family:
         dates ``left`` holds (see :meth:`_Owners.left`), found by bisection
         too -- never a date between two of them. Ascending.
         """
-        reached = _joined((), sorted(self.span(lo, hi, offset) for offset in offsets))
+        reached = _joined(sorted(self.span(lo, hi, offset) for offset in offsets))
         dates = self.claim.dates
         found: list[date] = []
         for start, stop in reached:
-            n = bisect.bisect_right(left, start, key=_range_stop)
-            while n < len(left) and left[n][0] < stop:
-                found.extend(dates[max(start, left[n][0]) : min(stop, left[n][1])])
-                n += 1
+            for low, high in left.pieces(start, stop):
+                found.extend(dates[low:high])
         return found
 
     def span(
@@ -3560,10 +3721,11 @@ class _Detours:
             )
         self.publish()
 
-    def _left(self, family: _Family) -> tuple[tuple[int, int], ...]:
+    def _left(self, family: _Family) -> _Left:
         """Return where among its entity's dates ``family``'s trip is left it.
 
-        As :meth:`_Owners.left` finds them, once per entity and group.
+        As :meth:`_Owners.left` finds them, kept per entity and the sets of
+        entities taking from it.
         """
         slot = None if family.template is not None else family.slot(None)[1]
         return self.owners.left(family.claim, family.source, slot)

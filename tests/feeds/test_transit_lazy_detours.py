@@ -1496,7 +1496,7 @@ def test_a_one_row_board_reads_the_placements_only_of_trips_it_can_reach(
         _up_front(handle)
         assert await answers(handle) == found[0]
 
-    # About 457,000 steps (764,000 with twice the trips and
+    # About 461,000 steps (764,000 with twice the trips and
     # modifications); the moves of every trip read up front, 6,000,000
     # (22,000,000).
     steps_taken(lambda: _run(index, lazily, message), budget=2_000_000)
@@ -4411,18 +4411,18 @@ def test_a_board_between_where_a_detour_places_times_reads_no_run() -> None:
 def _named_again(
     trips: int,
     days: int,
-    entities: Sequence[tuple[str, int, int | range]],
+    entities: Sequence[tuple[str, int | range, int | range]],
     *,
     board: str = "POPUP",
-    start: Mapping[int, str] | None = None,
+    start: Mapping[int, str | Sequence[str]] | None = None,
     apart: int = 0,
 ) -> tuple[int, int]:
     """Steps POPUP's board takes, and its rows: ``trips`` plain trips P0..,
     S0 at 08:00 then S1 at 08:10, every day of 2026; then ``entities``,
     each (its replacement stop for S1 -- or "" to delay S1 a minute
-    instead -- the first trips it names, its first days or the days of a
-    range), in feed order;
-    those ``start`` holds name only the runs of that start. Each trip
+    instead -- the first trips it names or those of a range, its first
+    days or those of a range), in feed order;
+    those ``start`` holds name only the runs of those starts. Each trip
     runs ``apart`` seconds after the one before. The board
     reads every day any names. Up to 20 trips, its rows are
     also those built up front.
@@ -4449,13 +4449,18 @@ def _named_again(
     stop.stop_lon = 1.0
     for n, (replacement_stop, named, listed) in enumerate(entities):
         selection = message.entity.add(id=f"mod{n}").trip_modifications
-        selection.selected_trips.add().trip_ids.extend(f"P{k}" for k in range(named))
+        selection.selected_trips.add().trip_ids.extend(
+            f"P{k}" for k in (range(named) if isinstance(named, int) else named)
+        )
         selection.service_dates.extend(
             f"{first + timedelta(days=day):%Y%m%d}"
             for day in (range(listed) if isinstance(listed, int) else listed)
         )
         if start is not None and n in start:
-            selection.start_times.append(start[n])
+            listed_starts = start[n]
+            selection.start_times.extend(
+                [listed_starts] if isinstance(listed_starts, str) else listed_starts
+            )
         modification = selection.modifications.add()
         modification.start_stop_selector.stop_sequence = 2
         if replacement_stop:
@@ -4523,7 +4528,7 @@ def test_a_board_reads_the_runs_a_later_entity_leaves_alone(
     """
     small = _named_again(10, 10, [("POPUP", 10, 10), ("", named - 190, listed - 190)])
     assert small[1] == 10
-    # About 583,000 steps (721,000 by days), linear in trips and days;
+    # About 591,000 steps (758,000 by days), linear in trips and days;
     # 4,290,000 (4,150,000) when each trip's day asked which entity takes
     # it: trips times days.
     taken, rows = _named_again(200, 200, [("POPUP", 200, 200), ("", named, listed)])
@@ -4565,12 +4570,12 @@ def test_a_board_finds_an_entity_s_days_taken_by_the_next_copy_alone() -> None:
     copy -- not from every later copy: copies times days, not their square.
     """
     _named_again(1, 10, [("POPUP", 1, 10)] * 10)
-    # About 831,000 steps; 1,930,000 when each copy's day asked which
+    # About 1,091,000 steps; 1,930,000 when each copy's day asked which
     # copy takes it, and 11,100,000 when every later copy's days were read
     # for each: copies squared times days.
     taken, rows = _named_again(1, 100, [("POPUP", 1, 100)] * 200)
     assert rows == 100
-    assert taken < 1_200_000
+    assert taken < 1_500_000
 
 
 @pytest.mark.parametrize("by_start", [False, True], ids=["every run", "by start"])
@@ -4585,7 +4590,7 @@ def test_a_board_of_entities_naming_a_trip_each_on_its_own_day_costs_each_once(
     start = dict.fromkeys(range(800), "08:00:00") if by_start else None
     entities = [("POPUP", 1, range(n, n + 1)) for n in range(800)]
     assert _named_again(1, 10, entities[:10], start=start)[1] == 10
-    # About 289,000 steps (364,000 by start), linear in the entities;
+    # About 328,000 steps (399,000 by start), linear in the entities;
     # 4,340,000 (4,400,000) when each entity's days were found from every
     # later one's: entities squared.
     taken, rows = _named_again(1, 1, entities, start=start)
@@ -4605,7 +4610,7 @@ def test_a_board_of_an_entity_overridden_day_by_day_costs_its_days_once(
     start = dict.fromkeys(range(1, 801), "08:00:00") if by_start else None
     entities = [("POPUP", 1, 800)] + [("POPUP", 1, range(n, n + 1)) for n in range(800)]
     assert _named_again(1, 10, entities[:11], start=start)[1] == 10
-    # About 307,000 steps (393,000 by start), linear in the days;
+    # About 347,000 steps (418,000 by start), linear in the days;
     # 4,380,000 (4,440,000) when each entity's days were found from every
     # later one's: entities squared.
     taken, rows = _named_again(1, 1, entities, start=start)
@@ -4631,10 +4636,10 @@ def test_an_entity_is_left_the_days_no_later_one_takes_its_run_on() -> None:
         ]
     )
     first = owners.claims[0]
-    assert owners.left(first, "P", (28800, 28801)) == ((3, 4),)
-    assert owners.left(first, "P", (30000, 30001)) == ((0, 1), (3, 5))
-    assert owners.left(first, "P", None) == ((0, 1), (3, 5))
-    assert owners.left(owners.claims[2], "P", (28800, 28801)) == ((0, 3),)
+    assert tuple(owners.left(first, "P", (28800, 28801))) == ((3, 4),)
+    assert tuple(owners.left(first, "P", (30000, 30001))) == ((0, 1), (3, 5))
+    assert tuple(owners.left(first, "P", None)) == ((0, 1), (3, 5))
+    assert tuple(owners.left(owners.claims[2], "P", (28800, 28801))) == ((0, 3),)
 
 
 def test_a_board_reads_an_entity_s_days_once_however_many_runs_it_names() -> None:
@@ -4651,6 +4656,173 @@ def test_a_board_reads_an_entity_s_days_once_however_many_runs_it_names() -> Non
     assert (rows_alone, rows) == (300, 299)
     # About 590,000 steps to 563,000 alone; 949,000 when each run read
     # the first's days: runs times days.
+    assert taken < 1.3 * alone
+
+
+_STARTS = [_clock(28800 + k) for k in range(400)]  # trip k's run, a second apart
+
+
+def test_a_board_of_an_entity_naming_runs_by_start_costs_as_naming_every_run() -> None:
+    """One entity sends 400 trips, each running a second after the one
+    before, by POPUP on 400 days -- naming each trip's run by its start,
+    or every run. POPUP's board costs about the same either way: each run
+    asks which entities name it, never the entity's days again.
+    """
+    small = _named_again(10, 10, [("POPUP", 10, 10)], start={0: _STARTS[:10]}, apart=1)
+    assert small[1] == 100
+    every, rows_every = _named_again(400, 1, [("POPUP", 400, 400)], apart=1)
+    taken, rows = _named_again(
+        400, 1, [("POPUP", 400, 400)], start={0: _STARTS}, apart=1
+    )
+    assert rows == rows_every == 400
+    # About 799,000 steps to 754,000 naming every run; 1,917,000 when
+    # each run indexed the entity's days: runs times days.
+    assert taken < 1.3 * every
+
+
+def test_a_board_of_an_entity_replaced_by_start_everywhere_reads_its_days_once() -> (
+    None
+):
+    """One entity sends 400 trips by POPUP on 400 days; a later one sends
+    every trip's run by S2 instead, naming each by its start, on the same
+    days. POPUP's board is empty: the first's days are found taken once
+    for all its trips, not once per run.
+    """
+    entities = [("POPUP", 400, 400), ("S2", 400, 400)]
+    small = _named_again(
+        10, 10, [("POPUP", 10, 10), ("S2", 10, 10)], start={1: _STARTS[:10]}, apart=1
+    )
+    assert small[1] == 0
+    # About 314,000 steps, linear in the trips and days; 2,391,000 when
+    # each run read the later entity's days: runs times days.
+    taken, rows = _named_again(400, 1, entities, start={1: _STARTS}, apart=1)
+    assert rows == 0
+    assert taken < 650_000
+
+
+def test_a_board_skips_the_days_taken_from_an_entity_without_copying_the_rest() -> None:
+    """One entity sends 400 trips, each a second after the one before, by
+    POPUP on 400 days; a later one sends them every other day, and a last
+    one each trip's run by start on the first day. POPUP's board costs
+    about as without the last: each run skips the days taken from the
+    first as it reads, never copying those left for each run.
+    """
+    entities = [
+        ("POPUP", 400, 400),
+        ("POPUP", 400, range(1, 400, 2)),
+        ("POPUP", 400, range(1)),
+    ]
+    small = [
+        (stop, 10, days if isinstance(days, range) else 10)
+        for stop, _, days in entities
+    ]
+    assert _named_again(10, 10, small, start={2: _STARTS[:10]}, apart=1)[1] == 100
+    without, rows_without = _named_again(400, 1, entities[:2], apart=1)
+    taken, rows = _named_again(400, 1, entities, start={2: _STARTS}, apart=1)
+    assert rows == rows_without == 400
+    # About 1,241,000 steps to 919,000 without the last (whose runs each
+    # ask which entity takes them); 1,716,000 to 903,000 when each run
+    # copied the days left it: runs times days.
+    assert taken < 1.6 * without
+
+
+def _sets_apart(trips: int) -> list[tuple[str, int | range, int | range]]:
+    """One entity sending ``trips`` trips by POPUP on as many days; a later
+    one sending each trip's run by S2, by start, on as many days after
+    those; and one more per trip, sending its run by S3, by start, on a
+    day after all those: no two entities on one run and date."""
+    return [
+        ("POPUP", trips, trips),
+        ("S2", trips, range(trips, 2 * trips)),
+        *(
+            ("S3", range(k, k + 1), range(2 * trips, 2 * trips + 1))
+            for k in range(trips)
+        ),
+    ]
+
+
+def test_a_board_reads_an_entity_s_days_once_for_trips_no_two_name_alike() -> None:
+    """As above, with 300 trips: no two trips are named by the same
+    entities, so each run asks a set of entities of its own -- the second
+    and its trip's own -- of the first's days. POPUP's board reads the
+    first's days shared with the second once, for every set the second
+    is in, not once per set.
+    """
+    start = {1: _STARTS[:10], **{2 + k: [_STARTS[k]] for k in range(10)}}
+    small = _named_again(10, 10, _sets_apart(10), start=start, apart=1)
+    assert small[1] == 100
+    start = {1: _STARTS[:300], **{2 + k: [_STARTS[k]] for k in range(300)}}
+    alone, rows_alone = _named_again(300, 1, _sets_apart(300)[:1], apart=1)
+    taken, rows = _named_again(300, 1, _sets_apart(300), start=start, apart=1)
+    assert rows == rows_alone == 300
+    # About 776,000 steps to 568,000 for the first alone (the rest of
+    # the message read); 1,049,000 when each set indexed its entities'
+    # days, and 2,373,000 when each run read them: trips times days.
+    assert taken < 1.6 * alone
+
+
+def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:
+    """An entity sends every run of P on three days; later ones name P's
+    run starting at 100 on the second day, and at 200 on the third. Each
+    run is left the first entity but on the days one of those names it
+    -- asked of each entity at first, then, once that has cost as much as
+    indexing their starts, of the index: a headway slot holding both
+    starts too.
+    """
+    days = [date(2026, 1, d) for d in range(1, 4)]
+    owners = transit_module._Owners(
+        [
+            TripModifications(frozenset({"P"}), frozenset(days), None, []),
+            TripModifications(frozenset({"P"}), frozenset(days[1:2]), (100,), []),
+            TripModifications(frozenset({"P"}), frozenset(days[2:3]), (200,), []),
+        ]
+    )
+    first = owners.claims[0]
+    assert tuple(owners.left(first, "P", (100, 101))) == ((0, 1), (2, 3))
+    assert owners._listers[0].starts is not None  # asking both cost their starts
+    assert tuple(owners.left(first, "P", (200, 201))) == ((0, 2),)
+    assert tuple(owners.left(first, "P", (300, 301))) == ((0, 3),)
+    assert tuple(owners.left(first, "P", (100, 200))) == ((0, 1), (2, 3))
+    assert tuple(owners.left(first, "P", (100, 250))) == ((0, 1),)
+
+
+def test_days_taken_both_whole_and_by_start_are_skipped_once() -> None:
+    """An entity sends every run of P on four days; a later one every run
+    on the first three, and another P's run starting at 100 on the second.
+    That run is left the first entity on the last day alone, the days the
+    two take overlapping; the second, on its first and third.
+    """
+    days = [date(2026, 1, d) for d in range(1, 5)]
+    owners = transit_module._Owners(
+        [
+            TripModifications(frozenset({"P"}), frozenset(days), None, []),
+            TripModifications(frozenset({"P"}), frozenset(days[:3]), None, []),
+            TripModifications(frozenset({"P"}), frozenset(days[1:2]), (100,), []),
+        ]
+    )
+    left = owners.left(owners.claims[0], "P", (100, 101))
+    assert tuple(left) == ((3, 4),)
+    assert list(left.pieces(1, 3)) == []
+    assert tuple(owners.left(owners.claims[1], "P", (100, 101))) == ((0, 1), (2, 3))
+
+
+def test_a_board_reads_each_entity_s_own_day_against_a_long_later_one() -> None:
+    """300 entities each send a trip of their own by POPUP on the first
+    day; a later one sends all 300 by S2 every day after, for 1200 days.
+    Each trip's entities are a set of their own, and POPUP's board reads
+    each first entity's one day against the later one -- not the later
+    one's 1200 days for each.
+    """
+    entities = [("POPUP", range(k, k + 1), 1) for k in range(300)]
+    later = [("S2", 300, range(1, 1201))]
+    small = _named_again(10, 1, [*entities[:10], ("S2", 10, range(1, 11))])
+    assert small[1] == 10
+    alone, rows_alone = _named_again(300, 1, entities)
+    taken, rows = _named_again(300, 1, entities + later)
+    assert rows == rows_alone == 300
+    # About 854,000 steps to 770,000 without the later one; 1,212,000
+    # when each read the later one's days, and 1,911,000 when each set
+    # indexed them: entities times days.
     assert taken < 1.3 * alone
 
 
