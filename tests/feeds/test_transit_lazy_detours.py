@@ -1499,7 +1499,7 @@ def test_a_one_row_board_reads_the_placements_only_of_trips_it_can_reach(
     # About 461,000 steps (764,000 with twice the trips and
     # modifications); the moves of every trip read up front, 6,000,000
     # (22,000,000).
-    steps_taken(lambda: _run(index, lazily, message), budget=2_000_000)
+    steps_taken(lambda: _run(index, lazily, message), budget=1_000_000)
     assert [len(board) for board in found[0]] == [1, 1]
     # For each board, those of the trips calling from about 05:00 to 09:00,
     # and the open-ended one's latest few: 104 of the 720 read up front.
@@ -4595,7 +4595,7 @@ def test_a_board_of_entities_naming_a_trip_each_on_its_own_day_costs_each_once(
     # later one's: entities squared.
     taken, rows = _named_again(1, 1, entities, start=start)
     assert rows == 1
-    assert taken < 1_500_000
+    assert taken < 800_000
 
 
 @pytest.mark.parametrize("by_start", [False, True], ids=["every run", "by start"])
@@ -4615,7 +4615,7 @@ def test_a_board_of_an_entity_overridden_day_by_day_costs_its_days_once(
     # later one's: entities squared.
     taken, rows = _named_again(1, 1, entities, start=start)
     assert rows == 1
-    assert taken < 1_500_000
+    assert taken < 850_000
 
 
 def test_an_entity_is_left_the_days_no_later_one_takes_its_run_on() -> None:
