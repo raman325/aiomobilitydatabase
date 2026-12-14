@@ -2221,8 +2221,9 @@ class RunDayIndex:
     after it; each day passed over is one an exception removes or whose
     start can't be dated -- so however many days the service never runs
     on, a search costs O(log days) plus those. A service's calendar row
-    and its exceptions within the days' range are read the first time it
-    is asked about, by its id: never another service's.
+    and its exceptions on the days are read the first time it is asked
+    about, by its id and those days: never another service's, nor a day
+    between two of them.
     """
 
     index: StaticIndex
@@ -2240,15 +2241,15 @@ class RunDayIndex:
         """Return the service's ADDED and REMOVED days among the days."""
         if service_id not in self.exceptions:
             kinds: dict[int, set[int]] = {}
-            if self.texts:
-                for raw, kind in self.index._query(
-                    "SELECT date, exception_type FROM calendar_dates "
-                    "WHERE service_id = ? AND date BETWEEN ? AND ?",
-                    (service_id, self.texts[0], self.texts[-1]),
-                ):
-                    position = bisect.bisect_left(self.texts, raw)
-                    if position < len(self.texts) and self.texts[position] == raw:
-                        kinds.setdefault(position, set()).add(kind)
+            # Looked up day by day on (service_id, date): never the days
+            # between two of them, however far apart they are.
+            for raw, kind in self.index._select(
+                "SELECT date, exception_type FROM calendar_dates "
+                f"WHERE service_id = ? AND date IN {_IDS}",
+                (service_id, _Ids(tuple(self.texts))),
+            ):
+                position = bisect.bisect_left(self.texts, raw)
+                kinds.setdefault(position, set()).add(kind)
             added = sorted(
                 position
                 for position, found in kinds.items()
