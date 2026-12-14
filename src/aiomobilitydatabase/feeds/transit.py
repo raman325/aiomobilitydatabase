@@ -1849,11 +1849,6 @@ class _DayClaims:
         self.latest = [latest[start] for start in self.starts]
 
 
-def _order(claim: _Claim) -> int:
-    """Return an entity's place in its feed."""
-    return claim.order
-
-
 def _ranges(places: Sequence[int]) -> list[tuple[int, int]]:
     """Return ascending places as ranges ``[start, stop)``, ascending and apart."""
     found: list[tuple[int, int]] = []
@@ -1879,24 +1874,29 @@ def _joined(
     return found
 
 
+def _without(
+    ranges: Sequence[tuple[int, int]], places: Sequence[int]
+) -> tuple[tuple[int, int], ...]:
+    """Return ``ranges`` (apart, ascending) less ``places`` (ascending)."""
+    found: list[tuple[int, int]] = []
+    rest = iter(places)
+    place = next(rest, None)
+    for low, stop in ranges:
+        start = low
+        while place is not None and place < stop:
+            if place >= start:
+                if place > start:
+                    found.append((start, place))
+                start = place + 1
+            place = next(rest, None)
+        if start < stop:
+            found.append((start, stop))
+    return tuple(found)
+
+
 def _range_stop(found: tuple[int, int]) -> int:
     """Return where a range ``[start, stop)`` stops."""
     return found[1]
-
-
-def _complement(
-    ranges: Sequence[tuple[int, int]], size: int
-) -> tuple[tuple[int, int], ...]:
-    """Return the places in ``[0, size)`` outside ``ranges`` (apart, ascending)."""
-    found: list[tuple[int, int]] = []
-    start = 0
-    for low, high in ranges:
-        if low > start:
-            found.append((start, low))
-        start = high
-    if start < size:
-        found.append((start, size))
-    return tuple(found)
 
 
 class _Owners:
@@ -1936,23 +1936,22 @@ class _Owners:
             for day in claim.dates:
                 self.by_date.setdefault(day, []).append(claim)
         # Each trip's entities, in feed order, one tuple for every trip the
-        # same ones name; and whether one of each lists start times.
+        # same ones name; and those of each listing start times.
         self.group_of: dict[str, int] = {}
         self.groups: list[tuple[_Claim, ...]] = []
-        self._listing: list[bool] = []
+        self._listers: list[tuple[_Claim, ...]] = []
         numbered: dict[tuple[int, ...], int] = {}
         for trip_id, claims in self.by_trip.items():
             n = numbered.setdefault(tuple(c.order for c in claims), len(self.groups))
             if n == len(self.groups):
                 self.groups.append(tuple(claims))
-                self._listing.append(
-                    any(claim.start_secs is not None for claim in claims)
+                self._listers.append(
+                    tuple(claim for claim in claims if claim.start_secs is not None)
                 )
             self.group_of[trip_id] = n
         self._days: dict[tuple[int, date], _DayClaims] = {}
-        self._takers: dict[tuple[object, ...], tuple[_Claim, ...]] = {}
+        self._latest: dict[tuple[int, tuple[int, int] | None], dict[date, int]] = {}
         self._left: dict[tuple[object, ...], tuple[tuple[int, int], ...]] = {}
-        self._shared: dict[tuple[int, int], list[tuple[int, int]]] = {}
 
     def left(
         self, claim: _Claim, trip_id: str, slot: tuple[int, int] | None
@@ -1965,51 +1964,68 @@ class _Owners:
         (no start_times), or, for a plain trip whose run ``slot`` names
         (None for a repeating trip), one naming that run. On the dates left
         a later entity listing start times may still take some runs, which
-        each run asks (see :class:`_DayClaims`). Found once per entity and
-        group of entities naming its trips (and slot, where one of them
-        lists start times), from each later one taking the runs' shared
-        dates, read once a pair (:meth:`_shared_dates`), nearest first,
-        until none is left.
+        each run asks (see :class:`_DayClaims`).
+
+        Read from the day side, never by walking rivals: each date's latest
+        entity of the group naming every run is indexed once a group
+        (:meth:`_latest_on`), so an entity's dates cost it once a group
+        however many others name the same trips. Where one of the group
+        lists start times, those naming ``slot`` are indexed once a group
+        and slot, and take from that only the dates they list later -- read
+        from the fewer of those and the entity's own.
         """
         n = self.group_of[trip_id]
-        takers_key = (n, slot if self._listing[n] else None)
-        if (takers := self._takers.get(takers_key)) is None:
-            # Those of the group taking every run a slot names: once a group
-            # and slot (and once a group where none lists start times).
-            takers = self._takers[takers_key] = tuple(
-                rival
-                for rival in self.groups[n]
-                if rival.start_secs is None or (slot is not None and rival.names(slot))
-            )
-        key = (claim.order, takers_key)
+        key: tuple[object, ...] = (claim.order, n)
         if (found := self._left.get(key)) is None:
-            size = len(claim.dates)
-            taken: list[tuple[int, int]] = []
-            first = bisect.bisect_right(takers, claim.order, key=_order)
-            for rival in itertools.islice(takers, first, None):
-                taken = _joined(taken, self._shared_dates(claim, rival))
-                if taken == [(0, size)]:
-                    break
-            found = self._left[key] = _complement(taken, size)
-        return found
-
-    def _shared_dates(self, claim: _Claim, rival: _Claim) -> list[tuple[int, int]]:
-        """Return where among ``claim``'s dates ``rival`` lists one, as ranges.
-
-        Read once a pair, from the fewer of their dates.
-        """
-        pair = (claim.order, rival.order)
-        if (found := self._shared.get(pair)) is None:
-            dates = claim.dates
-            if len(rival.dates) < len(dates):
-                places = [
-                    bisect.bisect_left(dates, day)
-                    for day in rival.dates
-                    if day in claim.days
-                ]
+            latest = self._latest_on(n, None)
+            found = self._left[key] = tuple(
+                _ranges(
+                    [
+                        place
+                        for place, day in enumerate(claim.dates)
+                        if latest.get(day, -1) <= claim.order
+                    ]
+                )
+            )
+        if slot is None or not self._listers[n]:
+            return found
+        key = (claim.order, n, slot)
+        if (by_slot := self._left.get(key)) is None:
+            latest = self._latest_on(n, slot)
+            if len(latest) < len(claim.dates):
+                places = sorted(
+                    bisect.bisect_left(claim.dates, day)
+                    for day, order in latest.items()
+                    if order > claim.order and day in claim.days
+                )
             else:
-                places = [n for n, day in enumerate(dates) if day in rival.days]
-            found = self._shared[pair] = _ranges(places)
+                places = [
+                    place
+                    for place, day in enumerate(claim.dates)
+                    if latest.get(day, -1) > claim.order
+                ]
+            by_slot = self._left[key] = _without(found, places)
+        return by_slot
+
+    def _latest_on(self, n: int, slot: tuple[int, int] | None) -> dict[date, int]:
+        """Return each date's latest entity of group ``n`` taking every run.
+
+        With ``slot`` None, of those naming every run (no start_times);
+        else of those listing start times that name the run ``slot``
+        names. Each date one of them lists maps to the last one's place in
+        the feed. Built once a group and slot, from those entities' dates.
+        """
+        if (found := self._latest.get((n, slot))) is None:
+            found = self._latest[n, slot] = {
+                day: rival.order
+                for rival in (
+                    self.groups[n]
+                    if slot is None
+                    else (rival for rival in self._listers[n] if rival.names(slot))
+                )
+                if slot is not None or rival.start_secs is None
+                for day in rival.dates
+            }
         return found
 
     def day(self, trip_id: str, service_date: date) -> _DayClaims:

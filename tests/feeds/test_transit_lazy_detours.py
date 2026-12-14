@@ -31,7 +31,10 @@ from aiomobilitydatabase.feeds.models import (
     TripQuery,
     UpcomingTrip,
 )
-from aiomobilitydatabase.feeds.rt import trip_modifications_from_message
+from aiomobilitydatabase.feeds.rt import (
+    TripModifications,
+    trip_modifications_from_message,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds._steps import steps_taken
@@ -4357,16 +4360,19 @@ def test_a_board_between_where_a_detour_places_times_reads_no_run() -> None:
 def _named_again(
     trips: int,
     days: int,
-    entities: Sequence[tuple[str, int, int]],
+    entities: Sequence[tuple[str, int, int | range]],
     *,
     board: str = "POPUP",
     start: Mapping[int, str] | None = None,
+    apart: int = 0,
 ) -> tuple[int, int]:
     """Steps POPUP's board takes, and its rows: ``trips`` plain trips P0..,
     S0 at 08:00 then S1 at 08:10, every day of 2026; then ``entities``,
     each (its replacement stop for S1 -- or "" to delay S1 a minute
-    instead -- the first trips it names, its first days), in feed order;
-    those ``start`` holds name only the runs of that start. The board
+    instead -- the first trips it names, its first days or the days of a
+    range), in feed order;
+    those ``start`` holds name only the runs of that start. Each trip
+    runs ``apart`` seconds after the one before. The board
     reads every day any names. Up to 20 trips, its rows are
     also those built up front.
     """
@@ -4376,7 +4382,8 @@ def _named_again(
         + "".join(f"R,S,P{k},Plain\n" for k in range(trips)),
         stop_times=_HEADER
         + "".join(
-            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            f"P{k},{_clock(28800 + k * apart)},{_clock(28800 + k * apart)},S0,1\n"
+            f"P{k},{_clock(29400 + k * apart)},{_clock(29400 + k * apart)},S1,2\n"
             for k in range(trips)
         ),
         calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
@@ -4393,7 +4400,8 @@ def _named_again(
         selection = message.entity.add(id=f"mod{n}").trip_modifications
         selection.selected_trips.add().trip_ids.extend(f"P{k}" for k in range(named))
         selection.service_dates.extend(
-            f"{first + timedelta(days=day):%Y%m%d}" for day in range(listed)
+            f"{first + timedelta(days=day):%Y%m%d}"
+            for day in (range(listed) if isinstance(listed, int) else listed)
         )
         if start is not None and n in start:
             selection.start_times.append(start[n])
@@ -4502,16 +4510,97 @@ def test_a_board_of_an_entity_published_again_and_again_costs_it_once() -> None:
 
 def test_a_board_finds_an_entity_s_days_taken_by_the_next_copy_alone() -> None:
     """One entity sends a trip by POPUP on 100 days, published 200 times
-    over: each copy's days are found taken by the next copy alone, not
-    by every later one -- copies times days, not their square.
+    over: each copy's days are found taken once, from each day's last
+    copy -- not from every later copy: copies times days, not their square.
     """
     _named_again(1, 10, [("POPUP", 1, 10)] * 10)
-    # About 800,000 steps; 1,930,000 when each copy's day asked which
+    # About 831,000 steps; 1,930,000 when each copy's day asked which
     # copy takes it, and 11,100,000 when every later copy's days were read
     # for each: copies squared times days.
     taken, rows = _named_again(1, 100, [("POPUP", 1, 100)] * 200)
     assert rows == 100
     assert taken < 1_200_000
+
+
+@pytest.mark.parametrize("by_start", [False, True], ids=["every run", "by start"])
+def test_a_board_of_entities_naming_a_trip_each_on_its_own_day_costs_each_once(
+    by_start: bool,
+) -> None:
+    """800 entities each send a trip by POPUP on a day of their own -- every
+    run, or its one run by start -- as the spec has it: one entity per run
+    and date. POPUP's board reads each entity's day once -- not, for each,
+    the days of every later one naming the trip.
+    """
+    start = dict.fromkeys(range(800), "08:00:00") if by_start else None
+    entities = [("POPUP", 1, range(n, n + 1)) for n in range(800)]
+    assert _named_again(1, 10, entities[:10], start=start)[1] == 10
+    # About 289,000 steps (364,000 by start), linear in the entities;
+    # 4,340,000 (4,400,000) when each entity's days were found from every
+    # later one's: entities squared.
+    taken, rows = _named_again(1, 1, entities, start=start)
+    assert rows == 1
+    assert taken < 1_500_000
+
+
+@pytest.mark.parametrize("by_start", [False, True], ids=["every run", "by start"])
+def test_a_board_of_an_entity_overridden_day_by_day_costs_its_days_once(
+    by_start: bool,
+) -> None:
+    """One entity sends a trip by POPUP on 800 days; 800 later ones each
+    send it by POPUP on one of those days instead -- every run, or its one
+    run by start. POPUP's board reads each entity's days once -- not, for
+    each, the days of every later one naming the trip.
+    """
+    start = dict.fromkeys(range(1, 801), "08:00:00") if by_start else None
+    entities = [("POPUP", 1, 800)] + [("POPUP", 1, range(n, n + 1)) for n in range(800)]
+    assert _named_again(1, 10, entities[:11], start=start)[1] == 10
+    # About 307,000 steps (393,000 by start), linear in the days;
+    # 4,380,000 (4,440,000) when each entity's days were found from every
+    # later one's: entities squared.
+    taken, rows = _named_again(1, 1, entities, start=start)
+    assert rows == 1
+    assert taken < 1_500_000
+
+
+def test_an_entity_is_left_the_days_no_later_one_takes_its_run_on() -> None:
+    """An entity sends every run of P on five days. A later one takes
+    every run on the second and third; another, by start, P's 08:00 run
+    on the first, second and fifth. The first is left the 08:00 run on
+    the fourth day alone, and every other run on all but the second and
+    third.
+    """
+    days = [date(2026, 1, d) for d in range(1, 6)]
+    owners = transit_module._Owners(
+        [
+            TripModifications(frozenset({"P"}), frozenset(days), None, []),
+            TripModifications(frozenset({"P"}), frozenset(days[1:3]), None, []),
+            TripModifications(
+                frozenset({"P"}), frozenset([days[0], days[1], days[4]]), (28800,), []
+            ),
+        ]
+    )
+    first = owners.claims[0]
+    assert owners.left(first, "P", (28800, 28801)) == ((3, 4),)
+    assert owners.left(first, "P", (30000, 30001)) == ((0, 1), (3, 5))
+    assert owners.left(first, "P", None) == ((0, 1), (3, 5))
+    assert owners.left(owners.claims[2], "P", (28800, 28801)) == ((0, 3),)
+
+
+def test_a_board_reads_an_entity_s_days_once_however_many_runs_it_names() -> None:
+    """One entity sends 300 trips, each running a second after the one
+    before, by POPUP on 300 days; a later one delays one start of them on
+    one day. POPUP's board reads the first's days once, and for each
+    trip's run the later one's days naming it -- not the first's days
+    again for every run.
+    """
+    entities = [("POPUP", 300, 300), ("", 300, range(1))]
+    assert _named_again(10, 10, entities, start={1: "08:00:00"}, apart=1)[1] == 99
+    alone, rows_alone = _named_again(300, 1, entities[:1], apart=1)
+    taken, rows = _named_again(300, 1, entities, start={1: "08:00:00"}, apart=1)
+    assert (rows_alone, rows) == (300, 299)
+    # About 590,000 steps to 563,000 alone; 949,000 when each run read
+    # the first's days: runs times days.
+    assert taken < 1.3 * alone
 
 
 def test_the_entities_assigning_a_trip_on_a_day_are_found_once_per_group() -> None:
