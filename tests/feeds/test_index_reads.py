@@ -208,6 +208,42 @@ def test_a_service_s_exceptions_between_the_days_are_passed_over_whole() -> None
         index.close()
 
 
+def test_a_service_s_exceptions_are_read_only_on_the_days_searched_each_once() -> None:
+    """January's odd days, and a service with no calendar, ADDED on each
+    even day between and on the 13th and the 25th. Its first search
+    passes over days enough that the rest read its exceptions -- on the
+    days each searches, never others, and none twice: the reads of
+    overlapping and touching searches join.
+    """
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "AT,08:00:00,08:00:00,S0,1\nAT,08:10:00,08:10:00,S1,2\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(f"A,{day:%Y%m%d},1\n" for day in january[1::2])
+            + "A,20260113,1\nA,20260125,1\n",
+        )
+    )
+    try:
+        days = index.run_day_index(january[::2])  # the 13th 6th, the 25th 12th
+        assert days.first("A", 0, 4) is None  # sought: passing over four
+        assert "A" not in days.exceptions
+        assert days.first("A", 8, 10) is None
+        read = days.exceptions["A"]
+        assert (read.starts, read.stops) == ([8], [10])
+        assert days.first("A", 0, 4) is None
+        assert (read.starts, read.stops) == ([0, 8], [4, 10])
+        assert days.first("A", 3, 9) == 6  # the days between alone read
+        assert (read.starts, read.stops) == ([0], [10])
+        assert days.first("A", 10) == 12  # touching: joined
+        assert (read.starts, read.stops) == ([0], [16])
+        assert read.added == [6, 12]
+    finally:
+        index.close()
+
+
 @given(data=st.data())
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_a_service_s_first_day_is_the_first_it_runs_on(

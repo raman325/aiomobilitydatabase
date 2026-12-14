@@ -4967,7 +4967,7 @@ def test_an_entity_s_weekends_read_each_weekday_service_s_exceptions_once() -> N
     weekends = [week + day for week in weeks for day in (2, 3)]
     weekdays = [week + day for week in weeks for day in (0, 1, 4, 5, 6)]
     taken, ops = _own_services(200, weekends, added=weekdays)
-    # About 152,000 steps and 760,000 SQLite ops, each service's days
+    # About 155,000 steps and 760,000 SQLite ops, each service's days
     # looked up on it; 784,000 steps when each service sought its next
     # exception from each day.
     assert taken < 300_000
@@ -5045,7 +5045,7 @@ def test_a_board_reads_each_named_trip_on_the_days_its_service_runs() -> None:
     """
     taken, ops, rows = _dated_trips_board(640, "POPUP")
     assert rows == 640
-    # About 2,670,000 steps and 368,000 SQLite ops; 5,050,000 steps when
+    # About 2,710,000 steps and 381,000 SQLite ops; 5,050,000 steps when
     # every trip was read on every day in the board's slices.
     assert taken < 3_800_000
     assert ops < 700_000
@@ -5059,9 +5059,84 @@ def test_a_board_skips_each_repeating_trip_on_the_days_its_service_runs() -> Non
     """
     taken, _ops, rows = _dated_trips_board(640, "S1", repeating=True)
     assert rows == 0
-    # About 4,600,000 steps; 7,120,000 when every trip was skipped on
+    # About 4,670,000 steps; 7,120,000 when every trip was skipped on
     # every day in the board's slices.
     assert taken < 5_800_000
+
+
+def _weekend_entity_board(trips: int, weeks: int, calls: int) -> tuple[int, int]:
+    """Steps and SQLite ops of POPUP's open-ended board of its next
+    ``calls``: ``trips`` trips, each of its own service with no calendar but
+    ADDED on every weekday of ``weeks`` weeks from a Monday, and W's trip
+    ADDED on every weekend day; one entity sends every one by POPUP on
+    each weekend day of those weeks. The
+    services' last dates, read once an index for every message (the
+    feed's size), are read before."""
+    first = date(2026, 1, 5)  # a Monday
+    weekdays = [week * 7 + day for week in range(weeks) for day in range(5)]
+    weekends = [week * 7 + day for week in range(weeks) for day in (5, 6)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(trips))
+        + "R,W,PW,Plain\n",
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in [*range(trips), "W"]
+        ),
+        calendar_dates="service_id,date,exception_type\n"
+        + "".join(
+            f"S{k},{first + timedelta(days=day):%Y%m%d},1\n"
+            for k in range(trips)
+            for day in weekdays
+        )
+        + "".join(f"W,{first + timedelta(days=day):%Y%m%d},1\n" for day in weekends),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "weekends", [first + timedelta(days=day) for day in weekends])
+    named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+    del named[:]
+    named.extend([*(f"P{k}" for k in range(trips)), "PW"])
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=calls)],
+            start=datetime(2026, 1, 5, tzinfo=UTC),
+        )
+        assert len(rows) == calls
+
+    index = _build_index_from_files(files)
+    index._service_last_dates()
+    (_, taken), ops = sql_ops_taken(
+        index._conn,
+        lambda: steps_taken(lambda: _run(index, body, message), budget=10**8),
+        budget=10**9,
+    )
+    return taken, ops
+
+
+def test_an_open_board_reads_a_weekend_entity_s_trips_on_the_days_it_reaches() -> None:
+    """100 trips, each of its own weekday service with no calendar; one
+    entity sends every one by POPUP on each weekend of two years, or of
+    eight. POPUP's next 100 calls find where each service runs on the
+    weekend days the board reaches, reading its exceptions on those --
+    the same, however many more days the entity lists: never each one it
+    lists, for every service.
+    """
+    near_taken, near_ops = _weekend_entity_board(100, 104, 100)
+    taken, ops = _weekend_entity_board(100, 416, 100)
+    # About 1,190,000 steps and 612,000 SQLite ops either way; 770,000
+    # ops over two years and 1,830,000 over eight when a service's
+    # exceptions were read on every day the entity lists.
+    assert ops < near_ops * 1.1
+    assert taken < near_taken * 1.1
+    assert ops < 1_000_000
 
 
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:

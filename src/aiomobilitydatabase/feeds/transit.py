@@ -3931,11 +3931,12 @@ class _Detours:
 
         Up to ``_FEW_DAYS`` of a family's, all: each is read where it
         starts anyway, which says whether it runs. Past that, those its
-        service runs on are found first among its entity's dates
-        (:class:`RunDayIndex`, all in one read), so a family's days cost
-        the days it runs, never each one its entity lists -- a service
-        per date, as feeds listing every trip's dates in calendar_dates
-        often have, running on one of them.
+        service runs on are found first among its entity's dates at its
+        places (:class:`RunDayIndex`, all in one read), so a family's days
+        cost the days it runs and those its search passes over there,
+        never each one its entity lists -- a service per date, as feeds
+        listing every trip's dates in calendar_dates often have, running
+        on one of them.
         """
         many = [
             sum(high - low for low, high in places) > _FEW_DAYS
@@ -4091,11 +4092,12 @@ class _Detours:
         indexed once (:class:`RunDayIndex`) for every trip it names, and
         each service finds where it runs among them from where asked --
         its calendar by arithmetic, its exceptions by seeks, or once a few
-        have passed over days, read on the days at once -- each search
+        have passed over days, read on the days searched -- each search
         resumed after the last day found: so the work is the entity's
         trips and the days yielded, not their product, plus the days and
         runs passed over -- the days a service's exceptions remove, a few
-        seeks step past, or its exceptions read at once hold (see
+        seeks step past, or its exceptions read on the days searched hold
+        (see
         :class:`RunDayIndex`), and on each day yielded the runs realtime
         removes.
         """

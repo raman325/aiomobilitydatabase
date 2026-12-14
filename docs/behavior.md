@@ -446,7 +446,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   only those its service runs on are read where they start, found from
   its calendar by arithmetic and by seeking its exceptions -- or, once a
   few seeks have passed over dates, by reading its exceptions on the
-  entity's dates in one statement; each run is then rebuilt on its own
+  dates searched, each once: those between them while no more than the
+  dates, else each date looked up; each run is then rebuilt on its own
   day, so a
   repetition starting before its first stop's dwell ends, whose
   departure stands in for its arrival, is timed as itself -- and never
