@@ -5,13 +5,16 @@ step is a line of the library's code started, or a jump back in it: one
 turn of a loop, a comprehension's included, which counting lines alone
 misses (a loop on one line is one line). Work inside C -- a builtin such
 as ``list.count``, the regex engine, SQLite -- is not seen, so a bound
-here guards only the library's own Python.
+here guards only the library's own Python; :func:`sql_ops_taken` counts
+SQLite's own work beside it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import os
+import sqlite3
 import sys
 import types
 from collections.abc import Callable
@@ -71,4 +74,34 @@ def steps_taken[T](call: Callable[[], T], budget: int) -> tuple[T, int]:
     # loop callback, a thread's excepthook): the count still tells.
     if taken > budget:
         raise OverBudgetError(f"past {budget} steps")
+    return result, taken
+
+
+def sql_ops_taken[T](
+    connection: sqlite3.Connection, call: Callable[[], T], budget: int
+) -> tuple[T, int]:
+    """Return ``call()`` and the SQLite VM ops it ran on ``connection``.
+
+    Counted a hundred at a time by a progress handler, so to within a
+    hundred, in every thread the connection serves. Past ``budget``, the
+    count fails once the call returns: an interrupted query would raise
+    in the library, and its rows were read by then anyway.
+    """
+    every = 100
+    ticks = itertools.count(1)
+
+    def tick() -> int:
+        next(ticks)
+        return 0
+
+    connection.set_progress_handler(tick, every)
+    try:
+        result = call()
+    finally:
+        # A call that closed the connection took its handler with it.
+        with contextlib.suppress(sqlite3.ProgrammingError):
+            connection.set_progress_handler(None, every)
+    taken = (next(ticks) - 1) * every
+    if taken > budget:
+        raise OverBudgetError(f"past {budget} SQLite ops")
     return result, taken

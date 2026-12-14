@@ -2222,8 +2222,8 @@ class RunDayIndex:
     start can't be dated -- so however many days the service never runs
     on, a search costs O(log days) plus those. A service's calendar row
     and its exceptions on the days are read the first time it is asked
-    about, by its id and those days: never another service's, nor a day
-    between two of them.
+    about, by its id (see :meth:`_exception_rows`): never another
+    service's.
     """
 
     index: StaticIndex
@@ -2241,15 +2241,10 @@ class RunDayIndex:
         """Return the service's ADDED and REMOVED days among the days."""
         if service_id not in self.exceptions:
             kinds: dict[int, set[int]] = {}
-            # Looked up day by day on (service_id, date): never the days
-            # between two of them, however far apart they are.
-            for raw, kind in self.index._select(
-                "SELECT date, exception_type FROM calendar_dates "
-                f"WHERE service_id = ? AND date IN {_IDS}",
-                (service_id, _Ids(tuple(self.texts))),
-            ):
+            for raw, kind in self._exception_rows(service_id):
                 position = bisect.bisect_left(self.texts, raw)
-                kinds.setdefault(position, set()).add(kind)
+                if position < len(self.texts) and self.texts[position] == raw:
+                    kinds.setdefault(position, set()).add(kind)
             added = sorted(
                 position
                 for position, found in kinds.items()
@@ -2268,6 +2263,31 @@ class RunDayIndex:
                 (service_id,),
             )
         return self.exceptions[service_id]
+
+    def _exception_rows(self, service_id: str) -> list[tuple[Any, ...]]:
+        """Return the service's exceptions on the days, maybe with others.
+
+        Its rows between the first day and the last, read on (service_id,
+        date) while they are no more than the days; past that, each day
+        looked up on it instead. So a service costs at most about twice
+        the fewer of its rows there and the days, never one for the
+        other: neither every exception between two days years apart, nor
+        a lookup per day for a service with none.
+        """
+        if not self.texts:
+            return []
+        rows = self.index._query(
+            "SELECT date, exception_type FROM calendar_dates "
+            "WHERE service_id = ? AND date BETWEEN ? AND ? LIMIT ?",
+            (service_id, self.texts[0], self.texts[-1], len(self.texts) + 1),
+        )
+        if len(rows) <= len(self.texts):
+            return rows
+        return self.index._select(
+            "SELECT date, exception_type FROM calendar_dates "
+            f"WHERE service_id = ? AND date IN {_IDS}",
+            (service_id, _Ids(tuple(self.texts))),
+        )
 
     def first(
         self, service_id: str, start: int = 0, stop: int | None = None

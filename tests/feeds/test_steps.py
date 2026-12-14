@@ -2,13 +2,14 @@
 
 import contextlib
 import math
+import sqlite3
 
 import pytest
 
 from aiomobilitydatabase.feeds.geo import great_circle_m, polygon_is_valid
 from aiomobilitydatabase.feeds.transit import _IndexGuard
 
-from tests.feeds._steps import OverBudgetError, steps_taken
+from tests.feeds._steps import OverBudgetError, sql_ops_taken, steps_taken
 
 
 def _ring(vertices: int) -> list[tuple[float, float]]:
@@ -58,3 +59,28 @@ def test_a_swallowed_budget_raise_still_fails_the_count() -> None:
 
     with pytest.raises(OverBudgetError, match="past 10 steps"):
         steps_taken(swallowing, budget=10)
+
+
+def test_sqlite_s_ops_are_counted_on_their_connection_alone() -> None:
+    """SQLite's own work, unseen by the step count, is counted on the
+    connection it runs on -- to within a hundred ops -- and fails past
+    its budget; a call that closes the connection is still counted."""
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE t (x)")
+    connection.executemany("INSERT INTO t VALUES (?)", [(n,) for n in range(1_000)])
+    other = sqlite3.connect(":memory:")
+
+    def total() -> object:
+        other.execute("SELECT 1").fetchall()  # another connection: not counted
+        return connection.execute("SELECT sum(x) FROM t").fetchone()
+
+    result, ops = sql_ops_taken(connection, total, budget=100_000)
+    assert result == (499_500,)
+    assert 1_000 <= ops < 10_000  # a few ops a row
+    with pytest.raises(OverBudgetError, match="past 1000 SQLite ops"):
+        sql_ops_taken(connection, total, budget=1_000)
+    _, closed = sql_ops_taken(
+        connection, lambda: (total(), connection.close()), budget=100_000
+    )
+    assert closed == ops
+    other.close()

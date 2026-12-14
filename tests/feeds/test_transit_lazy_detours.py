@@ -37,7 +37,7 @@ from aiomobilitydatabase.feeds.rt import (
 )
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
-from tests.feeds._steps import steps_taken
+from tests.feeds._steps import sql_ops_taken, steps_taken
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
 from tests.feeds.test_time_window_properties import _run, naive_detoured_runs
@@ -4759,6 +4759,61 @@ def test_a_board_reads_an_entity_s_days_once_for_trips_no_two_name_alike() -> No
     # the message read); 1,049,000 when each set indexed its entities'
     # days, and 2,373,000 when each run read them: trips times days.
     assert taken < 1.6 * alone
+
+
+def _own_services(trips: int, days: int) -> tuple[int, int]:
+    """Steps and SQLite ops POPUP's alert scope takes: ``trips`` trips,
+    each of its own service running daily by calendar; one entity sending
+    every one by POPUP on ``days`` days."""
+    first = date(2026, 1, 1)
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(trips)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(trips)
+        ),
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+        "sunday,start_date,end_date\n"
+        + "".join(f"S{k},1,1,1,1,1,1,1,20200101,20991231\n" for k in range(trips)),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "a", [first + timedelta(days=day) for day in range(days)])
+    named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+    del named[:]
+    named.extend(f"P{k}" for k in range(trips))
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        assert any(entry[-1] == "POPUP" for entry in scope.entries)
+
+    index = _build_index_from_files(files)
+    (_, taken), ops = sql_ops_taken(
+        index._conn,
+        lambda: steps_taken(lambda: _run(index, body, message), budget=10**8),
+        budget=10**9,
+    )
+    return taken, ops
+
+
+def test_an_entity_s_days_read_each_service_s_exceptions_from_the_fewer_rows() -> None:
+    """One entity sends 400 trips, each of its own service with no
+    exceptions, on 400 days: each service's exceptions are read from its
+    rows among the days -- none -- not looked up day by day: services
+    times days inside SQLite, which the library's steps don't see.
+    """
+    taken, ops = _own_services(400, 400)
+    # About 453,000 steps and 83,000 SQLite ops; 566,000 ops when every
+    # day was looked up for every service.
+    assert taken < 1_000_000
+    assert ops < 170_000
 
 
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:

@@ -168,6 +168,43 @@ def test_a_run_day_index_takes_days_only_ascending(service_days: StaticIndex) ->
             service_days.run_day_index(days)
 
 
+def test_a_service_s_exceptions_past_as_many_as_the_days_are_read_too() -> None:
+    """Two days a month apart, and services with an exception on each day
+    between: more rows there than days, so the ones on the last day are
+    read too -- added, where nothing else runs the service, and removed,
+    where its calendar would run it -- not left out with those past the
+    first few between."""
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    between = "".join(
+        f"{service},{day:%Y%m%d},{kind}\n"
+        for service, kind in (("A", 1), ("R", 2))
+        for day in january[1:-1]
+    )
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\nR,R,RT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            + "".join(
+                f"{trip},08:00:00,08:00:00,S0,1\n{trip},08:10:00,08:10:00,S1,2\n"
+                for trip in ("AT", "RT")
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            "R,1,1,1,1,1,1,1,20260101,20260131\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + between
+            + "A,20260131,1\nR,20260131,2\n",
+        )
+    )
+    try:
+        days = index.run_day_index([january[0], january[-1]])
+        assert days.first("A") == 1
+        assert days.first("R") == 0
+        assert days.first("R", 1) is None
+    finally:
+        index.close()
+
+
 @given(data=st.data())
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_a_service_s_first_day_is_the_first_it_runs_on(
