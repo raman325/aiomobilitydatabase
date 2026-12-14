@@ -5045,7 +5045,7 @@ def test_a_board_reads_each_named_trip_on_the_days_its_service_runs() -> None:
     """
     taken, ops, rows = _dated_trips_board(640, "POPUP")
     assert rows == 640
-    # About 2,710,000 steps and 381,000 SQLite ops; 5,050,000 steps when
+    # About 2,790,000 steps and 367,000 SQLite ops; 5,050,000 steps when
     # every trip was read on every day in the board's slices.
     assert taken < 3_800_000
     assert ops < 700_000
@@ -5059,7 +5059,7 @@ def test_a_board_skips_each_repeating_trip_on_the_days_its_service_runs() -> Non
     """
     taken, _ops, rows = _dated_trips_board(640, "S1", repeating=True)
     assert rows == 0
-    # About 4,670,000 steps; 7,120,000 when every trip was skipped on
+    # About 4,770,000 steps; 7,120,000 when every trip was skipped on
     # every day in the board's slices.
     assert taken < 5_800_000
 
@@ -5131,7 +5131,7 @@ def test_an_open_board_reads_a_weekend_entity_s_trips_on_the_days_it_reaches() -
     """
     near_taken, near_ops = _weekend_entity_board(100, 104, 100)
     taken, ops = _weekend_entity_board(100, 416, 100)
-    # About 1,190,000 steps and 612,000 SQLite ops either way; 770,000
+    # About 1,180,000 steps and 607,000 SQLite ops either way; 770,000
     # ops over two years and 1,830,000 over eight when a service's
     # exceptions were read on every day the entity lists.
     assert ops < near_ops * 1.1

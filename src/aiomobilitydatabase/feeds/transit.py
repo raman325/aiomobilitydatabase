@@ -3122,9 +3122,11 @@ _DAY_START_SPREAD = 16 * 3600
 # between them does.
 _SPAN_EDGE = 3
 # Of a family's dates a slice reaches, as many as are each read where they
-# start; past that, those its trip's service runs on are found first (see
-# _Detours._running_days).
-_FEW_DAYS = 4
+# start -- by date, a read every trip shares; past that, those its trip's
+# service runs on are found first, by reads of its own (see
+# _Detours._running_days). Two weeks: a board of a few days reads its
+# trips' days as it would without the detour.
+_FEW_DAYS = 16
 _ONE_DAY_SECS = 86_400
 # Datetime's last whole second, in seconds from its first instant.
 _LAST_SECOND = date.max.toordinal() * _ONE_DAY_SECS - 1
@@ -3930,13 +3932,13 @@ class _Detours:
         """Return each family's dates at its places its trip's service runs on.
 
         Up to ``_FEW_DAYS`` of a family's, all: each is read where it
-        starts anyway, which says whether it runs. Past that, those its
-        service runs on are found first among its entity's dates at its
-        places (:class:`RunDayIndex`, all in one read), so a family's days
-        cost the days it runs and those its search passes over there,
-        never each one its entity lists -- a service per date, as feeds
-        listing every trip's dates in calendar_dates often have, running
-        on one of them.
+        starts anyway, which says whether it runs, by date -- a read
+        every trip shares. Past that, those its service runs on are found
+        first among its entity's dates at its places (:class:`RunDayIndex`,
+        all in one read), so a family's days cost the days it runs and
+        those its search passes over there, never each one its entity
+        lists -- a service per date, as feeds listing every trip's dates
+        in calendar_dates often have, running on one of them.
         """
         many = [
             sum(high - low for low, high in places) > _FEW_DAYS
