@@ -4195,6 +4195,57 @@ def test_an_entity_s_days_read_only_its_trips_services_exceptions() -> None:
     assert _services_with_exceptions(400) < 100_000
 
 
+def _two_days_apart(gap: int) -> int:
+    """Steps POPUP's alert scope takes: 100 trips of one service, run by
+    exceptions on every day of ten years; 100 entities, each sending a
+    trip of its own by POPUP on two days ``gap`` days apart.
+    """
+    first = date(2026, 1, 1)
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S,P{k},Plain\n" for k in range(100)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(100)
+        ),
+        calendar_dates="service_id,date,exception_type\n"
+        + "".join(f"S,{first + timedelta(days=day):%Y%m%d},1\n" for day in range(3650)),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    for k in range(100):
+        days = [first + timedelta(days=k), first + timedelta(days=k + gap)]
+        _popup_on(message, f"e{k}", days)
+        message.entity[-1].trip_modifications.selected_trips[0].trip_ids[0] = f"P{k}"
+    entries = []
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [scope] = await handle._board_scopes([(("POPUP",), ("R",))], [message])
+        entries.append(scope.entries)
+
+    index = _build_index_from_files(files)
+    _, taken = steps_taken(lambda: _run(index, body, message), budget=10**8)
+    assert any(entry[-1] == "POPUP" for entry in entries[0])
+    return taken
+
+
+def test_an_entity_s_days_read_its_service_s_exceptions_on_those_days_alone() -> None:
+    """100 entities each send a trip by POPUP on two days 3000 days apart,
+    its service run by exceptions every day: each reads the exceptions
+    on its two days alone, not on every day between them.
+    """
+    # About 218,000 steps either way; 1,410,000 days apart when the days
+    # read every exception between their first and last: entities times
+    # the days between.
+    assert _two_days_apart(3000) < 1.5 * _two_days_apart(1)
+
+
 def _delayed_for_days(n: int) -> int:
     """Steps a board at S0 takes, 07:50 to 08:20 on the last of n days: one
     entity delays n trips from S2 on by n days, on each of the n days, and
