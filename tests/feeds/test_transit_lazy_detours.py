@@ -5139,6 +5139,71 @@ def test_an_open_board_reads_a_weekend_entity_s_trips_on_the_days_it_reaches() -
     assert ops < 1_000_000
 
 
+@pytest.mark.parametrize(("days", "indexed"), [(7, False), (60, True)])
+def test_a_board_of_a_few_days_reads_its_trips_days_by_date(
+    days: int, indexed: bool
+) -> None:
+    """Ten trips, each of its own weekday service with no calendar; one
+    entity sends every one by POPUP on each of 120 days. POPUP's board
+    of a week reads each trip's days by date, as every trip shares --
+    never indexing the entity's dates to find where each service runs
+    first, a read of its own; a board of two months does.
+    """
+    first = date(2026, 1, 5)  # a Monday
+    every = [first + timedelta(days=day) for day in range(120)]
+    files = _feed(
+        stops=_STOPS,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        + "".join(f"R,S{k},P{k},Plain\n" for k in range(10)),
+        stop_times=_HEADER
+        + "".join(
+            f"P{k},08:00:00,08:00:00,S0,1\nP{k},08:10:00,08:10:00,S1,2\n"
+            for k in range(10)
+        ),
+        calendar_dates="service_id,date,exception_type\n"
+        + "".join(
+            f"S{k},{day:%Y%m%d},1\n"
+            for k in range(10)
+            for day in every
+            if day.weekday() < 5
+        ),
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    stop = message.entity.add(id="popup").stop
+    stop.stop_id = "POPUP"
+    stop.stop_lat = 1.0
+    stop.stop_lon = 1.0
+    _popup_on(message, "every", every)
+    named = message.entity[-1].trip_modifications.selected_trips[0].trip_ids
+    del named[:]
+    named.extend(f"P{k}" for k in range(10))
+    index = _build_index_from_files(files)
+    built: list[int] = []
+    run_day_index = index.run_day_index
+
+    def counted(dates: Sequence[date]) -> Any:
+        built.append(len(dates))
+        return run_day_index(dates)
+
+    index.run_day_index = counted  # type: ignore[method-assign]
+    start = datetime(2026, 2, 2, tzinfo=UTC)  # a Monday
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [rows] = await handle.get_arrivals(
+            [ArrivalsQuery(["POPUP"], limit=None)],
+            start=start,
+            end=start + timedelta(days=days),
+        )
+        weekdays = sum(
+            (start + timedelta(days=day)).weekday() < 5 for day in range(days)
+        )
+        assert len(rows) == 10 * weekdays
+
+    _run(index, body, message)
+    assert bool(built) is indexed
+
+
 def test_the_runs_a_group_s_listing_entities_name_are_found_by_their_starts() -> None:
     """An entity sends every run of P on three days; later ones name P's
     run starting at 100 on the second day, and at 200 on the third. Each

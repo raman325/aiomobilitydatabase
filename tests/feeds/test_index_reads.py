@@ -244,6 +244,37 @@ def test_a_service_s_exceptions_are_read_only_on_the_days_searched_each_once() -
         index.close()
 
 
+def test_a_service_s_exceptions_once_more_than_the_days_are_looked_up_by_day() -> None:
+    """Every third January day from the 1st, and a service with no
+    calendar ADDED on each day between: its rows between the first days
+    read outnumber those days, so each later read looks its days up at
+    once, without reading the rows between them first."""
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "AT,08:00:00,08:00:00,S0,1\nAT,08:10:00,08:10:00,S1,2\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(f"A,{day:%Y%m%d},1\n" for n, day in enumerate(january) if n % 3),
+        )
+    )
+    statements: list[str] = []
+    try:
+        days = index.run_day_index(january[::3])
+        assert days.first("A", 0, 4) is None  # sought: passing over four
+        index._conn.set_trace_callback(statements.append)
+        assert days.first("A", 4, 8) is None
+        assert days.exceptions["A"].dense
+        assert sum("BETWEEN" in sql for sql in statements) == 1
+        assert days.first("A", 8) is None
+        assert sum("BETWEEN" in sql for sql in statements) == 1
+        assert sum(" IN (" in sql for sql in statements) == 2
+    finally:
+        index._conn.set_trace_callback(None)
+        index.close()
+
+
 @given(data=st.data())
 @settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_a_service_s_first_day_is_the_first_it_runs_on(
