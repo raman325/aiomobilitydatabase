@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import re
+import sqlite3
 import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
@@ -705,24 +707,26 @@ def test_tied_journeys_are_first_and_last_by_trip(
 
 
 # A pair's second board, of a day running S, with one journey there, and
-# N, whose 2,000 calls at the origin reach elsewhere. Were N sought again
-# each board, its calls would be read for the first that reaches the
-# destination: 46,200 SQLite ops. The pair remembers N has none: 200.
+# N, whose 2,000 trips call at both stops the other way round. Were N
+# sought again each board, its calls at the origin would be read for the
+# first that reaches the destination, all of them: 46,200 SQLite ops. The
+# pair remembers N has none: 200.
 _NO_JOURNEY_OPS = 4_000
 
 
 def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
-    """A service running at the origin but never on to the destination is
-    remembered as such: the pair's next board doesn't seek it again."""
+    """A service calling at both stops but never from the origin on to the
+    destination is remembered as such: the pair's next board doesn't seek
+    it again."""
     index = _build_index_from_files(
         _feed(
-            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\nC,C,0,0\n",
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
             trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\n"
             + "".join(f"R,N,N{i},H\n" for i in range(2_000)),
             stop_times=_HEADER
             + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
             + "".join(
-                f"N{i},{clock},{clock},A,1\nN{i},{clock},{clock},C,2\n"
+                f"N{i},{clock},{clock},B,1\nN{i},{clock},{clock},A,2\n"
                 for i in range(2_000)
                 for clock in [_clock(12 * 3600 + 5 * i)]
             ),
@@ -744,6 +748,204 @@ def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
     assert [(row.trip_id, row.is_first, row.is_last) for row in rows] == [
         ("T", True, True)
     ]
+
+
+def _a_service_a_route(routes: int) -> StaticIndex:
+    """Routes R0.. each run daily by a service of their own (V0..), a trip
+    every ten minutes from 06:00 to 18:00 from the shared stop T to the
+    route's own stop (R0..).
+
+    Warmed by a board the other way, which has no journey.
+    """
+    trips = [(r, k) for r in range(routes) for k in range(72)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nT,T,0,0\n"
+            + "".join(f"R{r},R{r},0,0\n" for r in range(routes)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"X{r},V{r},X{r}T{k},H\n" for r, k in trips),
+            stop_times=_HEADER
+            + "".join(
+                f"X{r}T{k},{_clock(secs)},{_clock(secs)},T,1\n"
+                f"X{r}T{k},{_clock(secs + 600)},{_clock(secs + 600)},R{r},2\n"
+                for r, k in trips
+                for secs in [6 * 3600 + 600 * k + r]
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(f"V{r},1,1,1,1,1,1,1,20260101,20261231\n" for r in range(routes)),
+        )
+    )
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    assert not index.upcoming_trips("R0", "T", start, timedelta(hours=1))
+    return index
+
+
+# A first board from the shared stop T to one route's own, of 20 routes a
+# service each: every other route's service calls at T too, 72 times. Each
+# used to be sought for its first and last journey there, all its calls at
+# T read for one reaching the route's stop: 37,000 SQLite ops. Now each is
+# looked for at the route's stop first, one seek, and found to call there
+# never: 5,100.
+_ONE_ROUTE_OPS = 15_000
+
+
+def test_a_pair_seeks_only_the_services_calling_at_both_stops() -> None:
+    """A pair's first and last are sought among the services calling at
+    both its stops, not every service running at its origin."""
+    index = _a_service_a_route(20)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_trips("T", "R0", start, timedelta(hours=1)),
+            budget=_ONE_ROUTE_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 7
+
+
+# Boards from T to each of 20 routes' own stops, polled twice, an index
+# remembering as many services as there are pairs. Each pair used to
+# remember every service running, 20 each: one pair at a time fit, and each
+# board sought its 20 services again -- 741,400 SQLite ops a poll. Now each
+# remembers its route's alone, so all 20 fit: 99,200 the second poll.
+_ROUTES_POLL_OPS = 300_000
+
+
+def test_pairs_remember_only_the_services_calling_at_both_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each pair remembers the services calling at both its stops alone: a
+    service a route leaves each pair one to remember, not every one."""
+    monkeypatch.setattr(static_index, "_PAIR_SERVICES_REMEMBERED", 20)
+    index = _a_service_a_route(20)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+
+    def poll() -> int:
+        return sum(
+            len(index.upcoming_trips("T", f"R{r}", start, timedelta(hours=1)))
+            for r in range(20)
+        )
+
+    try:
+        assert poll() == 121
+        rows, _ops = sql_ops_taken(index._conn, poll, budget=_ROUTES_POLL_OPS)
+        remembered = {
+            pair: journeys.size() for pair, journeys in index._pair_journeys.items()
+        }
+    finally:
+        index.close()
+    assert rows == 121
+    assert remembered == {("T", f"R{r}"): 1 for r in range(20)}
+
+
+def _a_service_a_trip_a_date(dates: int) -> StaticIndex:
+    """Trips along S0..S9, a minute apart, leaving S0 every ten minutes
+    from 05:00 to 28:50, each run by a service of its own on one of
+    ``dates`` dates a week apart from _DAY (calendar_dates only), each
+    date's trips at the same times. And 400 services more on _DAY, each with one call at
+    Z: so many that seeking a board's stops' calls by service costs more
+    than scanning them, other dates' calls in its hour included.
+
+    Warmed by a board at Z.
+    """
+    trips = [(n, k) for n in range(dates) for k in range(144)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nZ,Z,0,0\n"
+            + "".join(f"S{s},S{s},0,0\n" for s in range(10)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"R,V{n}_{k},T{n}_{k},H\n" for n, k in trips)
+            + "".join(f"R,Z{f},Z{f},H\n" for f in range(400)),
+            stop_times=_HEADER
+            + "".join(
+                f"T{n}_{k},{clock},{clock},S{s},{s + 1}\n"
+                for n, k in trips
+                for s in range(10)
+                for clock in [_clock(5 * 3600 + 600 * k + 60 * s)]
+            )
+            + "".join(
+                f"Z{f},{_clock(3600 + f)},{_clock(3600 + f)},Z,1\n" for f in range(400)
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(
+                f"V{n}_{k},{_DAY + timedelta(weeks=n):%Y%m%d},1\n" for n, k in trips
+            )
+            + "".join(f"Z{f},{_DAY:%Y%m%d},1\n" for f in range(400)),
+        )
+    )
+    index.upcoming_departures(["Z"], None, _DAY_START, timedelta(hours=1))
+    return index
+
+
+# A board scanning its stops' calls in its hour (10 stops, 61 departures;
+# or a journey board from S0 to S9, 7 journeys) passes over 19 other dates'
+# calls there: 1,159 at the stops, 133 at the origin. Each used to be read
+# whole and joined to its trip (and, for a journey, to its destination
+# call) before being let go: 31 SQLite ops each on the board, 74 on the
+# journeys. Now each is counted, then passed over in the index: 15 and 20.
+_PASSED_OVER_OPS = {"departures": 22, "journeys": 40}
+
+
+@pytest.mark.parametrize("board", ["departures", "journeys"])
+def test_a_scan_passes_over_the_other_services_calls(board: str) -> None:
+    """A board scanning its stops' calls keeps its services' alone as it
+    reads them: another date's call costs a few SQLite ops, never its row
+    read and joined."""
+    start = _DAY_START + timedelta(hours=8)
+    stops = [f"S{s}" for s in range(10)]
+
+    def ops(dates: int) -> int:
+        index = _a_service_a_trip_a_date(dates)
+        try:
+            rows, taken = sql_ops_taken(
+                index._conn,
+                lambda: (
+                    index.upcoming_departures(stops, None, start, timedelta(hours=1))
+                    if board == "departures"
+                    else index.upcoming_trips("S0", "S9", start, timedelta(hours=1))
+                ),
+                budget=10**9,
+            )
+        finally:
+            index.close()
+        assert len(rows) == {"departures": 61, "journeys": 7}[board]
+        return taken
+
+    passed_over = {"departures": 19 * 61, "journeys": 19 * 7}[board]
+    assert ops(20) - ops(1) <= _PASSED_OVER_OPS[board] * passed_over
+
+
+# The board at 10 stops above, of 20 dates' trips, on a connection binding
+# 60 variables a statement: its 544 service keys are bound 48 at a time,
+# so a scan of its stops' calls (1,220 in the hour) would run once a
+# slice, 12 times: 184,400 SQLite ops. The seeks by service (5,440) are
+# shared among the slices, so the stops' calls are counted against them
+# over the slices, and sought: 80,600.
+_SLICED_OPS = 120_000
+
+
+def test_a_scan_counts_once_a_slice_of_its_keys() -> None:
+    """A read whose keys are bound in slices scans its stops' calls once a
+    slice, and so seeks them by service when that costs less."""
+    index = _a_service_a_trip_a_date(20)
+    index._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 60)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(
+                [f"S{s}" for s in range(10)],
+                None,
+                _DAY_START + timedelta(hours=8),
+                timedelta(hours=1),
+            ),
+            budget=_SLICED_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 61
 
 
 @pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])
@@ -794,3 +996,113 @@ def test_runs_are_read_by_their_trips() -> None:
     finally:
         index.close()
     assert len(departures) == len(trips) == 3
+
+
+def _a_frequency_trip_a_service(trips: int) -> StaticIndex:
+    """A frequency trip F from S to D, every ten minutes from 06:00 to
+    20:00 on _DAY, by service V; and ``trips`` more the same way from stops
+    Z0.. to D, each by a service of its own: so many services running
+    templates that seeking S's template calls by each costs more than
+    scanning its one.
+
+    Warmed by a board at D.
+    """
+    others = range(trips)
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nS,S,0,0\nD,D,0,0\n"
+            + "".join(f"Z{n},Z{n},0,0\n" for n in others),
+            trips="route_id,service_id,trip_id,trip_headsign\nR,V,F,H\n"
+            + "".join(f"R,W{n},G{n},H\n" for n in others),
+            stop_times=_HEADER
+            + "F,06:00:00,06:00:00,S,1\nF,06:10:00,06:10:00,D,2\n"
+            + "".join(
+                f"G{n},06:00:00,06:00:00,Z{n},1\nG{n},06:10:00,06:10:00,D,2\n"
+                for n in others
+            ),
+            frequencies="trip_id,start_time,end_time,headway_secs\n"
+            + "".join(
+                f"{trip},06:00:00,20:00:00,600\n"
+                for trip in ["F", *(f"G{n}" for n in others)]
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(
+                f"{service},{_DAY:%Y%m%d},1\n"
+                for service in ["V", *(f"W{n}" for n in others)]
+            ),
+        )
+    )
+    index.upcoming_departures(["D"], None, _DAY_START, timedelta(hours=1))
+    return index
+
+
+# An hour's board at S, its one template call repeated 7 times (or an
+# hour's journeys from S to D, 7), of 1,001 services running templates.
+# Scanned with the services' keys as a seek column, SQLite would seek S's
+# template calls of each: 17,100 SQLite ops. Scanned with them passing
+# over the call: 10,100, most of it the day's calendar rows.
+_TEMPLATE_SCAN_OPS = 14_000
+
+
+@pytest.mark.parametrize("board", ["departures", "journeys"])
+def test_a_template_scan_never_seeks_by_service(board: str) -> None:
+    """A board scanning a stop's template calls passes over the other
+    services' there, never seeking the stop's calls of each service."""
+    index = _a_frequency_trip_a_service(1_000)
+    start = _DAY_START + timedelta(hours=8)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: (
+                index.upcoming_departures(["S"], None, start, timedelta(hours=1))
+                if board == "departures"
+                else index.upcoming_trips("S", "D", start, timedelta(hours=1))
+            ),
+            budget=_TEMPLATE_SCAN_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 7
+
+
+# A read of calls (stored or a template's) not naming its index, and its
+# alias: a stop's calls are indexed by service and by departure, and which
+# the planner reads them by is the library's to say, not the feed's.
+_UNNAMED = re.compile(
+    r"\b(?:FROM|JOIN) (?:template_)?stop_times"
+    r"(?: (?!(?:INDEXED|WHERE|JOIN|ON|GROUP|ORDER|LIMIT)\b)(\w+))?+(?! INDEXED)"
+)
+
+
+def test_every_read_of_calls_at_stops_names_its_index() -> None:
+    """Every statement reading calls by their stop names the index it reads
+    them by: boards, journeys, the routes and headsigns serving stops, and
+    the latest departure a board's filters or a pair can have."""
+    index = _a_service_a_route(3)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    seen: list[str] = []
+    index._conn.set_trace_callback(seen.append)
+    try:
+        index.upcoming_departures(["T", "R1"], None, start, timedelta(hours=1))
+        index.upcoming_trips("T", "R1", start, timedelta(hours=1))
+        index.routes_serving("T")
+        index.route_ids_serving_stops(["T", "R1"])
+        index.route_calls(stop_ids=["T"], route_ids=["X1"])
+        index.headsigns_serving("T", "X1")
+        index.departures_ceiling(["T"])
+        index.journeys_ceiling("T", "R1")
+    finally:
+        index._conn.set_trace_callback(None)
+        index.close()
+    unnamed = [
+        sql
+        for sql in seen
+        for match in _UNNAMED.finditer(sql)
+        if re.search(
+            rf"(?<![\w.]){re.escape(match[1] + '.') if match[1] else ''}"
+            r"stop_id (?:=|IN) ",
+            sql,
+        )
+    ]
+    assert seen
+    assert unnamed == []
