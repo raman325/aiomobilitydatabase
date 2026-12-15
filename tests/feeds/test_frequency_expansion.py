@@ -732,6 +732,13 @@ def _stored_key(
     return key
 
 
+def _past(when: datetime | None, shift: timedelta) -> datetime | None:
+    """A call's time moved to a run's start; untimed past datetime's last."""
+    if when is None or when > datetime.max.replace(tzinfo=when.tzinfo) - shift:
+        return None
+    return when + shift
+
+
 def _slot_runs(
     pair: _Pair,
     by_template: dict[str, list[str]],
@@ -760,8 +767,8 @@ def _slot_runs(
                         calls=[
                             dataclasses.replace(
                                 call,
-                                arrival=call.arrival and call.arrival + shift,
-                                departure=call.departure and call.departure + shift,
+                                arrival=_past(call.arrival, shift),
+                                departure=_past(call.departure, shift),
                             )
                             for call in calls[0].calls
                         ],
