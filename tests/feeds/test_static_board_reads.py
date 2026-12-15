@@ -13,6 +13,8 @@ so a short board never reads another date's. Counted in SQLite's own work
 from __future__ import annotations
 
 import contextlib
+import gc
+import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -242,9 +244,11 @@ def _in_board_order(rows: list[Any]) -> list[Any]:
 
 
 @contextlib.contextmanager
-def _plans(by_service: bool | None) -> Iterator[None]:
-    """Read by the plan given: seeking by service or scanning by stop
-    (None: whichever costs less)."""
+def _plans(by_service: bool | None, sought: int, calls: int) -> Iterator[None]:
+    """Read by the plans given: seeking by service or scanning by stop
+    (None: whichever costs less), sought first and last for days running up
+    to ``sought`` services, read whole for services with up to ``calls``
+    calls each."""
     with contextlib.ExitStack() as stack:
         if by_service is not None:
             stack.enter_context(
@@ -252,6 +256,10 @@ def _plans(by_service: bool | None) -> Iterator[None]:
                     StaticIndex, "_seeks_by_service", lambda *_: by_service
                 )
             )
+        stack.enter_context(mock.patch.object(static_index, "_SERVICES_SOUGHT", sought))
+        stack.enter_context(
+            mock.patch.object(static_index, "_CALLS_PER_SOUGHT_SERVICE", calls)
+        )
         yield
 
 
@@ -265,6 +273,8 @@ def _plans(by_service: bool | None) -> Iterator[None]:
     stop_picks=st.lists(st.integers(0, 10), min_size=1, max_size=3),
     skipping=st.booleans(),
     by_service=st.sampled_from([None, True, False]),
+    sought=st.sampled_from([0, 1, 64]),
+    calls=st.sampled_from([0, 2, 10**9]),
 )
 def test_a_window_answers_as_its_days_read_one_by_one(
     *,
@@ -276,6 +286,8 @@ def test_a_window_answers_as_its_days_read_one_by_one(
     stop_picks: list[int],
     skipping: bool,
     by_service: bool | None,
+    sought: int,
+    calls: int,
 ) -> None:
     """Read once for the window, a board and a journey board answer what
     reading each of their days alone answers, by whichever plans read them:
@@ -304,7 +316,7 @@ def test_a_window_answers_as_its_days_read_one_by_one(
         departures = _in_board_order(index._departures_in(days, **board))
         event(f"departures: {min(len(departures), 2)}+")
         event(f"repetitions: {any(row.start_secs is not None for row in departures)}")
-        with _plans(by_service):
+        with _plans(by_service, sought, calls):
             assert _in_board_order(index._departures_in(days, **board)) == departures
             assert (
                 _in_board_order(
@@ -318,16 +330,19 @@ def test_a_window_answers_as_its_days_read_one_by_one(
             )
         for destination in rest or [origin]:
             pair = {"origin_stop_id": origin, "destination_stop_id": destination}
-            index._pair_extremes_of.clear()
+            index._pair_journeys.clear()
+            index._pair_services = 0
             journeys = _in_board_order(index._trips_in(days, skip=skip, **pair))
             event(f"journeys: {min(len(journeys), 2)}+")
-            with _plans(by_service):
-                index._pair_extremes_of.clear()
+            with _plans(by_service, sought, calls):
+                index._pair_journeys.clear()
+                index._pair_services = 0
                 assert (
                     _in_board_order(index._trips_in(days, skip=skip, **pair))
                     == journeys
                 )
-                index._pair_extremes_of.clear()
+                index._pair_journeys.clear()
+                index._pair_services = 0
                 assert (
                     _in_board_order(
                         [
@@ -435,32 +450,69 @@ def test_a_day_s_first_and_last_count_every_service_running() -> None:
         index.close()
 
 
-def test_an_index_remembers_the_latest_pairs_only(
+@pytest.mark.parametrize("sought", [0, 64])
+def test_a_day_s_first_and_last_count_its_repetitions(
+    monkeypatch: pytest.MonkeyPatch, sought: int
+) -> None:
+    """A frequency trip's repetitions count for the day's first and last
+    whichever way they are found: its services each sought, or the day
+    read in time order (a day running more services than are sought)."""
+    monkeypatch.setattr(static_index, "_SERVICES_SOUGHT", sought)
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
+            trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\nR,S,F,H\n",
+            stop_times=_HEADER + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
+            "F,00:00:00,00:00:00,A,1\nF,00:10:00,00:10:00,B,2\n",
+            frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+            "F,06:00:00,07:00:00,3600,1\n",
+        )
+    )
+    try:
+        flags = [
+            (row.trip_id, row.is_first, row.is_last)
+            for row in index.upcoming_trips(
+                "A", "B", datetime(2026, 6, 2, 7, 30, tzinfo=UTC), timedelta(hours=1)
+            )
+        ]
+    finally:
+        index.close()
+    assert flags == [("T", False, True)]
+
+
+def test_an_index_remembers_the_pairs_latest_asked_about(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each pair's first and last are kept for the boards that poll it, the
-    oldest let go past the pairs an index keeps -- and read again, the same,
-    when asked for once more."""
-    monkeypatch.setattr(static_index, "_PAIRS_REMEMBERED", 1)
+    """Each pair's first and last are kept for the boards that poll it, up
+    to the services an index remembers: the pair least recently asked about
+    is let go past them -- a pair asked about again is the latest, however
+    long ago it was first -- and read again, the same, when asked for once
+    more."""
+    monkeypatch.setattr(static_index, "_PAIR_SERVICES_REMEMBERED", 2)
     index = _daily(
         "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\nT,08:20:00,08:20:00,C,3\n"
     )
     start = datetime(2026, 6, 2, tzinfo=UTC)
 
-    def flags(destination: str) -> list[tuple[str, bool, bool]]:
+    def flags(origin: str, destination: str) -> list[tuple[str, bool, bool]]:
         return [
             (row.trip_id, row.is_first, row.is_last)
             for row in index.upcoming_trips(
-                "A", destination, start, timedelta(hours=23)
+                origin, destination, start, timedelta(hours=23)
             )
         ]
 
     try:
-        first = flags("B")
-        assert flags("C") == first == [("T", True, True)]
-        assert list(index._pair_extremes_of) == [("A", "C")]
-        assert flags("B") == first
-        assert list(index._pair_extremes_of) == [("A", "B")]
+        first = flags("A", "B")
+        assert flags("A", "C") == first == [("T", True, True)]
+        assert flags("A", "B") == first
+        assert flags("B", "C") == first
+        assert list(index._pair_journeys) == [("A", "B"), ("B", "C")]
+        assert flags("A", "C") == first
+        assert list(index._pair_journeys) == [("B", "C"), ("A", "C")]
+        monkeypatch.setattr(static_index, "_PAIR_SERVICES_REMEMBERED", 0)
+        assert flags("A", "B") == first
+        assert not index._pair_journeys
     finally:
         index.close()
 
@@ -558,6 +610,142 @@ def test_a_board_maps_its_day_s_services_once(shape: str) -> None:
     assert len(rows) == 31
 
 
+# A pair's first journey board, cold: 600 trips a day, each from S0 to S1.
+# Every journey of the day used to be read for each service's first and
+# last: 23,000 SQLite ops by a service a day, 44,600 by a service a trip.
+# Now a day's few services are each sought for theirs (3,400), and a day's
+# many have its first and last read in time order (11,200).
+_COLD_JOURNEYS_OPS = 15_000
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_pair_s_first_board_reads_its_day_s_ends_alone(shape: str) -> None:
+    """The first board of a pair reads its window's journeys and its days'
+    first and last, not every journey of its days."""
+    index = _many_trips(600, 2, 120, shape=shape)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_trips(
+                "S0", "S1", _DAY_START + timedelta(hours=8), timedelta(hours=1)
+            ),
+            budget=_COLD_JOURNEYS_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 31
+    assert not any(row.is_first or row.is_last for row in rows)
+
+
+# The memory an index keeps for 45 pairs' boards, of a day with a service
+# a trip, 400 of them: each pair used to remember every service running,
+# 5.2 MB over all. Now it remembers none (29 kB is the boards' own): a day
+# with that many has its first and last read in time order, each board.
+_PAIRS_MEMORY = 200_000
+
+
+def test_a_day_with_a_service_a_trip_leaves_no_pair_memory() -> None:
+    """Polling many pairs of a feed with a service a trip keeps no service
+    per pair."""
+    index = _many_trips(400, 10, 120, shape="a service a trip")
+    start = _DAY_START + timedelta(hours=8)
+    pairs = [(f"S{a}", f"S{b}") for a in range(10) for b in range(a + 1, 10)]
+    try:
+        index.upcoming_trips("S9", "S0", start, timedelta(hours=1))
+        gc.collect()
+        tracemalloc.start()
+        try:
+            before, _peak = tracemalloc.get_traced_memory()
+            for origin, destination in pairs:
+                assert index.upcoming_trips(
+                    origin, destination, start, timedelta(hours=1)
+                )
+            gc.collect()
+            after, _peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    finally:
+        index.close()
+    assert after - before < _PAIRS_MEMORY
+
+
+@pytest.mark.parametrize(
+    ("sought", "calls"), [(64, 0), (64, 10**9), (0, 0)], ids=["seek", "read", "order"]
+)
+def test_tied_journeys_are_first_and_last_by_trip(
+    monkeypatch: pytest.MonkeyPatch, sought: int, calls: int
+) -> None:
+    """Journeys of one service leaving together: the day's first is the
+    least trip id, its last the greatest, however they are found -- each
+    service's ends sought in time order, its journeys all read, or the day
+    read in time order -- in whatever order their trips are stored."""
+    monkeypatch.setattr(static_index, "_SERVICES_SOUGHT", sought)
+    monkeypatch.setattr(static_index, "_CALLS_PER_SOUGHT_SERVICE", calls)
+    index = _daily(
+        "".join(
+            f"{trip},08:00:00,08:00:00,A,1\n{trip},08:10:00,08:10:00,B,2\n"
+            for trip in ["T2", "T1", "T4", "T3"]
+        )
+    )
+    try:
+        flags = [
+            (row.trip_id, row.is_first, row.is_last)
+            for row in index.upcoming_trips(
+                "A", "B", datetime(2026, 6, 2, 7, tzinfo=UTC), timedelta(hours=2)
+            )
+        ]
+    finally:
+        index.close()
+    assert flags == [
+        ("T1", True, False),
+        ("T2", False, False),
+        ("T3", False, False),
+        ("T4", False, True),
+    ]
+
+
+# A pair's second board, of a day running S, with one journey there, and
+# N, whose 2,000 calls at the origin reach elsewhere. Were N sought again
+# each board, its calls would be read for the first that reaches the
+# destination: 46,200 SQLite ops. The pair remembers N has none: 200.
+_NO_JOURNEY_OPS = 4_000
+
+
+def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
+    """A service running at the origin but never on to the destination is
+    remembered as such: the pair's next board doesn't seek it again."""
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\nC,C,0,0\n",
+            trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\n"
+            + "".join(f"R,N,N{i},H\n" for i in range(2_000)),
+            stop_times=_HEADER
+            + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
+            + "".join(
+                f"N{i},{clock},{clock},A,1\nN{i},{clock},{clock},C,2\n"
+                for i in range(2_000)
+                for clock in [_clock(12 * 3600 + 5 * i)]
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(f"{s},1,1,1,1,1,1,1,20260101,20261231\n" for s in "SN"),
+        )
+    )
+    start = datetime(2026, 6, 2, 7, tzinfo=UTC)
+    try:
+        assert index.upcoming_trips("A", "B", start, timedelta(hours=2))
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_trips("A", "B", start, timedelta(hours=2)),
+            budget=_NO_JOURNEY_OPS,
+        )
+    finally:
+        index.close()
+    assert [(row.trip_id, row.is_first, row.is_last) for row in rows] == [
+        ("T", True, True)
+    ]
+
+
 @pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])
 def test_a_loop_trip_s_calls_together_board_in_its_order(by_service: bool) -> None:
     """A trip calling at a stop twice at one time boards those calls in
@@ -568,7 +756,7 @@ def test_a_loop_trip_s_calls_together_board_in_its_order(by_service: bool) -> No
     )
     start = datetime(2026, 6, 2, 7, tzinfo=UTC)
     try:
-        with _plans(by_service):
+        with _plans(by_service, 64, 2):
             every = index.upcoming_departures(["A"], None, start, timedelta(hours=2))
             first = index.upcoming_departures(
                 ["A"], None, start, timedelta(hours=2), per_stop_limit=1

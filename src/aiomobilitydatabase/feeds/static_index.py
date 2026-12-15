@@ -1723,17 +1723,47 @@ def _skips_by_day(
 # service would be over this (see StaticIndex._seeks_by_service).
 _SEEKS_PER_CALL = 4
 
-# The stop pairs whose journeys' first and last per service an index keeps
-# (see StaticIndex._pair_extremes): a handle's journey boards, many times
-# over; the oldest is let go past it.
-_PAIRS_REMEMBERED = 256
+# A service with up to this many calls (on average) at a stop pair's
+# origin has its first and last journey there found among all its journeys
+# read; one with more, by seeking its first and last in time order (see
+# StaticIndex._seek_extremes).
+_CALLS_PER_SOUGHT_SERVICE = 2
+
+# A day running up to this many services has each sought for its first
+# and last journey at a stop pair, and remembered for the pair; a day
+# running more has its first and last read in time order instead, never
+# remembered (see StaticIndex._first_and_last_of).
+_SERVICES_SOUGHT = 64
+
+# The services an index remembers, over all stop pairs, the first and last
+# journey of, or that they have none (see StaticIndex._first_and_last_of):
+# a handle's journey boards, many times over. The pair least recently
+# asked about is let go past it.
+_PAIR_SERVICES_REMEMBERED = 8192
 
 # A journey candidate in the order first/last are taken by: the origin's
 # departure (seconds from the day's start), trip id, origin stop_sequence.
 type _PairCandidate = tuple[int, str, int]
 # A service's first and last journey of a stop pair (see
-# StaticIndex._pair_extremes).
+# StaticIndex._first_and_last_of).
 type _PairExtremes = tuple[_PairCandidate, _PairCandidate]
+
+
+@dataclass(slots=True)
+class _PairJourneys:
+    """What an index remembers of one stop pair's journeys, by service.
+
+    ``extremes`` holds each service sought that has a journey at the pair,
+    its first and last; ``without`` each one sought that has none. A
+    service in neither was never sought.
+    """
+
+    extremes: dict[str, _PairExtremes] = dataclass_field(default_factory=dict)
+    without: set[str] = dataclass_field(default_factory=set)
+
+    def size(self) -> int:
+        """Return the services remembered (see _PAIR_SERVICES_REMEMBERED)."""
+        return len(self.extremes) + len(self.without)
 
 
 class _BoardDay(NamedTuple):
@@ -1795,16 +1825,23 @@ def _running_on(days: Sequence[_BoardDay], positions: Sequence[int]) -> set[str]
 
 
 def _first_and_last(
-    extremes: Mapping[str, _PairExtremes | None], active: Iterable[str]
+    extremes: Mapping[str, _PairExtremes], active: set[str]
 ) -> tuple[tuple[str, int], tuple[str, int]]:
     """Return a day's first and last journey identities (trip, origin sequence).
 
     The least first and the greatest last of the day's services that have
-    a journey (see :meth:`StaticIndex._pair_extremes`).
+    a journey (``extremes``: every one there; see
+    :meth:`StaticIndex._first_and_last_of`), found from whichever of the
+    two is smaller.
     """
-    held = [
-        found for service_id in active if (found := extremes[service_id]) is not None
-    ]
+    if len(extremes) <= len(active):
+        held = [found for service_id, found in extremes.items() if service_id in active]
+    else:
+        held = [
+            found
+            for service_id in active
+            if (found := extremes.get(service_id)) is not None
+        ]
     _secs, first_trip, first_sequence = min(first for first, _ in held)
     _secs, last_trip, last_sequence = max(last for _, last in held)
     return (first_trip, first_sequence), (last_trip, last_sequence)
@@ -2697,11 +2734,11 @@ class StaticIndex:
         # _service_keys): read once.
         self._service_key_of: dict[str, int] | None = None
         self._template_services: frozenset[str] = frozenset()
-        # Each stop pair's journeys' first and last per service (see
-        # _pair_extremes): the latest pairs asked about.
-        self._pair_extremes_of: dict[
-            tuple[str, str], dict[str, _PairExtremes | None]
-        ] = {}
+        # Some stop pairs' journeys' first and last per service (see
+        # _first_and_last_of), least recently asked about first, and the
+        # services they remember, together.
+        self._pair_journeys: dict[tuple[str, str], _PairJourneys] = {}
+        self._pair_services = 0
 
     # -- construction ------------------------------------------------------
 
@@ -6298,47 +6335,129 @@ class StaticIndex:
             f"{_USABLE_PAIR_SQL}"
         )
 
-    def _pair_extremes(
-        self, origin_stop_id: str, destination_stop_id: str, services: Iterable[str]
-    ) -> Mapping[str, _PairExtremes | None]:
-        """Return each of ``services``' first and last journey for the pair.
+    def _first_and_last_of(
+        self,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        days: Sequence[_BoardDay],
+        templates: Sequence[_TemplateJourney] | None,
+    ) -> list[tuple[tuple[str, int], tuple[str, int]]]:
+        """Return each day's first and last journey identities for the pair.
 
-        Over the WHOLE service day, not a query's window: a journey is one
-        origin call, which its trip and sequence name (sequences never
-        repeat within a trip), ordered by (departure_secs, trip_id,
-        stop_sequence) -- a total order, so exactly one journey is a day's
-        first and one its last even when departures tie. A frequency
-        trip's origin call counts at its first and last repetition timing
-        both ends. None for a service with no journey. A day's first is
-        the least of its services' firsts, its last the greatest of their
-        lasts (see :func:`_first_and_last`): so each service is read once
-        for the pair, by its own calls at the origin, and remembered for
-        the next query -- never once per day, nor a service no query asks
-        about.
+        Identities are (trip_id, origin stop_sequence), over the WHOLE
+        service day, not a query's window: a journey is one origin call,
+        which its trip and sequence name (sequences never repeat within a
+        trip), ordered by (departure_secs, trip_id, stop_sequence) -- a
+        total order, so exactly one journey is a day's first and one its
+        last even when departures tie. A frequency trip's origin call
+        counts at its first and last repetition timing both ends:
+        ``templates`` holds the pair's frequency journeys of every service
+        the days run, and maybe others' (None: read here). Each day has a
+        journey (callers ask only for days with one).
+
+        A day's first is the least of its services' firsts, its last the
+        greatest of their lasts. A day running up to _SERVICES_SOUGHT
+        services has each sought for its own first and last at the pair,
+        remembered for the pair, or that it has none (see
+        :meth:`_seek_extremes`): so each is read once for the pair, never
+        once a day -- a feed with a service a date runs one a day. A day
+        running more -- a feed with a service a trip -- has its first and
+        last read in time order among its services' calls (see
+        :meth:`_read_first_and_last`), never remembered: the pair would
+        remember a service for each of its journeys.
         """
-        key = (origin_stop_id, destination_stop_id)
-        known = self._pair_extremes_of.get(key)
-        if known is None:
-            if len(self._pair_extremes_of) >= _PAIRS_REMEMBERED:
-                del self._pair_extremes_of[next(iter(self._pair_extremes_of))]
-            known = self._pair_extremes_of[key] = {}
-        new = _ids(service_id for service_id in services if service_id not in known)
-        if not new.values:
-            return known
-        found: dict[str, _PairExtremes | None] = dict.fromkeys(new.values)
+        pair = (origin_stop_id, destination_stop_id)
+        journeys = self._pair_journeys.pop(pair, None)
+        if journeys is None:
+            journeys = _PairJourneys()
+        else:
+            self._pair_services -= journeys.size()
+        sought = [len(day.active) <= _SERVICES_SOUGHT for day in days]
+        new = _running_on(days, [n for n, few in enumerate(sought) if few]).difference(
+            journeys.extremes, journeys.without
+        )
+        many = [n for n, few in enumerate(sought) if not few]
+        if templates is None:
+            templates = self._template_journeys(
+                *pair, new.union(_running_on(days, many))
+            )
+        if new:
+            self._seek_extremes(pair, journeys, new, templates)
+        if journeys.size():
+            # The latest asked about, its services counted again.
+            self._pair_journeys[pair] = journeys
+            self._pair_services += journeys.size()
+            while self._pair_services > _PAIR_SERVICES_REMEMBERED:
+                oldest = next(iter(self._pair_journeys))
+                self._pair_services -= self._pair_journeys.pop(oldest).size()
+        return [
+            _first_and_last(journeys.extremes, day.active)
+            if few
+            else self._read_first_and_last(pair, day, templates)
+            for day, few in zip(days, sought, strict=True)
+        ]
+
+    def _seek_extremes(
+        self,
+        pair: tuple[str, str],
+        journeys: _PairJourneys,
+        services: set[str],
+        templates: Sequence[_TemplateJourney],
+    ) -> None:
+        """Remember each of ``services``' first and last journey at the pair.
+
+        Or that it has none; ``templates`` holds their frequency journeys,
+        and maybe others'. Services with few calls at the origin (up to
+        _CALLS_PER_SOUGHT_SERVICE each, counted first by the index alone)
+        have all their journeys there read; others are sought: a service's
+        first is the first of its origin calls in time order (by the index
+        of its calls at the stop) that reaches the destination, its last
+        the last such, so the seeks read its calls up to its first and from
+        its last, not all of them -- which costs more a service than
+        reading a few calls.
+        """
+        found = journeys.extremes
 
         def add(service_id: str, candidate: _PairCandidate) -> None:
-            first, last = found[service_id] or (candidate, candidate)
+            first, last = found.get(service_id) or (candidate, candidate)
             found[service_id] = (min(first, candidate), max(last, candidate))
 
-        for service_id, *candidate in self._select(
-            "SELECT t.service_id, o.departure_secs, o.trip_id, o.stop_sequence "
-            f"{self._pair_candidates(self._BY_SERVICE['stop_times'])} "
-            f"AND o.service_key IN {_IDS}",
-            [*key, self._service_keys(new.values)],
+        def end(order: str) -> str:
+            return (
+                f"(SELECT o.rowid {candidates} AND o.service_key = s.service_key "
+                f"ORDER BY o.departure_secs {order}, o.trip_id {order}, "
+                f"o.stop_sequence {order} LIMIT 1)"
+            )
+
+        index = self._BY_SERVICE["stop_times"]
+        candidates = self._pair_candidates(index)
+        keys = self._service_keys(services)
+        if self._select(
+            f"SELECT rowid FROM stop_times INDEXED BY {index} "
+            f"WHERE stop_id = ? AND service_key IN {_IDS} LIMIT 1 OFFSET ?",
+            [pair[0], keys, len(keys.values) * _CALLS_PER_SOUGHT_SERVICE],
         ):
-            add(service_id, tuple(candidate))
-        for journey in self._template_journeys(*key, new.values):
+            for service_id, *ends in self._select(
+                "SELECT s.service_id, "
+                "f.departure_secs, f.trip_id, f.stop_sequence, "
+                "l.departure_secs, l.trip_id, l.stop_sequence "
+                f"FROM services s JOIN stop_times f ON f.rowid = {end('ASC')} "
+                f"JOIN stop_times l ON l.rowid = {end('DESC')} "
+                f"WHERE s.service_key IN {_IDS}",
+                [*pair, *pair, keys],
+            ):
+                add(service_id, tuple(ends[:3]))
+                add(service_id, tuple(ends[3:]))
+        else:
+            for service_id, *candidate in self._select(
+                "SELECT t.service_id, o.departure_secs, o.trip_id, o.stop_sequence "
+                f"{candidates} AND o.service_key IN {_IDS}",
+                [*pair, keys],
+            ):
+                add(service_id, tuple(candidate))
+        for journey in templates:
+            if journey.service_id not in services:
+                continue
             for secs, start in _landing_extremes(
                 journey.repetitions, journey.departures, journey.floor
             ):
@@ -6350,8 +6469,50 @@ class StaticIndex:
                         journey.origin[0],
                     ),
                 )
-        known.update(found)
-        return known
+        journeys.without.update(services.difference(found))
+
+    def _read_first_and_last(
+        self,
+        pair: tuple[str, str],
+        day: _BoardDay,
+        templates: Sequence[_TemplateJourney],
+    ) -> tuple[tuple[str, int], tuple[str, int]]:
+        """Return one day's first and last journey identities for the pair.
+
+        Read in time order among the origin's calls of the day's services
+        (by the index of its calls by departure), each end stopping at the
+        first journey found; ``templates`` holds its services' frequency
+        journeys, and maybe others'. Each slice of the services gives its
+        own (see :meth:`_select`); the day's is the extreme of those.
+        """
+        keys = self._service_keys(day.active)
+        candidates: list[_PairCandidate] = []
+        for order in ("ASC", "DESC"):
+            candidates.extend(
+                self._select(
+                    "SELECT o.departure_secs, o.trip_id, o.stop_sequence "
+                    f"{self._pair_candidates(self._BY_STOP['stop_times'])} "
+                    f"AND o.service_key IN {_IDS} "
+                    f"ORDER BY o.departure_secs {order}, o.trip_id {order}, "
+                    f"o.stop_sequence {order} LIMIT 1",
+                    [*pair, keys],
+                )
+            )
+        for journey in templates:
+            if journey.service_id in day.active:
+                candidates.extend(
+                    (
+                        secs,
+                        repetition_trip_id(journey.repetitions.trip_id, start),
+                        journey.origin[0],
+                    )
+                    for secs, start in _landing_extremes(
+                        journey.repetitions, journey.departures, journey.floor
+                    )
+                )
+        _secs, first_trip, first_sequence = min(candidates)
+        _secs, last_trip, last_sequence = max(candidates)
+        return (first_trip, first_sequence), (last_trip, last_sequence)
 
     def _template_journeys(
         self,
@@ -6486,7 +6647,7 @@ class StaticIndex:
         seeking the origin's calls by service or scanning them by stop,
         whichever costs less; the templates' by one; each placed on the
         days whose service runs it and whose window holds its origin
-        departure. First and last of day from :meth:`_pair_extremes`.
+        departure. First and last of day from :meth:`_first_and_last_of`.
         Never a repetition ``skip`` leaves out (see
         :meth:`upcoming_departures`).
         """
@@ -6526,7 +6687,7 @@ class StaticIndex:
                     )
                     if (ride := journey.ride(secs, frequency)) is not None
                 )
-        return self._scheduled_trips(days, placed, *pair)
+        return self._scheduled_trips(days, placed, *pair, templates)
 
     def _trips_on(
         self,
@@ -6559,7 +6720,7 @@ class StaticIndex:
                 if r.trip_id == journey.repetitions.trip_id
                 and (ride := journey.ride(secs, frequency)) is not None
             )
-        return self._scheduled_trips([day], [rows], *pair)
+        return self._scheduled_trips([day], [rows], *pair, None)
 
     def _scheduled_trips(
         self,
@@ -6567,25 +6728,32 @@ class StaticIndex:
         placed: Sequence[Sequence[tuple[Any, ...]]],
         origin_stop_id: str,
         destination_stop_id: str,
+        templates: Sequence[_TemplateJourney] | None,
     ) -> list[ScheduledTrip]:
-        """Return each day's journey rows as trips, flagged first/last of day."""
-        if not any(placed):
+        """Return each day's journey rows as trips, flagged first/last of day.
+
+        ``templates`` as :meth:`_first_and_last_of` takes them.
+        """
+        held = [n for n, rows in enumerate(placed) if rows]
+        if not held:
             return []
-        extremes = self._pair_extremes(
-            origin_stop_id,
-            destination_stop_id,
-            {
-                service_id
-                for day, rows in zip(days, placed, strict=True)
-                if rows
-                for service_id in day.active
-            },
+        ends = dict(
+            zip(
+                held,
+                self._first_and_last_of(
+                    origin_stop_id,
+                    destination_stop_id,
+                    [days[n] for n in held],
+                    templates,
+                ),
+                strict=True,
+            )
         )
         found: list[ScheduledTrip] = []
-        for day, rows in zip(days, placed, strict=True):
+        for n, (day, rows) in enumerate(zip(days, placed, strict=True)):
             if not rows:
                 continue
-            first_key, last_key = _first_and_last(extremes, day.active)
+            first_key, last_key = ends[n]
             for (
                 trip_id,
                 route_id,
@@ -6731,7 +6899,8 @@ class StaticIndex:
         parity): a row is first/last iff it is that day's first/last
         candidate departure for this pair, under the same candidate
         predicate as the rows themselves: from each service's first and
-        last for the pair, read once per pair (see :meth:`_pair_extremes`).
+        last for the pair, read once per pair, or from each day's read in
+        time order (see :meth:`_first_and_last_of`).
         A >24:00:00 departure carries its own service day's flags, and
         frequency repetitions count as ordinary trips -- those ``skip``
         leaves out too (see :meth:`upcoming_departures`): they are left
