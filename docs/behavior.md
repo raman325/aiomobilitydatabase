@@ -226,7 +226,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   have none), and remembered for the pair (up to 8192 services over all
   pairs, the pair least recently asked about let go first). A service
   calling at one of the stops at most is looked for again on each board,
-  at a seek a stop.
+  at a seek or two a stop.
   On a day running more, the day's first and last are read in time order
   among the origin's calls of its services, from each end up to the first
   journey found.

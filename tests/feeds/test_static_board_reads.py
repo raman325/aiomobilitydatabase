@@ -750,6 +750,36 @@ def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
     ]
 
 
+def test_a_pair_remembers_a_frequency_service_with_no_journey_there() -> None:
+    """A service whose trips are all frequency trips, calling at both stops
+    but never from the origin on to the destination, is remembered as
+    such, as a service with stored calls is: the pair's next board doesn't
+    look for it at either stop again."""
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
+            trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\nR,F,G,H\n",
+            stop_times=_HEADER
+            + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
+            + "G,06:00:00,06:00:00,B,1\nG,06:10:00,06:10:00,A,2\n",
+            frequencies="trip_id,start_time,end_time,headway_secs\n"
+            "G,06:00:00,20:00:00,600\n",
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(f"{s},1,1,1,1,1,1,1,20260101,20261231\n" for s in "SF"),
+        )
+    )
+    start = datetime(2026, 6, 2, 7, tzinfo=UTC)
+    try:
+        rows = index.upcoming_trips("A", "B", start, timedelta(hours=2))
+        journeys = index._pair_journeys[("A", "B")]
+        remembered = (set(journeys.extremes), journeys.without)
+    finally:
+        index.close()
+    assert [row.trip_id for row in rows] == ["T"]
+    assert remembered == ({"S"}, {"F"})
+
+
 def _a_service_a_route(routes: int) -> StaticIndex:
     """Routes R0.. each run daily by a service of their own (V0..), a trip
     every ten minutes from 06:00 to 18:00 from the shared stop T to the

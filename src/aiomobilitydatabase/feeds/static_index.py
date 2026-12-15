@@ -6461,8 +6461,8 @@ class StaticIndex:
         remembered for the pair, or that it has none there though calling
         at both stops (see :meth:`_seek_extremes`): so each is read once for
         the pair, never once a day -- a feed with a service a date runs one
-        a day -- and one calling at a stop at most, found so by a seek a
-        stop, is not remembered at all. A day
+        a day -- and one calling at a stop at most, found so by a seek or
+        two a stop, is not remembered at all. A day
         running more -- a feed with a service a trip -- has its first and
         last read in time order among its services' calls (see
         :meth:`_read_first_and_last`), never remembered: the pair would
@@ -6510,12 +6510,12 @@ class StaticIndex:
 
         Or, for one calling at both stops, that it has none; ``templates``
         holds their frequency journeys, and maybe others'. Only a service
-        with calls at both stops can have a stored journey there, so each
-        is first looked for at either stop, one seek a stop (by the index
-        of its calls at a stop); one calling at a stop at most is not
-        remembered -- looked for so again, each board -- unless one of its
-        frequency journeys is. Of those calling at both, those with few
-        calls stored at the origin (up to
+        with calls at both stops can have a journey there, so each is first
+        looked for at either stop, by the index of its calls at a stop: a
+        seek a stop among its stored calls, and one among its templates'
+        where it has none stored there. One calling at a stop at most is
+        not remembered -- looked for so again, each board. Of those calling
+        at both, those with few calls stored at the origin (up to
         _CALLS_PER_SOUGHT_SERVICE each, counted first by the index alone,
         over all of them: see :meth:`_at_least`) have all their stored
         journeys there read;
@@ -6541,15 +6541,16 @@ class StaticIndex:
 
         index = self._BY_SERVICE["stop_times"]
         candidates = self._pair_candidates(index)
-        calls_at = (
-            f"EXISTS (SELECT 1 FROM stop_times INDEXED BY {index} "
+        calls_at = " OR ".join(
+            f"EXISTS (SELECT 1 FROM {calls} INDEXED BY {self._BY_SERVICE[calls]} "
             "WHERE stop_id = ? AND service_key = s.service_key)"
+            for calls in ("stop_times", "template_stop_times")
         )
         calling = dict(
             self._select(
                 "SELECT s.service_id, s.service_key FROM services s "
-                f"WHERE s.service_key IN {_IDS} AND {calls_at} AND {calls_at}",
-                [self._service_keys(services), *pair],
+                f"WHERE s.service_key IN {_IDS} AND ({calls_at}) AND ({calls_at})",
+                [self._service_keys(services), pair[0], pair[0], pair[1], pair[1]],
             )
         )
         keys = _Ids(tuple(sorted(calling.values())))
