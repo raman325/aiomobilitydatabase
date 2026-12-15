@@ -765,3 +765,32 @@ def test_a_loop_trip_s_calls_together_board_in_its_order(by_service: bool) -> No
         index.close()
     assert [row.stop_sequence for row in every] == [1, 3]
     assert [row.stop_sequence for row in first] == [1]
+
+
+# Three runs' departures at S0, and journeys to S1, of 2,000 trips a day by
+# one service. Read by the stops' calls, as SQLite's planner chose with no
+# index named, they cost every call there: 22,000 and 92,300 SQLite ops
+# (18,000 and 22,500 once a stop's calls were indexed by departure too).
+# Read by their trips: 100, and 500 with the day's first and last journey.
+_INSTANCE_OPS = 1_000
+
+
+def test_runs_are_read_by_their_trips() -> None:
+    """A run's calls and journeys are read by its trip, never by its stop's
+    calls, however many there are."""
+    index = _many_trips(2_000, 2, 30, shape="a service a day")
+    runs = [(f"T{i}", _DAY) for i in (5, 600, 1500)]
+    try:
+        departures, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.instance_departures(runs, ["S0"]),
+            budget=_INSTANCE_OPS,
+        )
+        trips, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.instance_trips(runs, "S0", "S1"),
+            budget=_INSTANCE_OPS,
+        )
+    finally:
+        index.close()
+    assert len(departures) == len(trips) == 3

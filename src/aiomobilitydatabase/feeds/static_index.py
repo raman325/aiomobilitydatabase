@@ -6055,7 +6055,7 @@ class StaticIndex:
     ) -> tuple[str, list[object]]:
         """Return a board's call query and its params.
 
-        ``{calls}`` is its table, ``{index}`` an INDEXED BY clause or none.
+        ``{calls}`` is its table, ``{index}`` the index it reads them by.
 
         The timed calls at ``stop_ids`` of trips of ``services`` (their
         keys: see :meth:`_service_keys`; None: any) passing the board's
@@ -6068,7 +6068,7 @@ class StaticIndex:
             "t.wheelchair_accessible, t.bikes_allowed, t.direction_id, "
             "st.pickup_type, st.drop_off_type, st.timepoint, st.stop_headsign, "
             "t.short_name, t.block_id "
-            "FROM {calls} st{index} JOIN trips t ON t.id = st.trip_id "
+            "FROM {calls} st INDEXED BY {index} JOIN trips t ON t.id = st.trip_id "
             f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
         )
         params: list[object] = [_ids(stop_ids)]
@@ -6083,8 +6083,10 @@ class StaticIndex:
             params.append(_ids(headsigns))
         return sql, params
 
-    # The index a read of the calls at stops seeks each service's by, and
-    # the one it scans each stop's by (see _seeks_by_service).
+    # The index a read of the calls at stops seeks each service's by, the
+    # one it scans each stop's by (see _seeks_by_service), and the one a
+    # read of given trips' calls reads by: each read names its own, so no
+    # other index's column (a stop's departures) draws the planner away.
     _BY_SERVICE: Mapping[str, str] = {
         "stop_times": "ix_stop_times_stop_service",
         "template_stop_times": "ix_template_stop_times_stop_service",
@@ -6092,6 +6094,10 @@ class StaticIndex:
     _BY_STOP: Mapping[str, str] = {
         "stop_times": "ix_stop_times_stop_departure",
         "template_stop_times": "ix_template_stop_times_stop_service",
+    }
+    _BY_TRIP: Mapping[str, str] = {
+        "stop_times": "ix_stop_times_trip_sequence",
+        "template_stop_times": "ix_template_stop_times_trip",
     }
 
     def _seeks_by_service(
@@ -6153,7 +6159,7 @@ class StaticIndex:
             stop_ids, route_ids, headsigns, keys if by_service else None
         )
         index = (self._BY_SERVICE if by_service else self._BY_STOP)[calls]
-        sql = sql.format(calls=calls, index=f" INDEXED BY {index}")
+        sql = sql.format(calls=calls, index=index)
         if window is not None:
             sql += " AND st.departure_secs >= ? AND st.departure_secs <= ?"
             params.extend(window)
@@ -6254,13 +6260,17 @@ class StaticIndex:
         rows = [
             row
             for row in self._select(
-                sql.format(calls="stop_times", index=""), [*params, _ids(trip_ids)]
+                sql.format(calls="stop_times", index=self._BY_TRIP["stop_times"]),
+                [*params, _ids(trip_ids)],
             )
             if row[2] in day.active
         ]
         named = self._named_repetitions(trip_ids)
         for row in self._select(
-            sql.format(calls="template_stop_times", index=""),
+            sql.format(
+                calls="template_stop_times",
+                index=self._BY_TRIP["template_stop_times"],
+            ),
             [*params, _ids(r.trip_id for r, _, _ in named.values())],
         ):
             if row[2] not in day.active:
@@ -6316,19 +6326,20 @@ class StaticIndex:
         return rows
 
     @staticmethod
-    def _pair_candidates(index: str | None = None) -> str:
+    def _pair_candidates(index: str) -> str:
         """Return the origin->destination candidates' FROM and WHERE.
 
         Right direction, both ends timed and usable (see _USABLE_PAIR_SQL),
-        the origin's calls read by ``index`` when given. One fragment, so
-        the row queries and the first/last-of-day queries can NEVER drift
-        apart (the flags are only correct if they agree on what a
-        candidate is); each narrows it to the calls it reads.
+        the origin's calls read by ``index``, each one's destination calls
+        by its trip. One fragment, so the row queries and the
+        first/last-of-day queries can NEVER drift apart (the flags are only
+        correct if they agree on what a candidate is); each narrows it to
+        the calls it reads.
         """
         return (
-            "FROM stop_times o"
-            + (f" INDEXED BY {index}" if index else "")
-            + " JOIN stop_times d ON d.trip_id = o.trip_id "
+            f"FROM stop_times o INDEXED BY {index} "
+            f"JOIN stop_times d INDEXED BY {StaticIndex._BY_TRIP['stop_times']} "
+            "ON d.trip_id = o.trip_id "
             "JOIN trips t ON t.id = o.trip_id "
             "WHERE o.stop_id = ? AND d.stop_id = ? "
             "AND o.stop_sequence < d.stop_sequence "
@@ -6526,8 +6537,8 @@ class StaticIndex:
         Under the stored journeys' candidate predicate (see
         :meth:`_pair_candidates`), applied to the template: a call untimed
         there is untimed on every repetition. Of the services in
-        ``active`` (None: any; read by the cheaper plan, see
-        :meth:`_seeks_by_service`), and of ``trip_ids`` when given.
+        ``active`` (read by the cheaper plan, see :meth:`_seeks_by_service`;
+        None: any), and of ``trip_ids`` when given (read by its trips).
         """
         sql = (
             "SELECT o.trip_id, t.service_id, t.route_id, t.headsign, "
@@ -6537,8 +6548,9 @@ class StaticIndex:
             "o.drop_off_type, o.timepoint, o.stop_headsign, "
             "d.stop_sequence, d.arrival_secs, d.departure_secs, d.pickup_type, "
             "d.drop_off_type, d.timepoint, d.stop_headsign "
-            "FROM template_stop_times o{index} "
-            "JOIN template_stop_times d ON d.trip_id = o.trip_id "
+            "FROM template_stop_times o INDEXED BY {index} "
+            "JOIN template_stop_times d INDEXED BY "
+            f"{self._BY_TRIP['template_stop_times']} ON d.trip_id = o.trip_id "
             "JOIN trips t ON t.id = o.trip_id "
             "WHERE o.stop_id = ? AND d.stop_id = ? "
             f"AND o.stop_sequence < d.stop_sequence {_USABLE_PAIR_SQL}"
@@ -6550,16 +6562,18 @@ class StaticIndex:
             keys = self._service_keys(services, templates=True)
             if not keys.values:
                 return []
-            sql = sql.format(
-                index=f" INDEXED BY {self._BY_SERVICE['template_stop_times']}"
-            )
+            sql = sql.format(index=self._BY_SERVICE["template_stop_times"])
             if self._seeks_by_service(
                 "template_stop_times", _Ids((origin_stop_id,)), keys, None
             ):
                 sql += f" AND o.service_key IN {_IDS}"
                 params.append(keys)
         else:
-            sql = sql.format(index="")
+            sql = sql.format(
+                index=(self._BY_STOP if trip_ids is None else self._BY_TRIP)[
+                    "template_stop_times"
+                ]
+            )
         if trip_ids is not None:
             sql += f" AND o.trip_id IN {_IDS}"
             params.append(_ids(trip_ids))
@@ -6615,7 +6629,7 @@ class StaticIndex:
                 f"AND o.service_key IN {_IDS} {window}",
             ),
             "stop": (self._BY_STOP["stop_times"], window),
-            "trip": (None, f"AND o.trip_id IN {_IDS} "),
+            "trip": (self._BY_TRIP["stop_times"], f"AND o.trip_id IN {_IDS} "),
         }[by]
         return (
             "SELECT o.trip_id, t.route_id, t.service_id, t.headsign, "
