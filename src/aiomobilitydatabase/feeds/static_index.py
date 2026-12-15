@@ -349,13 +349,14 @@ def _column_types() -> dict[str, type]:
     Every column is declared INTEGER, REAL or TEXT (none BLOB), and a name
     means one type in every table, so a result column's name -- an
     expression is aliased to the column it computes -- says what its
-    values must be. ``rowid`` is an integer.
+    values must be. ``rowid`` is an integer, and so is ``counted``, the
+    name a count of rows is given.
     """
     kinds = {"INTEGER": int, "REAL": float, "TEXT": str}
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(_SCHEMA)
-        found: dict[str, type] = {"rowid": int}
+        found: dict[str, type] = {"rowid": int, "counted": int}
         for (table,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         ).fetchall():
@@ -3900,14 +3901,51 @@ class StaticIndex:
         would return comes back exactly once -- for a statement whose rows
         are each decided by the row alone, or by a group no slice splits.
         An aggregate or LIMIT reaching across slices is combined by the
-        caller. A list with no ids matches nothing, as ``IN ()`` does.
+        caller (a count by :meth:`_at_least`). A list with no ids matches
+        nothing, as ``IN ()`` does.
+        """
+        rows: list[tuple[Any, ...]] = []
+        for text, bound in self._runs(sql, params):
+            rows.extend(self._query(text, bound))
+        return rows
+
+    def _at_least(self, sql: str, params: Sequence[object], rows: int) -> bool:
+        """Whether ``sql`` returns at least ``rows`` rows, over all its slices.
+
+        Bound as :meth:`_select` binds it, and counted in SQLite: each
+        slice's statement is asked for a row past those still wanted
+        (OFFSET), which answers once one has it; one short of them, and
+        not the last, has its rows counted (to those wanted at most), and
+        the next is asked for the rest. So the count is the whole
+        statement's, never one slice's; it reads ``rows`` rows a slice at
+        most, and a statement bound whole reads them once.
+        """
+        wanted = rows
+        runs = list(self._runs(sql, [*params, wanted]))
+        for at, (text, bound) in enumerate(runs):
+            bound[-1] = wanted - 1
+            if self._query(f"{text} LIMIT 1 OFFSET ?", bound):
+                return True
+            if at < len(runs) - 1:
+                bound[-1] = wanted
+                [(counted,)] = self._query(
+                    f"SELECT count(*) AS counted FROM ({text} LIMIT ?)", bound
+                )
+                wanted -= counted
+        return False
+
+    def _runs(
+        self, sql: str, params: Sequence[object]
+    ) -> Iterator[tuple[str, list[object]]]:
+        """Yield the statements :meth:`_select` runs ``sql`` as, with their params.
+
+        One per combination of the lists' slices; none when a list is empty.
         """
         lists = [param for param in params if isinstance(param, _Ids)]
         assert sql.count(_IDS) == len(lists)
         if any(not ids.values for ids in lists):
-            return []
+            return
         widths = self._slice_widths(params)
-        rows: list[tuple[Any, ...]] = []
         for combination in itertools.product(
             *(
                 [
@@ -3927,8 +3965,7 @@ class StaticIndex:
                     bound.extend(next(slices))
                 else:
                     bound.append(param)
-            rows.extend(self._query(text, bound))
-        return rows
+            yield text, bound
 
     def _slice_widths(self, params: Sequence[object]) -> list[int]:
         """Return the width :meth:`_select` binds each :class:`_Ids` of ``params`` in.
@@ -6161,8 +6198,9 @@ class StaticIndex:
         day seeks a few times, where a scan would pass over other days'
         calls too; one with a service a trip would seek once a trip
         running, where a scan passes over just the stop's other calls. So
-        the stop's calls are counted first, by the index alone and no
-        further than the seeks would cost (see _SEEKS_PER_CALL): scanned
+        the stops' calls are counted first, by the index alone, over all
+        the stops and no further than the seeks would cost (see
+        _SEEKS_PER_CALL and :meth:`_at_least`): scanned
         when they are that few, sought otherwise. A scan is repeated once
         per slice of the keys (see :meth:`_select`), where the seeks are
         shared among the slices, so the calls are counted against the
@@ -6183,12 +6221,7 @@ class StaticIndex:
         ]
         scans = -(-len(keys.values) // width)
         seeks = len(stop_ids.values) * len(keys.values)
-        return bool(
-            self._select(
-                sql + " LIMIT 1 OFFSET ?",
-                [*params, seeks // (_SEEKS_PER_CALL * scans)],
-            )
-        )
+        return self._at_least(sql, params, seeks // (_SEEKS_PER_CALL * scans) + 1)
 
     def _calls_at(
         self,
@@ -6428,8 +6461,8 @@ class StaticIndex:
         remembered for the pair, or that it has none there though calling
         at both stops (see :meth:`_seek_extremes`): so each is read once for
         the pair, never once a day -- a feed with a service a date runs one
-        a day -- and one calling at a stop at most, found so by a seek a
-        stop, is not remembered at all. A day
+        a day -- and one calling at a stop at most, found so by a seek or
+        two a stop, is not remembered at all. A day
         running more -- a feed with a service a trip -- has its first and
         last read in time order among its services' calls (see
         :meth:`_read_first_and_last`), never remembered: the pair would
@@ -6477,13 +6510,15 @@ class StaticIndex:
 
         Or, for one calling at both stops, that it has none; ``templates``
         holds their frequency journeys, and maybe others'. Only a service
-        with calls at both stops can have a stored journey there, so each
-        is first looked for at either stop, one seek a stop (by the index
-        of its calls at a stop); one calling at a stop at most is not
-        remembered -- looked for so again, each board -- unless one of its
-        frequency journeys is. Of those calling at both, those with few
-        calls at the origin (up to _CALLS_PER_SOUGHT_SERVICE each, counted
-        first by the index alone) have all their journeys there read;
+        with calls at both stops can have a journey there, so each is first
+        looked for at either stop, by the index of its calls at a stop: a
+        seek a stop among its stored calls, and one among its templates'
+        where it has none stored there. One calling at a stop at most is
+        not remembered -- looked for so again, each board. Of those calling
+        at both, those with few calls stored at the origin (up to
+        _CALLS_PER_SOUGHT_SERVICE each, counted first by the index alone,
+        over all of them: see :meth:`_at_least`) have all their stored
+        journeys there read;
         others are sought: a service's first is the first of its origin
         calls in time order that reaches the destination, its last the last
         such, so the seeks read its calls up to its first and from its
@@ -6506,22 +6541,24 @@ class StaticIndex:
 
         index = self._BY_SERVICE["stop_times"]
         candidates = self._pair_candidates(index)
-        calls_at = (
-            f"EXISTS (SELECT 1 FROM stop_times INDEXED BY {index} "
+        calls_at = " OR ".join(
+            f"EXISTS (SELECT 1 FROM {calls} INDEXED BY {self._BY_SERVICE[calls]} "
             "WHERE stop_id = ? AND service_key = s.service_key)"
+            for calls in ("stop_times", "template_stop_times")
         )
         calling = dict(
             self._select(
                 "SELECT s.service_id, s.service_key FROM services s "
-                f"WHERE s.service_key IN {_IDS} AND {calls_at} AND {calls_at}",
-                [self._service_keys(services), *pair],
+                f"WHERE s.service_key IN {_IDS} AND ({calls_at}) AND ({calls_at})",
+                [self._service_keys(services), pair[0], pair[0], pair[1], pair[1]],
             )
         )
         keys = _Ids(tuple(sorted(calling.values())))
-        if keys.values and self._select(
+        if keys.values and self._at_least(
             f"SELECT rowid FROM stop_times INDEXED BY {index} "
-            f"WHERE stop_id = ? AND service_key IN {_IDS} LIMIT 1 OFFSET ?",
-            [pair[0], keys, len(keys.values) * _CALLS_PER_SOUGHT_SERVICE],
+            f"WHERE stop_id = ? AND service_key IN {_IDS}",
+            [pair[0], keys],
+            len(keys.values) * _CALLS_PER_SOUGHT_SERVICE + 1,
         ):
             for service_id, *ends in self._select(
                 "SELECT s.service_id, "
