@@ -705,24 +705,26 @@ def test_tied_journeys_are_first_and_last_by_trip(
 
 
 # A pair's second board, of a day running S, with one journey there, and
-# N, whose 2,000 calls at the origin reach elsewhere. Were N sought again
-# each board, its calls would be read for the first that reaches the
-# destination: 46,200 SQLite ops. The pair remembers N has none: 200.
+# N, whose 2,000 trips call at both stops the other way round. Were N
+# sought again each board, its calls at the origin would be read for the
+# first that reaches the destination, all of them: 46,200 SQLite ops. The
+# pair remembers N has none: 200.
 _NO_JOURNEY_OPS = 4_000
 
 
 def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
-    """A service running at the origin but never on to the destination is
-    remembered as such: the pair's next board doesn't seek it again."""
+    """A service calling at both stops but never from the origin on to the
+    destination is remembered as such: the pair's next board doesn't seek
+    it again."""
     index = _build_index_from_files(
         _feed(
-            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\nC,C,0,0\n",
+            stops="stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,0,0\n",
             trips="route_id,service_id,trip_id,trip_headsign\nR,S,T,H\n"
             + "".join(f"R,N,N{i},H\n" for i in range(2_000)),
             stop_times=_HEADER
             + "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
             + "".join(
-                f"N{i},{clock},{clock},A,1\nN{i},{clock},{clock},C,2\n"
+                f"N{i},{clock},{clock},B,1\nN{i},{clock},{clock},A,2\n"
                 for i in range(2_000)
                 for clock in [_clock(12 * 3600 + 5 * i)]
             ),
@@ -744,6 +746,97 @@ def test_a_pair_remembers_a_service_with_no_journey_there() -> None:
     assert [(row.trip_id, row.is_first, row.is_last) for row in rows] == [
         ("T", True, True)
     ]
+
+
+def _a_service_a_route(routes: int) -> StaticIndex:
+    """Routes R0.. each run daily by a service of their own (V0..), a trip
+    every ten minutes from 06:00 to 18:00 from the shared stop T to the
+    route's own stop (R0..).
+
+    Warmed by a board the other way, which has no journey.
+    """
+    trips = [(r, k) for r in range(routes) for k in range(72)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nT,T,0,0\n"
+            + "".join(f"R{r},R{r},0,0\n" for r in range(routes)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"X{r},V{r},X{r}T{k},H\n" for r, k in trips),
+            stop_times=_HEADER
+            + "".join(
+                f"X{r}T{k},{_clock(secs)},{_clock(secs)},T,1\n"
+                f"X{r}T{k},{_clock(secs + 600)},{_clock(secs + 600)},R{r},2\n"
+                for r, k in trips
+                for secs in [6 * 3600 + 600 * k + r]
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            + "".join(f"V{r},1,1,1,1,1,1,1,20260101,20261231\n" for r in range(routes)),
+        )
+    )
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    assert not index.upcoming_trips("R0", "T", start, timedelta(hours=1))
+    return index
+
+
+# A first board from the shared stop T to one route's own, of 20 routes a
+# service each: every other route's service calls at T too, 72 times. Each
+# used to be sought for its first and last journey there, all its calls at
+# T read for one reaching the route's stop: 37,000 SQLite ops. Now each is
+# looked for at the route's stop first, one seek, and found to call there
+# never: 5,100.
+_ONE_ROUTE_OPS = 15_000
+
+
+def test_a_pair_seeks_only_the_services_calling_at_both_stops() -> None:
+    """A pair's first and last are sought among the services calling at
+    both its stops, not every service running at its origin."""
+    index = _a_service_a_route(20)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_trips("T", "R0", start, timedelta(hours=1)),
+            budget=_ONE_ROUTE_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 7
+
+
+# Boards from T to each of 20 routes' own stops, polled twice, an index
+# remembering as many services as there are pairs. Each pair used to
+# remember every service running, 20 each: one pair at a time fit, and each
+# board sought its 20 services again -- 741,400 SQLite ops a poll. Now each
+# remembers its route's alone, so all 20 fit: 99,200 the second poll.
+_ROUTES_POLL_OPS = 300_000
+
+
+def test_pairs_remember_only_the_services_calling_at_both_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each pair remembers the services calling at both its stops alone: a
+    service a route leaves each pair one to remember, not every one."""
+    monkeypatch.setattr(static_index, "_PAIR_SERVICES_REMEMBERED", 20)
+    index = _a_service_a_route(20)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+
+    def poll() -> int:
+        return sum(
+            len(index.upcoming_trips("T", f"R{r}", start, timedelta(hours=1)))
+            for r in range(20)
+        )
+
+    try:
+        assert poll() == 121
+        rows, _ops = sql_ops_taken(index._conn, poll, budget=_ROUTES_POLL_OPS)
+        remembered = {
+            pair: journeys.size() for pair, journeys in index._pair_journeys.items()
+        }
+    finally:
+        index.close()
+    assert rows == 121
+    assert remembered == {("T", f"R{r}"): 1 for r in range(20)}
 
 
 @pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])

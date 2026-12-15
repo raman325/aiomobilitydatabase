@@ -1736,9 +1736,9 @@ _CALLS_PER_SOUGHT_SERVICE = 2
 _SERVICES_SOUGHT = 64
 
 # The services an index remembers, over all stop pairs, the first and last
-# journey of, or that they have none (see StaticIndex._first_and_last_of):
-# a handle's journey boards, many times over. The pair least recently
-# asked about is let go past it.
+# journey of, or that they have none though calling at both stops (see
+# StaticIndex._first_and_last_of): a handle's journey boards, many times
+# over. The pair least recently asked about is let go past it.
 _PAIR_SERVICES_REMEMBERED = 8192
 
 # A journey candidate in the order first/last are taken by: the origin's
@@ -1754,8 +1754,9 @@ class _PairJourneys:
     """What an index remembers of one stop pair's journeys, by service.
 
     ``extremes`` holds each service sought that has a journey at the pair,
-    its first and last; ``without`` each one sought that has none. A
-    service in neither was never sought.
+    its first and last; ``without`` each one sought that calls at both of
+    its stops and has none. A service in neither was never sought, or
+    calls at one of the stops at most.
     """
 
     extremes: dict[str, _PairExtremes] = dataclass_field(default_factory=dict)
@@ -6369,9 +6370,11 @@ class StaticIndex:
         A day's first is the least of its services' firsts, its last the
         greatest of their lasts. A day running up to _SERVICES_SOUGHT
         services has each sought for its own first and last at the pair,
-        remembered for the pair, or that it has none (see
-        :meth:`_seek_extremes`): so each is read once for the pair, never
-        once a day -- a feed with a service a date runs one a day. A day
+        remembered for the pair, or that it has none there though calling
+        at both stops (see :meth:`_seek_extremes`): so each is read once for
+        the pair, never once a day -- a feed with a service a date runs one
+        a day -- and one calling at a stop at most, found so by a seek a
+        stop, is not remembered at all. A day
         running more -- a feed with a service a trip -- has its first and
         last read in time order among its services' calls (see
         :meth:`_read_first_and_last`), never remembered: the pair would
@@ -6417,15 +6420,21 @@ class StaticIndex:
     ) -> None:
         """Remember each of ``services``' first and last journey at the pair.
 
-        Or that it has none; ``templates`` holds their frequency journeys,
-        and maybe others'. Services with few calls at the origin (up to
-        _CALLS_PER_SOUGHT_SERVICE each, counted first by the index alone)
-        have all their journeys there read; others are sought: a service's
-        first is the first of its origin calls in time order (by the index
-        of its calls at the stop) that reaches the destination, its last
-        the last such, so the seeks read its calls up to its first and from
-        its last, not all of them -- which costs more a service than
-        reading a few calls.
+        Or, for one calling at both stops, that it has none; ``templates``
+        holds their frequency journeys, and maybe others'. Only a service
+        with calls at both stops can have a stored journey there, so each
+        is first looked for at either stop, one seek a stop (by the index
+        of its calls at a stop); one calling at a stop at most is not
+        remembered -- looked for so again, each board -- unless one of its
+        frequency journeys is. Of those calling at both, those with few
+        calls at the origin (up to _CALLS_PER_SOUGHT_SERVICE each, counted
+        first by the index alone) have all their journeys there read;
+        others are sought: a service's first is the first of its origin
+        calls in time order that reaches the destination, its last the last
+        such, so the seeks read its calls up to its first and from its
+        last. That costs more a service than reading a few calls; and all
+        its origin calls for a service with none there (calling at both
+        stops the other way only), which is then remembered.
         """
         found = journeys.extremes
 
@@ -6442,8 +6451,19 @@ class StaticIndex:
 
         index = self._BY_SERVICE["stop_times"]
         candidates = self._pair_candidates(index)
-        keys = self._service_keys(services)
-        if self._select(
+        calls_at = (
+            f"EXISTS (SELECT 1 FROM stop_times INDEXED BY {index} "
+            "WHERE stop_id = ? AND service_key = s.service_key)"
+        )
+        calling = dict(
+            self._select(
+                "SELECT s.service_id, s.service_key FROM services s "
+                f"WHERE s.service_key IN {_IDS} AND {calls_at} AND {calls_at}",
+                [self._service_keys(services), *pair],
+            )
+        )
+        keys = _Ids(tuple(sorted(calling.values())))
+        if keys.values and self._select(
             f"SELECT rowid FROM stop_times INDEXED BY {index} "
             f"WHERE stop_id = ? AND service_key IN {_IDS} LIMIT 1 OFFSET ?",
             [pair[0], keys, len(keys.values) * _CALLS_PER_SOUGHT_SERVICE],
@@ -6480,7 +6500,7 @@ class StaticIndex:
                         journey.origin[0],
                     ),
                 )
-        journeys.without.update(services.difference(found))
+        journeys.without.update(set(calling).difference(found))
 
     def _read_first_and_last(
         self,
