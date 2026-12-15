@@ -3913,12 +3913,13 @@ class StaticIndex:
         """Whether ``sql`` returns at least ``rows`` rows, over all its slices.
 
         Bound as :meth:`_select` binds it, and counted in SQLite: each
-        slice's statement is asked for a row past those still wanted
+        slice's statement is asked for the last of the rows still wanted
         (OFFSET), which answers once one has it; one short of them, and
         not the last, has its rows counted (to those wanted at most), and
         the next is asked for the rest. So the count is the whole
-        statement's, never one slice's; it reads ``rows`` rows a slice at
-        most, and a statement bound whole reads them once.
+        statement's, never one slice's. A slice short of the rows is read
+        twice (probed, then counted), so all the slices read about twice
+        ``rows`` at most; a statement bound whole reads them once.
         """
         wanted = rows
         runs = list(self._runs(sql, [*params, wanted]))
