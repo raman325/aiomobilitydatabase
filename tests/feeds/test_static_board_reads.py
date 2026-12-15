@@ -948,6 +948,57 @@ def test_a_scan_counts_once_a_slice_of_its_keys() -> None:
     assert len(rows) == 61
 
 
+# A board at 300 stops, of 10 trips a date on 20 dates a week apart, each
+# by a service of its own: 3,000 departures in its hour, of 60,000 calls
+# at the stops then. The read seeks the 300 stops' calls of the day's 10
+# services: 3,000 seeks. On a connection binding 6 variables a statement,
+# the chooser's count of the stops' calls is bound 3 stops at a time: it
+# used to ask each slice for more calls than the seeks, which none has
+# (600), and so scanned: 2,686,100 SQLite ops. Counted over all the
+# slices: 164,200, of which the seeks are 157,600.
+_SPLIT_COUNT_OPS = 400_000
+
+
+def test_a_count_of_calls_spans_the_slices_of_its_stops() -> None:
+    """The chooser counts the calls at every stop of a board, however its
+    stops are bound: a board at many stops seeks where scanning would
+    read far more, at any variable limit."""
+    trips = [(n, k) for n in range(20) for k in range(10)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\n"
+            + "".join(f"S{s},S{s},0,0\n" for s in range(300)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"R,V{n}_{k},T{n}_{k},H\n" for n, k in trips),
+            stop_times=_HEADER
+            + "".join(
+                f"T{n}_{k},{clock},{clock},S{s},{s + 1}\n"
+                for n, k in trips
+                for s in range(300)
+                for clock in [_clock(8 * 3600 + 60 * k + s % 30)]
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(
+                f"V{n}_{k},{_DAY + timedelta(weeks=n):%Y%m%d},1\n" for n, k in trips
+            ),
+        )
+    )
+    index._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 6)
+    start = _DAY_START + timedelta(hours=8)
+    index.upcoming_departures(["S0"], None, start, timedelta(minutes=1))
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(
+                [f"S{s}" for s in range(300)], None, start, timedelta(hours=1)
+            ),
+            budget=_SPLIT_COUNT_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 3_000
+
+
 @pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])
 def test_a_loop_trip_s_calls_together_board_in_its_order(by_service: bool) -> None:
     """A trip calling at a stop twice at one time boards those calls in
