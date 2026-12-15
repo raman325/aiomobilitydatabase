@@ -998,6 +998,73 @@ def test_runs_are_read_by_their_trips() -> None:
     assert len(departures) == len(trips) == 3
 
 
+def _a_frequency_trip_a_service(trips: int) -> StaticIndex:
+    """A frequency trip F from S to D, every ten minutes from 06:00 to
+    20:00 on _DAY, by service V; and ``trips`` more the same way from stops
+    Z0.. to D, each by a service of its own: so many services running
+    templates that seeking S's template calls by each costs more than
+    scanning its one.
+
+    Warmed by a board at D.
+    """
+    others = range(trips)
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nS,S,0,0\nD,D,0,0\n"
+            + "".join(f"Z{n},Z{n},0,0\n" for n in others),
+            trips="route_id,service_id,trip_id,trip_headsign\nR,V,F,H\n"
+            + "".join(f"R,W{n},G{n},H\n" for n in others),
+            stop_times=_HEADER
+            + "F,06:00:00,06:00:00,S,1\nF,06:10:00,06:10:00,D,2\n"
+            + "".join(
+                f"G{n},06:00:00,06:00:00,Z{n},1\nG{n},06:10:00,06:10:00,D,2\n"
+                for n in others
+            ),
+            frequencies="trip_id,start_time,end_time,headway_secs\n"
+            + "".join(
+                f"{trip},06:00:00,20:00:00,600\n"
+                for trip in ["F", *(f"G{n}" for n in others)]
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(
+                f"{service},{_DAY:%Y%m%d},1\n"
+                for service in ["V", *(f"W{n}" for n in others)]
+            ),
+        )
+    )
+    index.upcoming_departures(["D"], None, _DAY_START, timedelta(hours=1))
+    return index
+
+
+# An hour's board at S, its one template call repeated 7 times (or an
+# hour's journeys from S to D, 7), of 1,001 services running templates.
+# Scanned with the services' keys as a seek column, SQLite would seek S's
+# template calls of each: 17,100 SQLite ops. Scanned with them passing
+# over the call: 10,100, most of it the day's calendar rows.
+_TEMPLATE_SCAN_OPS = 14_000
+
+
+@pytest.mark.parametrize("board", ["departures", "journeys"])
+def test_a_template_scan_never_seeks_by_service(board: str) -> None:
+    """A board scanning a stop's template calls passes over the other
+    services' there, never seeking the stop's calls of each service."""
+    index = _a_frequency_trip_a_service(1_000)
+    start = _DAY_START + timedelta(hours=8)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: (
+                index.upcoming_departures(["S"], None, start, timedelta(hours=1))
+                if board == "departures"
+                else index.upcoming_trips("S", "D", start, timedelta(hours=1))
+            ),
+            budget=_TEMPLATE_SCAN_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 7
+
+
 # A read of calls (stored or a template's) not naming its index, and its
 # alias: a stop's calls are indexed by service and by departure, and which
 # the planner reads them by is the library's to say, not the feed's.
