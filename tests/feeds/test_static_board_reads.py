@@ -12,16 +12,20 @@ so a short board never reads another date's. Counted in SQLite's own work
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from unittest import mock
 
 import pytest
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds import static_index
-from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.static_index import ScheduledDeparture, StaticIndex
 
-from tests.feeds._steps import sql_ops_taken
+from tests.feeds._steps import sql_ops_taken, steps_taken
 from tests.feeds.test_gtfs_schedule_conformance import _feed
 from tests.feeds.test_properties import _build_index_from_files
 from tests.feeds.test_time_window_properties import (
@@ -224,6 +228,33 @@ def test_a_board_reads_the_calendar_once(dates: int) -> None:
     assert len(rows) == dates
 
 
+def _in_board_order(rows: list[Any]) -> list[Any]:
+    """Return board rows in the boards' total order (see upcoming_departures
+    and upcoming_trips)."""
+    return sorted(
+        rows,
+        key=lambda row: (
+            (row.departure, row.trip_id, row.stop_id, row.stop_sequence)
+            if isinstance(row, ScheduledDeparture)
+            else (row.departure, row.trip_id, row.arrival, row.origin_stop_sequence)
+        ),
+    )
+
+
+@contextlib.contextmanager
+def _plans(by_service: bool | None) -> Iterator[None]:
+    """Read by the plan given: seeking by service or scanning by stop
+    (None: whichever costs less)."""
+    with contextlib.ExitStack() as stack:
+        if by_service is not None:
+            stack.enter_context(
+                mock.patch.object(
+                    StaticIndex, "_seeks_by_service", lambda *_: by_service
+                )
+            )
+        yield
+
+
 @settings(_SETTINGS, max_examples=150)
 @given(
     zip_bytes=_feed_variant(),
@@ -233,6 +264,7 @@ def test_a_board_reads_the_calendar_once(dates: int) -> None:
     grace=st.sampled_from([0, 1, 26]),
     stop_picks=st.lists(st.integers(0, 10), min_size=1, max_size=3),
     skipping=st.booleans(),
+    by_service=st.sampled_from([None, True, False]),
 )
 def test_a_window_answers_as_its_days_read_one_by_one(
     *,
@@ -243,12 +275,14 @@ def test_a_window_answers_as_its_days_read_one_by_one(
     grace: int,
     stop_picks: list[int],
     skipping: bool,
+    by_service: bool | None,
 ) -> None:
     """Read once for the window, a board and a journey board answer what
-    reading each of their days alone answers: the same rows, in the same
-    order before the sort, first and last of day included -- across DST
-    in New York, Sydney and Troll, frequency trips and skipped repetitions
-    too."""
+    reading each of their days alone answers, by whichever plans read them:
+    the same rows, first and last of day included -- across DST in New
+    York, Sydney and Troll, frequency trips and skipped repetitions too.
+    (In the order of whichever plan read them: compared in the boards'
+    total order.)"""
     index = _build(zip_bytes)
     try:
         trip_id, (origin, *rest) = _anchor(index)
@@ -267,19 +301,43 @@ def test_a_window_answers_as_its_days_read_one_by_one(
             else None
         )
         board = {"stop_ids": stops, "route_ids": None, "headsigns": None, "skip": skip}
-        departures = index._departures_in(days, **board)
+        departures = _in_board_order(index._departures_in(days, **board))
         event(f"departures: {min(len(departures), 2)}+")
         event(f"repetitions: {any(row.start_secs is not None for row in departures)}")
-        assert departures == [
-            row for day in days for row in index._departures_in([day], **board)
-        ]
+        with _plans(by_service):
+            assert _in_board_order(index._departures_in(days, **board)) == departures
+            assert (
+                _in_board_order(
+                    [
+                        row
+                        for day in days
+                        for row in index._departures_in([day], **board)
+                    ]
+                )
+                == departures
+            )
         for destination in rest or [origin]:
             pair = {"origin_stop_id": origin, "destination_stop_id": destination}
-            journeys = index._trips_in(days, skip=skip, **pair)
+            index._pair_extremes_of.clear()
+            journeys = _in_board_order(index._trips_in(days, skip=skip, **pair))
             event(f"journeys: {min(len(journeys), 2)}+")
-            assert journeys == [
-                row for day in days for row in index._trips_in([day], skip=skip, **pair)
-            ]
+            with _plans(by_service):
+                index._pair_extremes_of.clear()
+                assert (
+                    _in_board_order(index._trips_in(days, skip=skip, **pair))
+                    == journeys
+                )
+                index._pair_extremes_of.clear()
+                assert (
+                    _in_board_order(
+                        [
+                            row
+                            for day in days
+                            for row in index._trips_in([day], skip=skip, **pair)
+                        ]
+                    )
+                    == journeys
+                )
     finally:
         index.close()
 
@@ -405,3 +463,117 @@ def test_an_index_remembers_the_latest_pairs_only(
         assert list(index._pair_extremes_of) == [("A", "B")]
     finally:
         index.close()
+
+
+_DAY = date(2026, 6, 3)
+_DAY_START = datetime.combine(_DAY, datetime.min.time(), UTC)
+
+
+def _clock(secs: int) -> str:
+    hours, rest = divmod(secs, 3600)
+    return f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
+
+
+def _many_trips(trips: int, stops: int, every: int, *, shape: str) -> StaticIndex:
+    """Trips T{i} along stops S0..S{stops-1}, a minute apart, T{i} leaving
+    S0 at 04:00 and ``every`` seconds times i; each running on _DAY alone
+    (calendar_dates only), by a service of its own (V{i}) when ``shape``
+    is "a service a trip", else all by one (V).
+
+    Warmed as _a_service_per_date is, by a board at a stop no trip calls at.
+    """
+    per_trip = shape == "a service a trip"
+    services = [f"V{i}" if per_trip else "V" for i in range(trips)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\n"
+            + "".join(f"S{k},S{k},0,0\n" for k in range(stops + 1)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"R,{service},T{i},H\n" for i, service in enumerate(services)),
+            stop_times=_HEADER
+            + "".join(
+                f"T{i},{clock},{clock},S{k},{k + 1}\n"
+                for i in range(trips)
+                for k in range(stops)
+                for clock in [_clock(4 * 3600 + every * i + 60 * k)]
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(f"{service},{_DAY:%Y%m%d},1\n" for service in set(services)),
+        )
+    )
+    index.upcoming_departures([f"S{stops}"], None, _DAY_START, timedelta(hours=1))
+    return index
+
+
+_SHAPES = ["a service a trip", "a service a day"]
+# A board at 30 stops over an hour of 600 trips: 915 departures. A feed
+# with a service a trip used to seek each stop's calls of each of the 600
+# services, 18,000 seeks: 266,800 SQLite ops. Now its stops' calls in the
+# hour are scanned instead: 33,300, about what a feed with one service for
+# every trip reads (26,200).
+_MANY_STOPS_OPS = 60_000
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_board_at_many_stops_reads_the_cheaper_way(shape: str) -> None:
+    """A board's reads cost about as much whether its day's trips run by a
+    service each or all by one: never the stops times the services."""
+    index = _many_trips(600, 30, 120, shape=shape)
+    stops = [f"S{k}" for k in range(30)]
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(
+                stops, None, _DAY_START + timedelta(hours=8), timedelta(hours=1)
+            ),
+            budget=_MANY_STOPS_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 915
+
+
+# A short board at one stop of 2,000 trips, each running by a service of
+# its own. The library's steps used to grow with the day's services, seven
+# a service as it read the day's calendar and mapped each service to its
+# days: 37,600. Now its Python passes over the services it reads, not every
+# one running: 4,000, as with one service for every trip (3,800); mapping
+# every service running to its days would take 7,800.
+_MANY_SERVICES_STEPS = 6_000
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_board_maps_its_day_s_services_once(shape: str) -> None:
+    """The board's Python work over its day's services: once a service."""
+    index = _many_trips(2_000, 2, 30, shape=shape)
+    try:
+        rows, _steps = steps_taken(
+            lambda: index.upcoming_departures(
+                ["S0"], None, _DAY_START + timedelta(hours=8), timedelta(minutes=15)
+            ),
+            budget=_MANY_SERVICES_STEPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 31
+
+
+@pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])
+def test_a_loop_trip_s_calls_together_board_in_its_order(by_service: bool) -> None:
+    """A trip calling at a stop twice at one time boards those calls in
+    its stop order, whichever way they are read and however stored: the
+    stop's first departure is its earlier call."""
+    index = _daily(
+        "T,08:00:00,08:00:00,A,3\nT,08:00:00,08:00:00,B,2\nT,08:00:00,08:00:00,A,1\n"
+    )
+    start = datetime(2026, 6, 2, 7, tzinfo=UTC)
+    try:
+        with _plans(by_service):
+            every = index.upcoming_departures(["A"], None, start, timedelta(hours=2))
+            first = index.upcoming_departures(
+                ["A"], None, start, timedelta(hours=2), per_stop_limit=1
+            )
+    finally:
+        index.close()
+    assert [row.stop_sequence for row in every] == [1, 3]
+    assert [row.stop_sequence for row in first] == [1]

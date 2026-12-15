@@ -713,6 +713,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_flex_stop_times_stop",
         "ix_flex_stop_times_trip",
         "ix_frequencies_trip",
+        "ix_stop_times_stop_departure",
         "ix_stop_times_stop_service",
         "ix_stop_times_trip_sequence",
         "ix_template_flex_stop_times_group",
@@ -724,7 +725,7 @@ def test_schema_fingerprint_matches_version(tmp_path: Path) -> None:
         "ix_trips_route_start",
     ], "indexes changed: bump SCHEMA_VERSION and update this list"
     assert (SCHEMA_VERSION, fingerprint) == (
-        17,
+        18,
         {
             "agencies": [
                 "email",
@@ -1901,6 +1902,9 @@ def _damaged_reads() -> dict[str, Callable[[StaticIndex], object]]:
             ["S1"], None, _NOW_UTC, timedelta(hours=4)
         ),
         "ix_stop_times_stop_service": lambda index: index.upcoming_departures(
+            ["S1"], None, _NOW_UTC, timedelta(hours=4)
+        ),
+        "ix_stop_times_stop_departure": lambda index: index.upcoming_departures(
             ["S1"], None, _NOW_UTC, timedelta(hours=4)
         ),
     }

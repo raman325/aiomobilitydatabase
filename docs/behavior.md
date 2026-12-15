@@ -184,9 +184,11 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   origin→destination, routes-serving — sees them as ordinary trips. A row
   of any length builds at once (a cache grows with the feed's rows, not
   its repetitions), and a query's work grows with its window and the rows
-  reaching it. Each repetition departs its first stop at its start, as
-  `start_time` defines it; where two of a trip's rows share a start, the
-  first listed row holds it. A GTFS-Flex call of such a trip is listed
+  reaching it, never with the services running times its stops: at each
+  stop it reads the calls in its window, or the calls of the services
+  running on its days where seeking those costs less. Each repetition
+  departs its first stop at its start, as `start_time` defines it; where
+  two of a trip's rows share a start, the first listed row holds it. A GTFS-Flex call of such a trip is listed
   once, carrying its rows (see *On-demand service in a zone*), and dated
   per repetition. Service with `exact_times` 0 (or empty) "does not follow a fixed
   schedule", so its repetitions report `timepoint_exact=False`, and
