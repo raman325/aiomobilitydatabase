@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import re
 import sqlite3
 import tracemalloc
 from collections.abc import Iterator
@@ -995,3 +996,46 @@ def test_runs_are_read_by_their_trips() -> None:
     finally:
         index.close()
     assert len(departures) == len(trips) == 3
+
+
+# A read of calls (stored or a template's) not naming its index, and its
+# alias: a stop's calls are indexed by service and by departure, and which
+# the planner reads them by is the library's to say, not the feed's.
+_UNNAMED = re.compile(
+    r"\b(?:FROM|JOIN) (?:template_)?stop_times"
+    r"(?: (?!(?:INDEXED|WHERE|JOIN|ON|GROUP|ORDER|LIMIT)\b)(\w+))?+(?! INDEXED)"
+)
+
+
+def test_every_read_of_calls_at_stops_names_its_index() -> None:
+    """Every statement reading calls by their stop names the index it reads
+    them by: boards, journeys, the routes and headsigns serving stops, and
+    the latest departure a board's filters or a pair can have."""
+    index = _a_service_a_route(3)
+    start = datetime(2026, 6, 2, 8, tzinfo=UTC)
+    seen: list[str] = []
+    index._conn.set_trace_callback(seen.append)
+    try:
+        index.upcoming_departures(["T", "R1"], None, start, timedelta(hours=1))
+        index.upcoming_trips("T", "R1", start, timedelta(hours=1))
+        index.routes_serving("T")
+        index.route_ids_serving_stops(["T", "R1"])
+        index.route_calls(stop_ids=["T"], route_ids=["X1"])
+        index.headsigns_serving("T", "X1")
+        index.departures_ceiling(["T"])
+        index.journeys_ceiling("T", "R1")
+    finally:
+        index._conn.set_trace_callback(None)
+        index.close()
+    unnamed = [
+        sql
+        for sql in seen
+        for match in _UNNAMED.finditer(sql)
+        if re.search(
+            rf"(?<![\w.]){re.escape(match[1] + '.') if match[1] else ''}"
+            r"stop_id (?:=|IN) ",
+            sql,
+        )
+    ]
+    assert seen
+    assert unnamed == []

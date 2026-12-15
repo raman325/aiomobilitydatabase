@@ -5005,14 +5005,16 @@ class StaticIndex:
     def _call_rows(self, sql: str, params: Sequence[object]) -> set[tuple[Any, ...]]:
         """Return a query's distinct rows over stored and template calls.
 
-        ``sql`` reads ``{calls}``: every repetition makes each of its
-        template's calls, so where a frequency trip calls -- not when --
-        is where its template does.
+        ``sql`` reads ``{calls}`` at stops, by ``{index}`` (see _AT_STOPS):
+        every repetition makes each of its template's calls, so where a
+        frequency trip calls -- not when -- is where its template does.
         """
         return {
             row
             for calls in ("stop_times", "template_stop_times")
-            for row in self._select(sql.format(calls=calls), params)
+            for row in self._select(
+                sql.format(calls=calls, index=self._AT_STOPS[calls]), params
+            )
         }
 
     def routes_serving(self, stop_id: str) -> list[Route]:
@@ -5021,7 +5023,7 @@ class StaticIndex:
             "SELECT DISTINCT r.id, r.short_name, r.long_name, r.type, "
             "r.agency_id, r.color, r.text_color, r.url, "
             "r.description, r.sort_order "
-            "FROM {calls} st "
+            "FROM {calls} st INDEXED BY {index} "
             "JOIN trips t ON t.id = st.trip_id "
             "JOIN routes r ON r.id = t.route_id "
             "WHERE st.stop_id = ?",
@@ -5037,7 +5039,7 @@ class StaticIndex:
         Ids only: the handle takes the routes from its snapshot.
         """
         rows = self._call_rows(
-            "SELECT DISTINCT r.id FROM {calls} st "
+            "SELECT DISTINCT r.id FROM {calls} st INDEXED BY {index} "
             "JOIN trips t ON t.id = st.trip_id "
             "JOIN routes r ON r.id = t.route_id "
             f"WHERE st.stop_id IN {_IDS}",
@@ -5071,7 +5073,7 @@ class StaticIndex:
             }
         sql = (
             "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
-            "FROM {calls} st JOIN trips t ON t.id = st.trip_id "
+            "FROM {calls} st INDEXED BY {index} JOIN trips t ON t.id = st.trip_id "
             f"WHERE st.stop_id IN {_IDS}"
         )
         params = [_ids(stop_ids)]
@@ -5102,7 +5104,8 @@ class StaticIndex:
         ``route_ids`` when given.
         """
         sql = (
-            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign FROM {{calls}} st "
+            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign "
+            "FROM {calls} st INDEXED BY {index} "
             "JOIN trips t ON t.id = st.trip_id "
             f"WHERE st.stop_id IN {_IDS} AND {_HEADSIGN_SQL} IS NOT NULL"
         )
@@ -5520,7 +5523,8 @@ class StaticIndex:
         # A service's group may span slices: _ceiling_from keeps the latest.
         rows = self._select(
             "SELECT t.service_id, MAX(st.departure_secs) AS departure_secs "
-            f"FROM stop_times st JOIN trips t ON t.id = st.trip_id {where} "
+            f"FROM stop_times st INDEXED BY {self._AT_STOPS['stop_times']} "
+            f"JOIN trips t ON t.id = st.trip_id {where} "
             "GROUP BY t.service_id",
             params,
         )
@@ -5528,7 +5532,9 @@ class StaticIndex:
         # times it.
         templates = self._select(
             "SELECT t.service_id, st.trip_id, st.departure_secs, st.arrival_secs "
-            f"FROM template_stop_times st JOIN trips t ON t.id = st.trip_id {where}",
+            "FROM template_stop_times st "
+            f"INDEXED BY {self._AT_STOPS['template_stop_times']} "
+            f"JOIN trips t ON t.id = st.trip_id {where}",
             params,
         )
         trips = self._frequency_trips_of(row[1] for row in templates)
@@ -5552,12 +5558,7 @@ class StaticIndex:
         """
         rows = self._query(
             "SELECT t.service_id, MAX(o.departure_secs) AS departure_secs "
-            "FROM stop_times o "
-            "JOIN stop_times d ON d.trip_id = o.trip_id "
-            "JOIN trips t ON t.id = o.trip_id "
-            "WHERE o.stop_id = ? AND d.stop_id = ? "
-            "AND o.stop_sequence < d.stop_sequence "
-            f"{_USABLE_PAIR_SQL} "
+            f"{self._pair_candidates(self._AT_STOPS['stop_times'])} "
             "GROUP BY t.service_id",
             (origin_stop_id, destination_stop_id),
         )
@@ -6130,6 +6131,10 @@ class StaticIndex:
         "stop_times": "ix_stop_times_trip_sequence",
         "template_stop_times": "ix_template_stop_times_trip",
     }
+    # The index a read of every call at stops, whatever its time, reads
+    # by: the one by service (no slower there than the one by departure),
+    # named so the planner never picks between them by the feed's shape.
+    _AT_STOPS: Mapping[str, str] = _BY_SERVICE
 
     def _seeks_by_service(
         self,
