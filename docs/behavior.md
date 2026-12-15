@@ -183,10 +183,8 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `{trip_id}#{start_secs}` ids, so every schedule query — arrivals,
   origin→destination, routes-serving — sees them as ordinary trips. A row
   of any length builds at once (a cache grows with the feed's rows, not
-  its repetitions), and a query's work grows with its window and the rows
-  reaching it, never with the services running times its stops: at each
-  stop it reads the calls in its window, or the calls of the services
-  running on its days where seeking those costs less. Each repetition
+  its repetitions), and a query reads the rows reaching its window, never
+  one a repetition (see *A board reads its window*). Each repetition
   departs its first stop at its start, as `start_time` defines it; where
   two of a trip's rows share a start, the first listed row holds it. A GTFS-Flex call of such a trip is listed
   once, carrying its rows (see *On-demand service in a zone*), and dated
@@ -216,6 +214,22 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   update names its vehicle keeps that one. A vehicle alone, with no
   update for its run, adds no run. A start in no slot, or on a day the
   trip does not run, names no run.
+- **A board reads its window**: at each stop a board (and a journey list,
+  at its origin) reads the calls in its window of the services running
+  on its days, by whichever costs less: seeking each service's, or
+  passing over the stop's other calls in the window. So its rows' work
+  grows with the window and the calls in it, never with the services
+  running times its stops. A journey's `is_first`/`is_last` are the
+  exception, as they look past the window to the whole service day. On a
+  day running a few services (up to 64), each service calling at both
+  stops is sought once for its first and last journey there (or found to
+  have none), and remembered for the pair (up to 8192 services over all
+  pairs, the pair least recently asked about let go first). A service
+  calling at one of the stops at most is looked for again on each board,
+  at a seek a stop.
+  On a day running more, the day's first and last are read in time order
+  among the origin's calls of its services, from each end up to the first
+  journey found.
 - **Schedule data means what GTFS says it means**: stop times are in
   agency.txt's `agency_timezone` (a catalog's zone is only a fallback for
   a dataset naming no usable one). A call timed by only its arrival or only
