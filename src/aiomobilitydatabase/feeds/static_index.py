@@ -6132,9 +6132,15 @@ class StaticIndex:
         "template_stop_times": "ix_template_stop_times_trip",
     }
     # The index a read of every call at stops, whatever its time, reads
-    # by: the one by service (no slower there than the one by departure),
-    # named so the planner never picks between them by the feed's shape.
-    _AT_STOPS: Mapping[str, str] = _BY_SERVICE
+    # by, named so the planner never picks between them by the feed's
+    # shape. Neither wins on every feed: each row read fetches its trip from
+    # the table, so the faster index is the one whose order matches the
+    # file's. A feed listing one service per date has its rows in departure
+    # order, and the index by service there takes about twice as long; a
+    # feed with one service per trip gains about a third from it. The one
+    # by departure is kept, the planner's own pick before, as the first
+    # shape is common and the second is rare.
+    _AT_STOPS: Mapping[str, str] = _BY_STOP
 
     def _seeks_by_service(
         self,
