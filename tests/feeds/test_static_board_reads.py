@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import sqlite3
 import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
@@ -837,6 +838,113 @@ def test_pairs_remember_only_the_services_calling_at_both_stops(
         index.close()
     assert rows == 121
     assert remembered == {("T", f"R{r}"): 1 for r in range(20)}
+
+
+def _a_service_a_trip_a_date(dates: int) -> StaticIndex:
+    """Trips along S0..S9, a minute apart, leaving S0 every ten minutes
+    from 05:00 to 28:50, each run by a service of its own on one of
+    ``dates`` dates a week apart from _DAY (calendar_dates only), each
+    date's trips at the same times. And 400 services more on _DAY, each with one call at
+    Z: so many that seeking a board's stops' calls by service costs more
+    than scanning them, other dates' calls in its hour included.
+
+    Warmed by a board at Z.
+    """
+    trips = [(n, k) for n in range(dates) for k in range(144)]
+    index = _build_index_from_files(
+        _feed(
+            stops="stop_id,stop_name,stop_lat,stop_lon\nZ,Z,0,0\n"
+            + "".join(f"S{s},S{s},0,0\n" for s in range(10)),
+            trips="route_id,service_id,trip_id,trip_headsign\n"
+            + "".join(f"R,V{n}_{k},T{n}_{k},H\n" for n, k in trips)
+            + "".join(f"R,Z{f},Z{f},H\n" for f in range(400)),
+            stop_times=_HEADER
+            + "".join(
+                f"T{n}_{k},{clock},{clock},S{s},{s + 1}\n"
+                for n, k in trips
+                for s in range(10)
+                for clock in [_clock(5 * 3600 + 600 * k + 60 * s)]
+            )
+            + "".join(
+                f"Z{f},{_clock(3600 + f)},{_clock(3600 + f)},Z,1\n" for f in range(400)
+            ),
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(
+                f"V{n}_{k},{_DAY + timedelta(weeks=n):%Y%m%d},1\n" for n, k in trips
+            )
+            + "".join(f"Z{f},{_DAY:%Y%m%d},1\n" for f in range(400)),
+        )
+    )
+    index.upcoming_departures(["Z"], None, _DAY_START, timedelta(hours=1))
+    return index
+
+
+# A board scanning its stops' calls in its hour (10 stops, 61 departures;
+# or a journey board from S0 to S9, 7 journeys) passes over 19 other dates'
+# calls there: 1,159 at the stops, 133 at the origin. Each used to be read
+# whole and joined to its trip (and, for a journey, to its destination
+# call) before being let go: 31 SQLite ops each on the board, 74 on the
+# journeys. Now each is counted, then passed over in the index: 15 and 20.
+_PASSED_OVER_OPS = {"departures": 22, "journeys": 40}
+
+
+@pytest.mark.parametrize("board", ["departures", "journeys"])
+def test_a_scan_passes_over_the_other_services_calls(board: str) -> None:
+    """A board scanning its stops' calls keeps its services' alone as it
+    reads them: another date's call costs a few SQLite ops, never its row
+    read and joined."""
+    start = _DAY_START + timedelta(hours=8)
+    stops = [f"S{s}" for s in range(10)]
+
+    def ops(dates: int) -> int:
+        index = _a_service_a_trip_a_date(dates)
+        try:
+            rows, taken = sql_ops_taken(
+                index._conn,
+                lambda: (
+                    index.upcoming_departures(stops, None, start, timedelta(hours=1))
+                    if board == "departures"
+                    else index.upcoming_trips("S0", "S9", start, timedelta(hours=1))
+                ),
+                budget=10**9,
+            )
+        finally:
+            index.close()
+        assert len(rows) == {"departures": 61, "journeys": 7}[board]
+        return taken
+
+    passed_over = {"departures": 19 * 61, "journeys": 19 * 7}[board]
+    assert ops(20) - ops(1) <= _PASSED_OVER_OPS[board] * passed_over
+
+
+# The board at 10 stops above, of 20 dates' trips, on a connection binding
+# 60 variables a statement: its 544 service keys are bound 48 at a time,
+# so a scan of its stops' calls (1,220 in the hour) would run once a
+# slice, 12 times: 184,400 SQLite ops. The seeks by service (5,440) are
+# shared among the slices, so the stops' calls are counted against them
+# over the slices, and sought: 80,600.
+_SLICED_OPS = 120_000
+
+
+def test_a_scan_counts_once_a_slice_of_its_keys() -> None:
+    """A read whose keys are bound in slices scans its stops' calls once a
+    slice, and so seeks them by service when that costs less."""
+    index = _a_service_a_trip_a_date(20)
+    index._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 60)
+    try:
+        rows, _ops = sql_ops_taken(
+            index._conn,
+            lambda: index.upcoming_departures(
+                [f"S{s}" for s in range(10)],
+                None,
+                _DAY_START + timedelta(hours=8),
+                timedelta(hours=1),
+            ),
+            budget=_SLICED_OPS,
+        )
+    finally:
+        index.close()
+    assert len(rows) == 61
 
 
 @pytest.mark.parametrize("by_service", [True, False], ids=["seek", "scan"])
