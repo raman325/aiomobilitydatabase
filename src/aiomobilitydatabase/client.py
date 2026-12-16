@@ -646,6 +646,10 @@ class MobilityDatabaseClient:
         self._refresh_token = refresh_token
         self._session = session
         self._owns_session = session is None
+        # Set by MobilityFeedsClient.catalog: where each request takes its
+        # session (see _get_session), so a client kept past the feeds
+        # client's close() goes on as its feed handles do.
+        self._session_source: Callable[[], aiohttp.ClientSession] | None = None
         self._base_url = _require_base_url(base_url)
         self._timeout = aiohttp.ClientTimeout(total=seconds)
         self._access_token: str | None = None
@@ -676,7 +680,13 @@ class MobilityDatabaseClient:
             self._session = None
 
     def _get_session(self) -> aiohttp.ClientSession:
-        """Return the session, lazily creating an owned one if needed."""
+        """Return the session, lazily creating an owned one if needed.
+
+        A feeds client's catalog asks the feeds client instead, each time:
+        its session, injected or owned (a new one after its close()).
+        """
+        if self._session_source is not None:
+            return self._session_source()
         if self._session is None:
             self._session = aiohttp.ClientSession()
         return self._session

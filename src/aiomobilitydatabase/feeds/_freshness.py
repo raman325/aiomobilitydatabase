@@ -27,6 +27,9 @@ import aiohttp
 import aiohttp.http
 from yarl import URL
 
+from .._http import URL_ERRORS
+from ._redirects import requested, sent_headers
+
 # RFC 9111 section 1.2.2: a cache treats any delta-seconds value it cannot
 # represent, or larger than this, as this value.
 _DELTA_SECONDS_MAX = 2_147_483_648
@@ -502,9 +505,13 @@ def request_fields(
 ) -> dict[str, tuple[str, ...]] | None:
     """Return the request header fields this client controls for a GET of ``url``.
 
-    The session's default headers merged with ``headers`` as aiohttp merges
-    them (a request header replaces the defaults' same-named one, whatever
-    its case; a later spelling of one name replaces an earlier one), and
+    The session's default headers merged with ``headers`` as sent
+    (:func:`._redirects.sent_headers`: one value a name, the first, and
+    credentials in ``url`` as the Authorization the request carries for
+    them) as aiohttp merges them (a request header replaces the defaults'
+    same-named one, whatever its case; a later spelling of one name
+    replaces an earlier one; of several Host values only the last is
+    sent), and
     the cookies sent, canonical (see :func:`_cookie_pairs`): the explicit
     Cookie headers as given when the session jar holds none for ``url``,
     else the first of them parsed with the jar's replacing same-named ones
@@ -526,13 +533,12 @@ def request_fields(
     fields: dict[str, list[str]] = {
         name: list(values) for name, values in header_fields(session.headers).items()
     }
-    added: set[str] = set()
-    for key, value in headers.items():
-        if key in added:
-            fields[key.lower()].append(value)
-        else:
-            fields[key.lower()] = [value]
-            added.add(key)
+    for key, value in sent_headers(url, headers).items():
+        fields[key.lower()] = [value]  # replaces the defaults' and a casing's
+    if "host" in fields:
+        # aiohttp sets Host rather than adding it: of the session's
+        # defaults' several, one goes, the last.
+        fields["host"] = fields["host"][-1:]
     explicit = fields.pop("cookie", [])
     jar = session.cookie_jar.filter_cookies(URL(url))
     if not jar:
@@ -750,10 +756,10 @@ def predicted_fields(
     disk outlives the process, and another aiohttp or Python may send
     others. A Host set here is included; the URL's own is left out (the
     URL names it). None (unknown) when :func:`request_fields` can't tell,
-    the session builds its requests with a class of its own, this aiohttp
-    doesn't name its defaults where they are read, or the session trusts
-    the environment and nothing sets an Authorization (aiohttp then sends
-    one from ``.netrc``).
+    the session builds its requests with a class of its own, or this
+    aiohttp doesn't name its defaults where they are read. (A session
+    trusting the environment, whose ``.netrc`` would set an Authorization,
+    sends nothing: :func:`.._http.require_session`.)
     """
     fields = request_fields(session, url, headers)
     request_class = getattr(session, "_request_class", None)
@@ -763,8 +769,6 @@ def predicted_fields(
         or request_class is not aiohttp.ClientRequest
         or not isinstance(defaults, Mapping)
     ):
-        return None
-    if getattr(session, "trust_env", True) and "authorization" not in fields:
         return None
     automatic = {
         **{name.lower(): value for name, value in defaults.items()},
@@ -899,6 +903,21 @@ class _Entry[T]:
     first_hop_vary: tuple[str, ...] = ()
 
 
+def resource_key(key: str) -> str:
+    """Return the cache key for ``key``: the resource an absolute URL names.
+
+    The rule a request follows (:func:`._redirects.requested`): no fragment
+    -- the target URI excludes it (RFC 9110 section 7.1) and RFC 9111
+    section 2 keys a cache by the target URI -- and no credentials, which
+    go as an Authorization field, matched by Vary like any other field.
+    Any other key (not an absolute URL) is its own.
+    """
+    try:
+        return str(requested(key, {})) if URL(key).is_absolute() else key
+    except URL_ERRORS:
+        return key
+
+
 @dataclass(frozen=True)
 class Stored[T]:
     """A stored response, as :meth:`FreshnessCache.stored` reports it.
@@ -991,6 +1010,9 @@ def _frozen(fields: Fields | None) -> tuple[tuple[str, tuple[str, ...]], ...] | 
 
 class FreshnessCache[T]:
     """Per-handle cache of parsed producer responses, keyed by URL.
+
+    A key that is an absolute URL names the resource a request for it asks
+    for (:func:`resource_key`): ``x#a`` and ``x#b`` are one entry.
 
     ``get`` answers from the stored parse while it is fresh and otherwise
     fetches, passing the stored validators so the producer can answer
@@ -1089,6 +1111,7 @@ class FreshnessCache[T]:
         lock, so awaiting ``get`` for the same key from inside ``fetch``
         deadlocks.
         """
+        key = resource_key(key)
         if predict is not None:
             request_fields = predict()
         entry = self._entries.get(key)
@@ -1120,6 +1143,7 @@ class FreshnessCache[T]:
         response's own lifetime only: a request whose Vary-nominated fields
         differ is not answered by it even while this is positive.
         """
+        key = resource_key(key)
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -1127,6 +1151,7 @@ class FreshnessCache[T]:
 
     def stored(self, key: str) -> Stored[T] | None:
         """Return the stored response for ``key``, or None."""
+        key = resource_key(key)
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -1153,6 +1178,7 @@ class FreshnessCache[T]:
         case, and dates are read as on receipt (see :func:`_received`): a
         Last-Modified that is no HTTP-date validates nothing.
         """
+        key = resource_key(key)
         if key in self._entries:
             return False
         named: dict[str, list[str]] = {}
@@ -1174,6 +1200,7 @@ class FreshnessCache[T]:
 
     def discard(self, key: str) -> None:
         """Forget the stored response for ``key``, validators and all."""
+        key = resource_key(key)
         self._entries.pop(key, None)
 
     async def discard_if_stale(self, key: str, value: T) -> bool:
@@ -1186,6 +1213,7 @@ class FreshnessCache[T]:
         Awaiting it for a key from inside that key's fetch deadlocks, since
         the fetch holds the lock it waits for.
         """
+        key = resource_key(key)
         lock = self._locks.get(key)
         if lock is None:
             lock = self._locks[key] = asyncio.Lock()
@@ -1264,6 +1292,16 @@ class FreshnessCache[T]:
             if self._in_flight.get(slot) is asyncio.current_task():
                 del self._in_flight[slot]
 
+    def _drop(self, key: str, entry: _Entry[T] | None) -> None:
+        """Forget ``entry``, the response a request was made against, if stored.
+
+        An answer that may not be stored ends the reuse of that response
+        (RFC 9111 sections 3.2, 5.2.2.5), and of no other: one discarded
+        and seeded in its place while the request was out stays.
+        """
+        if entry is not None and self._entries.get(key) is entry:
+            del self._entries[key]
+
     async def _revalidate(
         self,
         key: str,
@@ -1330,7 +1368,7 @@ class FreshnessCache[T]:
             )
             if not (keep and _storable(freshness, response)):
                 if keep:
-                    self._entries.pop(key, None)
+                    self._drop(key, entry)
                 return entry.value
             entry.fields = merged
             entry.request_fields = upcoming
@@ -1346,7 +1384,7 @@ class FreshnessCache[T]:
         )
         if not (keep and _storable(freshness, response)):
             if keep:
-                self._entries.pop(key, None)
+                self._drop(key, entry)
             return response.value
         first_hop_vary, hop_vary = _hop_vary(response)
         self._entries[key] = _Entry(
