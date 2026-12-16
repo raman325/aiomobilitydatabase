@@ -70,6 +70,15 @@ async def test_unscoped_session_cookies_are_refused() -> None:
     assert "SECRET" not in str(caught.value)
 
 
+async def test_a_session_trusting_the_environment_is_refused() -> None:
+    """A .netrc entry would add or replace the credentials of its requests
+    (the catalog's bearer token included), with no per-request way to stop
+    it."""
+    async with aiohttp.ClientSession(trust_env=True) as session:
+        with pytest.raises(ValueError, match="trust_env"):
+            MobilityDatabaseClient("t", session)
+
+
 async def test_cookies_a_server_scoped_are_fine(mock_api: MockApi) -> None:
     async with aiohttp.ClientSession() as session:
         session.cookie_jar.update_cookies({"sid": "x"}, URL("https://example.com/"))

@@ -183,8 +183,8 @@ def test_a_box_past_the_earth_s_ranges_is_kept_as_the_api_returns_it() -> None:
     [
         ("40.5", 40.5),
         ("4.05e1", 40.5),
-        # The shared ASCII-number reader allows surrounding spaces and tabs,
-        # which the export never writes.
+        # The shared ASCII-number reader trims what every feed's text is
+        # trimmed of (_trim), which the export never writes.
         (" 40.5\t", 40.5),
         ("inf", None),
         ("1e999", None),  # no finite double

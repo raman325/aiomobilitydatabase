@@ -84,9 +84,22 @@ def require_session(session: aiohttp.ClientSession) -> None:
     on every request it makes, to every origin (a producer's redirect target,
     the catalog API), where no client can withhold them. Pass a credential
     per request instead. Cookies a server set, scoped to it, are fine.
+
+    Nor may it trust the environment (``trust_env``): aiohttp then sends a
+    ``.netrc`` entry's login for a host as the Authorization of a request
+    that has no ``auth`` -- every request here, which sends its credentials
+    as headers -- adding credentials to one that carries none, and
+    replacing (aiohttp 3.10) or refusing (3.14) one that carries its own.
+    No request option turns that off, and it would also make the request
+    fields a cached response's ``Vary`` is matched against unknowable.
     """
     if getattr(session, "auth", None) is not None:
         raise ValueError("the session's auth would ride on every request")
+    if session.trust_env:
+        raise ValueError(
+            "the session's trust_env would send a .netrc login as the "
+            "credentials of every request"
+        )
     if session.cookie_jar.filter_cookies(_ANY_HOST):
         raise ValueError("the session's cookies would ride on every request")
     for name, value in session.headers.items():

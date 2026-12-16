@@ -36,11 +36,17 @@ feeds = ["gtfs-realtime-bindings>=3.0.0"]
 [dependency-groups]
 dev = [
   "gtfs-realtime-bindings>=3.0.0",
-  "hypothesis>=6.100",
+  # 6.100.3 caches a lambda's source: before, each stateful precondition
+  # check parsed it again, and TestFreshnessMachine took 5 minutes, not 6 s.
+  "hypothesis>=6.100.3",
   "mypy>=1.14",
   "pre-commit>=4.0",
-  "pytest>=8.3",
-  "pytest-asyncio>=0.25",
+  # pytest-asyncio 1.4.0 needs it.
+  "pytest>=8.4",
+  # 1.4.0 closes its own loop when a sync test's asyncio.run() unsets it
+  # (pytest-asyncio #724): before, the loop leaked, and the suite fails
+  # on a ResourceWarning.
+  "pytest-asyncio>=1.4.0",
   "pytest-cov>=6.0",
   "ruff>=0.9",
 ]
