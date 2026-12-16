@@ -94,6 +94,7 @@ from aiomobilitydatabase.feeds.transit import (
     group_stations,
 )
 
+from tests.feeds._blank import as_read, trim
 from tests.feeds.fixtures import (
     _FILES,
     GTFS_FEED,
@@ -103,6 +104,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
+from tests.feeds.handles import closing_handles
 from tests.mock_server import MockApi
 
 # One-hour-DST zones, a no-DST zone, a half-hour-offset zone, and UTC.
@@ -864,11 +866,11 @@ def test_localized_is_total(value: object) -> None:
 
 @given(
     entries=st.lists(
-        _localized_entry(st.sampled_from(["de", "fr", "es"])),
+        _localized_entry(st.sampled_from(["de", "fr", "es", " de", " "])),
         min_size=1,
         max_size=4,
     ),
-    en_entry=_localized_entry(st.just("en")),
+    en_entry=_localized_entry(st.sampled_from(["en", " en", "en-US\t"])),
     include_en=st.booleans(),
 )
 def test_localized_prefers_en_else_first(
@@ -883,7 +885,7 @@ def test_localized_prefers_en_else_first(
 
     def usable(entry: dict) -> str | None:
         text = entry.get("text")
-        return text if isinstance(text, str) and text.strip() else None
+        return as_read(text) if isinstance(text, str) else None
 
     expected = (usable(en_entry) if include_en else None) or next(
         (text for entry in payload if (text := usable(entry))), None
@@ -972,6 +974,7 @@ class _StubEndpoint:
     def __init__(self, name: str | None, url: str | None) -> None:
         self.name = name
         self.url = url
+        self.language: str | None = None
 
 
 class _StubVersion:
@@ -1070,17 +1073,29 @@ def test_create_picks_the_same_version_whatever_the_catalog_order(
     assert resolve(shuffled) == resolve(versions) == resolve(versions[::-1])
 
 
-@given(
-    info_ids=st.lists(st.text(min_size=1, max_size=6), max_size=5, unique=True),
-    status_ids=st.lists(st.text(min_size=1, max_size=6), max_size=5, unique=True),
-    data=st.data(),
+# Text at the edge of the blank rule, drawn often so every run meets it:
+# characters at or below U+0020 alone are blank (U+001B among them); other
+# Unicode whitespace is the value's; a padded id reads trimmed.
+_EDGE_TEXT = ["\x1b", " \t", "\x00", "\u3000", "\xa0", " S1"]
+
+
+# Station ids distinct as read (trimmed): two rows naming one station are a
+# different property's concern.
+_STATION_IDS = st.lists(
+    st.text(min_size=1, max_size=6) | st.sampled_from(_EDGE_TEXT),
+    max_size=5,
+    unique_by=trim,
 )
+
+
+@given(info_ids=_STATION_IDS, status_ids=_STATION_IDS, data=st.data())
 @settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 def test_station_merge_invariants(
     info_ids: list[str], status_ids: list[str], data: st.DataObject
 ) -> None:
-    """Merged stations: ids come only from information; never raises; every
-    shared id carries EXACTLY the drawn status-row values -- including the
+    """Merged stations: ids come only from information, read trimmed (a
+    blank one is no id); never raises; every shared id carries EXACTLY the
+    drawn status-row values -- including the
     2.x ``num_bikes_available`` vs 3.x ``num_vehicles_available`` fallback
     (a present-but-null num_bikes_available key must NOT fall through).
     """
@@ -1118,7 +1133,7 @@ def test_station_merge_invariants(
             if bikes_keys == "vehicles"
             else None
         )
-        expected_status[sid] = (
+        expected_status[as_read(sid) or ""] = (
             expected_bikes,
             None if renting is None else bool(renting),
         )
@@ -1129,10 +1144,12 @@ def test_station_merge_invariants(
         }
     )
     stations = asyncio.run(handle.get_stations())
-    assert {s.id for s in stations} == {str(sid) for sid in info_ids}
+    # An id is read trimmed; a blank one is no id: skipped.
+    usable_ids = [read for sid in info_ids if (read := as_read(sid)) is not None]
+    assert {s.id for s in stations} == set(usable_ids)
     by_id = {s.id: s for s in stations}
-    for sid in info_ids:
-        station = by_id[str(sid)]
+    for sid in usable_ids:
+        station = by_id[sid]
         if sid in expected_status:
             expected_bikes, expected_renting = expected_status[sid]
             assert station.bikes_available == expected_bikes
@@ -1168,10 +1185,14 @@ def _maybe_fill_vehicle_entity(
         entity.vehicle.trip.trip_id = data.draw(st.text(max_size=6))
     if data.draw(st.booleans()):
         entity.vehicle.vehicle.id = data.draw(st.text(max_size=6))
-    license_plate = data.draw(st.none() | st.text(min_size=1, max_size=8))
+    license_plate = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=8)
+    )
     if license_plate is not None:
         entity.vehicle.vehicle.license_plate = license_plate
-    stop_id = data.draw(st.none() | st.text(min_size=1, max_size=6))
+    stop_id = data.draw(
+        st.none() | st.sampled_from(_EDGE_TEXT) | st.text(min_size=1, max_size=6)
+    )
     if stop_id is not None:
         entity.vehicle.stop_id = stop_id
     stop_sequence = data.draw(st.none() | st.integers(0, 50))
@@ -1211,32 +1232,39 @@ def _maybe_fill_vehicle_entity(
             if congestion_value is not None
             else None
         ),
-        "stop_id": stop_id,
+        # An id or plate is read trimmed, and a blank one is none.
+        "stop_id": None if stop_id is None else as_read(stop_id),
         "current_stop_sequence": stop_sequence,
-        "license_plate": license_plate,
+        "license_plate": None if license_plate is None else as_read(license_plate),
     }
 
 
 # Sampled TripDescriptor.start_time values with their expected parsed
-# start_secs component: absent and garbage both key as None.
+# start_secs component: absent (or blank) keys as None; garbage names no
+# run (_UNREADABLE_STARTS), so its entity contributes no key at all.
 _START_TIME_SAMPLES: dict[str, int | None] = {
     "": None,
+    " ": None,
     "06:10:00": 22200,
     "25:00:00": 90000,
     "not-a-time": None,
 }
 
 # Sampled TripDescriptor.start_date values with their expected parsed
-# start_date component: absent, wrong-length, non-digit, and
-# calendar-invalid cells all key as None (garbage behaves as absent).
+# start_date component: absent (or blank) keys as None; wrong-length,
+# non-digit and calendar-invalid cells name no run.
 _START_DATE_SAMPLES: dict[str, date | None] = {
     "": None,
+    " ": None,
     "20260730": date(2026, 7, 30),
     "20261332": None,
     "2026073": None,
     "garbage!": None,
     "00000101": None,
 }
+_UNREADABLE_STARTS = frozenset(
+    {"not-a-time", "20261332", "2026073", "garbage!", "00000101"}
+)
 
 
 def _maybe_fill_trip_update_entity(
@@ -1250,9 +1278,10 @@ def _maybe_fill_trip_update_entity(
     """Fill a trip_update entity; return ``(eligible, canceled, deleted,
     replaced)``: the (trip_id, start_date, start_secs) key it contributes as
     a trip entry, a cancellation, a deletion or a replacement (NEW, ADDED and
-    DUPLICATED entities, and any without a trip_id, contribute none). Tracking every
-    set lets the property assert the parsed trips index EXACTLY (a subset
-    check would pass on an empty parse). Draws exercise the full
+    DUPLICATED entities, any without a trip_id, and any whose start can't
+    be read, contribute none). Tracking every set lets the property assert
+    the parsed trips index EXACTLY (a subset check would pass on an empty
+    parse). Draws exercise the full
     StopTimeUpdate surface: per-stop schedule_relationship (all valid
     values), stop_id and/or stop_sequence presence, delays, explicit times,
     the trip-level TripUpdate.delay, and start_date/start_time cells across
@@ -1283,6 +1312,8 @@ def _maybe_fill_trip_update_entity(
             stu.arrival.time = data.draw(st.integers(0, 2_000_000_000))
         if data.draw(st.booleans()):
             stu.departure.delay = data.draw(st.integers(-3600, 3600))
+    # A trip_id is read trimmed; a blank one is the absent "".
+    trip_id = as_read(trip_id) or ""
     key = (trip_id, start_date, start_secs)
     descriptor = gtfs_realtime_pb2.TripDescriptor
     by_relationship = {
@@ -1299,7 +1330,8 @@ def _maybe_fill_trip_update_entity(
     # NEW, ADDED and DUPLICATED trips (a copy is its own trip), and any
     # without a trip_id, name no scheduled run.
     extras = (descriptor.ADDED, descriptor.NEW, descriptor.DUPLICATED)
-    if trip_id and relationship not in extras:
+    names_no_run = bool({start_time, start_date_cell} & _UNREADABLE_STARTS)
+    if trip_id and relationship not in extras and not names_no_run:
         keys[by_relationship.get(relationship, 0)].add(key)
     return keys  # type: ignore[return-value]
 
@@ -1308,7 +1340,7 @@ def _maybe_fill_alert_entity(
     entity: gtfs_realtime_pb2.FeedEntity, data: st.DataObject
 ) -> list[str]:
     """Fill an alert entity; return the EXACT trip_ids the parsed alert
-    must carry (sorted, deduplicated, empty trip ids excluded)."""
+    must carry (sorted, deduplicated, blank trip ids excluded)."""
     # Force the alert submessage to exist even when every draw below
     # declines, so the entity ALWAYS surfaces and the expected list zips
     # 1:1 with the parsed alerts.
@@ -1324,8 +1356,8 @@ def _maybe_fill_alert_entity(
         informed_trip = entity.alert.informed_entity.add()
         trip_id = data.draw(st.text(max_size=6))
         informed_trip.trip.trip_id = trip_id
-        if trip_id:
-            trip_ids.add(trip_id)
+        if (read := as_read(trip_id)) is not None:  # a blank one names no run
+            trip_ids.add(read)
     if data.draw(st.booleans()):
         entity.alert.cause = data.draw(
             st.sampled_from(list(gtfs_realtime_pb2.Alert.Cause.values()))
@@ -1432,6 +1464,9 @@ def test_rt_parsers_are_total_over_field_presence(data: st.DataObject) -> None:
         assert vehicle.stop_id == expected["stop_id"]
         assert vehicle.current_stop_sequence == expected["current_stop_sequence"]
         assert vehicle.license_plate == expected["license_plate"]
+        # Every drawn value is readable: a finite in-range position, no
+        # start, no timestamp.
+        assert vehicle.unreadable_fields == ()
     updates = trip_updates_from_message(msg)
     _assert_trip_update_keys(
         updates, eligible_keys, canceled_keys, deleted_keys, replaced_keys
@@ -3458,7 +3493,10 @@ def _run_arrivals_merge_scenario(
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
             boards: list[list[list[StopArrival]]] = []
             fetches: list[int] = []
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 for queries in batches:
                     before = _rt_fetch_count(api)
@@ -3932,7 +3970,7 @@ def _gbfs_id_text(max_size: int) -> st.SearchStrategy[str]:
     filtered so no draw is rejected.
     """
     return st.text(min_size=1, max_size=max_size).map(
-        lambda value: "id" if value in _STRINGIFIED else value
+        lambda value: "id" if trim(value) in _STRINGIFIED else value  # as read
     )
 
 
@@ -4016,10 +4054,15 @@ def test_gbfs_stations_zone_filter_and_merge_law(data: st.DataObject) -> None:
     """
     info_rows = data.draw(
         st.lists(
-            _zone_row("station_id"), max_size=6, unique_by=lambda row: row["station_id"]
+            _zone_row("station_id"),
+            max_size=6,
+            unique_by=lambda row: trim(str(row["station_id"])),  # distinct as read
         )
     )
-    station_ids = [str(row["station_id"]) for row in info_rows]
+    # An id is read trimmed; a blank one is no id: skipped.
+    station_ids = [
+        read for row in info_rows if (read := as_read(str(row["station_id"])))
+    ]
     covered = data.draw(
         st.lists(st.booleans(), min_size=len(station_ids), max_size=len(station_ids))
     )
@@ -4136,8 +4179,10 @@ def test_great_circle_along_a_meridian_equals_arc_length(
 @given(
     entries=st.lists(
         st.tuples(
-            st.sampled_from(["", "Bonjour", "Hello", "Hallo"]),
-            st.sampled_from(["de", "fr", "en", "EN", "en-US", "eng", ""]),
+            st.sampled_from(["", " \x1b", "Bonjour", " Hello\t", "Hallo", "\u3000"]),
+            st.sampled_from(
+                ["de", "fr", "en", "EN", "en-US", "en_GB", " en\t", "eng", "", " "]
+            ),
         ),
         max_size=5,
     )
@@ -4148,16 +4193,26 @@ def test_first_translation_follows_the_spec_order(
     """TranslatedString: the (default UI language) English translation --
     any tag whose primary subtag is "en" -- else "If some translation has
     an unspecified language code, that translation is picked", else the
-    first; a translation without text is none, and none at all is None.
-    "eng" is not English's BCP 47 primary subtag.
+    first; a translation without text (blank: at or below U+0020 only)
+    is none, and none at all is None. A tag is read trimmed, so " " is
+    unspecified and " en\t" English. "eng" is not English's BCP 47
+    primary subtag.
     """
     translated = gtfs_realtime_pb2.TranslatedString()
     for text, language in entries:
         entry = translated.translation.add()
         entry.text = text
         entry.language = language
-    usable = [(text, language) for text, language in entries if text]
-    english = [t for t, lang in usable if lang.split("-")[0].casefold() == "en"]
+    usable = [
+        (read, trim(language))
+        for text, language in entries
+        if (read := as_read(text)) is not None
+    ]
+    english = [
+        t
+        for t, lang in usable
+        if lang.replace("_", "-").split("-")[0].casefold() == "en"
+    ]
     unspecified = [t for t, lang in usable if not lang]
     expected = (english or unspecified or [t for t, _ in usable] or [None])[0]
     assert _first_translation(translated) == expected
@@ -4477,7 +4532,10 @@ def _run_frequencies_rt_scenario(
                 body=msg.SerializeToString(),
                 content_type="application/octet-stream",
             )
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 # One query per stop: the 10-row limit is per query, and the
                 # property counts all 15 rows the window holds across the
@@ -4747,7 +4805,10 @@ def _run_propagation_scenario(
             body = msg.SerializeToString()
             for _ in range(1 + len(pairs)):  # one RT fetch per merging call
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 [arrivals] = await handle.get_arrivals(
                     [ArrivalsQuery(stop_ids, limit=150)], start=now, end=now + lookahead
@@ -5428,7 +5489,7 @@ def test_two_instance_start_date_disambiguation_oracle(
     day B affects that day's instance; an absent date affects the
     run nearest the feed's time -- day A -- for a plain trip, and nothing
     for a frequency repetition (the spec requires its start_date); a
-    garbage date parses to None and behaves exactly as absent. Every other trip
+    garbage date names no run, so it affects nothing. Every other trip
     instance -- the sibling day AND the sibling repetition/plain trip --
     stays schedule-only, in both the arrivals merge and the
     origin->destination overlay.
@@ -5441,10 +5502,13 @@ def test_two_instance_start_date_disambiguation_oracle(
     }[date_mode]
     target_id = "TP" if variant == "plain" else f"FQ#{rep}"
     affected_day = _TWO_DAY_B if date_mode == "day_b" else _TWO_DAY_A
-    undated = date_mode in ("absent", "garbage")
-    # A frequency trip's update needs its start_date to name any run.
+    undated = date_mode == "absent"
+    # A frequency trip's update needs its start_date to name any run; a
+    # garbage date names none, whatever the trip.
     affected = (
-        set() if variant == "frequency" and undated else {(target_id, affected_day)}
+        set()
+        if date_mode == "garbage" or (variant == "frequency" and undated)
+        else {(target_id, affected_day)}
     )
     msg = _two_instance_message(
         variant=variant,
@@ -5565,46 +5629,47 @@ def test_short_window_start_date_invariance(
 ) -> None:
     """With a <24h window (single instance per identity, the pre-start_date
     regime), a matching date (2026-07-30, the propagation fixture's only
-    service day) and an absent date -- or a garbage one, which parses to
-    None -- behave IDENTICALLY, pinning that single-instance behavior did
-    not change; a different day's date attaches nowhere: no prediction, no
-    cancellation.
+    service day) and an absent one behave IDENTICALLY, pinning that
+    single-instance behavior did not change. A different day's date and an
+    unreadable one both attach nowhere: no prediction, no cancellation. An
+    unreadable date names no run; it never falls back to the scheduled one.
     """
     zip_bytes = _propagation_zip(3, 1)
     stop_ids = ["S0", "S1", "S2"]
-    absent_cell = "" if absent_form == "absent" else garbage
     matching, matching_trips = _run_propagation_scenario(
         zip_bytes,
         _short_window_message(kind, "20260730", delay),
         stop_ids,
         [("S0", "S2")],
     )
-    absent, absent_trips = _run_propagation_scenario(
-        zip_bytes,
-        _short_window_message(kind, absent_cell, delay),
-        stop_ids,
-        [("S0", "S2")],
-    )
-    assert matching == absent
-    assert matching_trips == absent_trips
     # Guard against vacuous equality: the matching-date run really attached.
     tp_rows = [a for a in matching if a.trip_id == "TP"]
     if kind == "cancellation":
         assert tp_rows and all(a.canceled for a in tp_rows)
     else:
         assert tp_rows and all(a.realtime is True for a in tp_rows)
-    wrong_day, wrong_day_trips = _run_propagation_scenario(
-        zip_bytes,
-        _short_window_message(kind, "20260731", delay),
-        stop_ids,
-        [("S0", "S2")],
-    )
-    assert {(a.trip_id, a.stop_id) for a in wrong_day} == {
-        (trip_id, stop) for trip_id in ("TP", "OTHER") for stop in stop_ids
-    }
-    assert all(a.realtime is False for a in wrong_day)
-    assert {t.trip_id for t in wrong_day_trips[("S0", "S2")]} == {"TP", "OTHER"}
-    assert all(t.realtime is False for t in wrong_day_trips[("S0", "S2")])
+    if absent_form == "absent":
+        absent, absent_trips = _run_propagation_scenario(
+            zip_bytes,
+            _short_window_message(kind, "", delay),
+            stop_ids,
+            [("S0", "S2")],
+        )
+        assert matching == absent
+        assert matching_trips == absent_trips
+    for start_date in ("20260731", garbage):
+        nowhere, nowhere_trips = _run_propagation_scenario(
+            zip_bytes,
+            _short_window_message(kind, start_date, delay),
+            stop_ids,
+            [("S0", "S2")],
+        )
+        assert {(a.trip_id, a.stop_id) for a in nowhere} == {
+            (trip_id, stop) for trip_id in ("TP", "OTHER") for stop in stop_ids
+        }
+        assert all(a.realtime is False and not a.canceled for a in nowhere)
+        assert {t.trip_id for t in nowhere_trips[("S0", "S2")]} == {"TP", "OTHER"}
+        assert all(t.realtime is False for t in nowhere_trips[("S0", "S2")])
 
 
 # done_bytes is drawn non-negative deliberately. Both producers in
@@ -5768,12 +5833,12 @@ def test_group_stations_partition_oracle(data: st.DataObject) -> None:
         key: (
             next(
                 (
-                    name
+                    read  # a name is read trimmed; a blank one is none
                     for name in (
                         station_names.get(key),
                         *(stop.name for stop in stops),
                     )
-                    if name and name.strip()
+                    if name and (read := as_read(name))
                 ),
                 key,
             ),
@@ -5852,7 +5917,10 @@ def _run_multi_rt_scenario(
                     body=message.SerializeToString(),
                     content_type="application/octet-stream",
                 )
-            async with MobilityFeedsClient() as client:
+            async with (
+                MobilityFeedsClient() as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed_from_urls(
                     api.url("/static.zip"),
                     trip_updates_urls=[
@@ -5995,7 +6063,10 @@ def _run_route_filter_scenario(
             body = msg.SerializeToString()
             for _ in range(2):  # one RT fetch per get_arrivals call
                 api.get("/rt/all", body=body, content_type="application/octet-stream")
-            async with MobilityFeedsClient("t", base_url=base) as client:
+            async with (
+                MobilityFeedsClient("t", base_url=base) as client,
+                closing_handles(client),
+            ):
                 handle = await client.get_transit_feed("mdb-100")
                 [unfiltered] = await handle.get_arrivals(
                     [ArrivalsQuery(["S0", "S1", "S2"], limit=_UNLIMITED)],
@@ -6055,13 +6126,37 @@ def test_arrivals_route_filter_matches_oracle(
 
 # --- GBFS discovery-document and endpoint-preference properties --------------
 
+# A feed entry the library reads.
+_USABLE_FEED: st.SearchStrategy[object] = st.fixed_dictionaries(
+    {
+        "name": st.sampled_from(
+            [
+                "system_information",
+                "station_status",
+                "free_bike_status",
+                "vehicle_status",
+            ]
+        ),
+        "url": st.sampled_from(
+            ["https://e.com/a", "https://e.com/b", " https://e.com/c\t"]
+        ),
+    }
+)
+
 _DISCOVERY_FEED_ENTRY: st.SearchStrategy[object] = st.one_of(
+    _USABLE_FEED,
     st.fixed_dictionaries(
         {
             "name": st.sampled_from(
-                ["system_information", "station_status", "free_bike_status", ""]
+                [
+                    "system_information",
+                    "station_status",
+                    "free_bike_status",
+                    "",
+                    " \x1b",  # blank: at or below U+0020 only
+                ]
             ),
-            "url": st.sampled_from(["https://e.com/a", "https://e.com/b", ""]),
+            "url": st.sampled_from(["https://e.com/a", "https://e.com/b", "", "\t"]),
         }
     ),
     st.fixed_dictionaries(
@@ -6072,19 +6167,32 @@ _DISCOVERY_FEED_ENTRY: st.SearchStrategy[object] = st.one_of(
 )
 
 
+# 2.x language keys as producers write them: padded tags name their
+# language, a blank one names none, and "en-US" is English beside "en".
+_DISCOVERY_TAGS = ["en", " en", "en-US", "fr", "fr\t", "de", "", " "]
+
+# The library's preference, English: the tags above whose primary subtag
+# is "en", as read (trimmed).
+_ENGLISH_TAGS = {"en", "en-US"}
+
+
 def _draw_language_blocks(data: st.DataObject) -> dict[str, object]:
     """Drawn 2.x ``data`` payload: language -> feeds block / junk."""
     languages = data.draw(
-        st.lists(
-            st.sampled_from(["en", "fr", "de"]), min_size=1, max_size=3, unique=True
-        )
+        st.lists(st.sampled_from(_DISCOVERY_TAGS), min_size=1, max_size=4, unique=True)
     )
     blocks: dict[str, object] = {}
     for language in languages:
         block_kind = data.draw(
-            st.sampled_from(["feeds", "no_feeds", "bad_feeds", "garbage"])
+            st.sampled_from(
+                ["usable", "usable", "feeds", "no_feeds", "bad_feeds", "garbage"]
+            )
         )
-        if block_kind == "feeds":
+        if block_kind == "usable":  # often, so the pick has tables to weigh
+            blocks[language] = {
+                "feeds": data.draw(st.lists(_USABLE_FEED, min_size=1, max_size=4))
+            }
+        elif block_kind == "feeds":
             blocks[language] = {
                 "feeds": data.draw(st.lists(_DISCOVERY_FEED_ENTRY, max_size=4))
             }
@@ -6098,50 +6206,127 @@ def _draw_language_blocks(data: st.DataObject) -> dict[str, object]:
 
 
 def _usable(feeds: list[object]) -> dict[str, str]:
+    """A feeds list's name -> url table: both text, read trimmed, neither
+    blank; the last listing of a name wins."""
     return {
-        str(feed["name"]): str(feed["url"])
+        name: url
         for feed in feeds
-        if isinstance(feed, dict) and feed.get("name") and feed.get("url")
+        if isinstance(feed, dict)
+        and isinstance(feed.get("name"), str)
+        and (name := as_read(feed["name"])) is not None
+        and isinstance(feed.get("url"), str)
+        and (url := as_read(feed["url"])) is not None
     }
 
 
-def _expected_language_feeds(blocks: dict[str, object]) -> list[object]:
-    """Oracle language preference: "en" when its feeds LIST yields a usable
-    pair, else the first block (insertion order) whose list does, else
-    nothing."""
-    ordered = sorted(blocks.items(), key=lambda item: item[0] != "en")
-    for _language, block in ordered:
+def _expected_language_table(blocks: dict[str, object]) -> dict[str, str]:
+    """Oracle for a 2.x discovery document: one language's endpoints,
+    never a mix of two.
+
+    A tag is read trimmed, so blocks whose tags trim alike are one
+    language, merged in their keys' sorted order. A blank tag is no
+    language: its endpoints join the language read (whose own entries
+    win), and are read alone only when no language lists a usable one.
+    The language read: English, else the one whose table, the untagged
+    endpoints joined in, has the most names; ties go to the tag first in
+    sorted order. Never the listing order.
+    """
+    shared: dict[str, str] = {}
+    languages: dict[str, dict[str, str]] = {}
+    for key in sorted(blocks):
+        block = blocks[key]
         feeds = block.get("feeds") if isinstance(block, dict) else None
-        if isinstance(feeds, list) and _usable(feeds):
-            return list(feeds)
-    return []
+        if not isinstance(feeds, list):
+            continue
+        tag = trim(key)
+        (languages.setdefault(tag, {}) if tag else shared).update(_usable(feeds))
+    languages = {tag: table for tag, table in languages.items() if table}
+    if not languages:
+        return shared
+    candidates = sorted(languages.keys() & _ENGLISH_TAGS or languages)
+    # max() keeps the first of equals: the first tag in sorted order.
+    best = max(candidates, key=lambda tag: len(shared.keys() | languages[tag].keys()))
+    return {**shared, **languages[best]}
 
 
 @given(data=st.data())
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=300, deadline=None)
 def test_endpoints_from_discovery_layouts_oracle(data: st.DataObject) -> None:
     """Generated 3.x direct (``data.feeds``) and 2.x language-keyed
     (``data.<lang>.feeds``) discovery layouts -- with invalid entries,
-    blank names/urls, garbage language blocks, and feeds-less blocks --
-    resolve to exactly the oracle's name->url table (preferred language
-    first, else the first block whose feeds list yields a usable pair), and
-    FeedParseError
-    is raised IFF no usable feeds remain.
+    blank names/urls, garbage language blocks, feeds-less blocks, padded
+    and blank tags -- resolve to exactly the oracle's name->url table
+    (:func:`_expected_language_table` for 2.x), and FeedParseError is
+    raised IFF no usable feeds remain.
     """
     layout = data.draw(st.sampled_from(["3.x", "2.x"]))
     if layout == "3.x":
         chosen = data.draw(st.lists(_DISCOVERY_FEED_ENTRY, max_size=4))
         document: dict[str, object] = {"data": {"feeds": chosen}}
+        expected = _usable(chosen)
     else:
         blocks = _draw_language_blocks(data)
         document = {"data": blocks}
-        chosen = _expected_language_feeds(blocks)
-    expected = _usable(chosen)
+        expected = _expected_language_table(blocks)
     if expected:
         assert _endpoints_from_discovery(document) == expected
     else:
         with pytest.raises(FeedParseError):
             _endpoints_from_discovery(document)
+
+
+def _feeds(**urls: str) -> dict[str, object]:
+    return {"feeds": [{"name": name, "url": url} for name, url in urls.items()]}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        pytest.param(
+            {
+                "fr": _feeds(system_information="a"),
+                "en": {"feeds": []},
+                "de": _feeds(system_information="b"),
+            },
+            {"system_information": "b"},
+            id="tie-goes-to-the-sorted-tag-not-the-listed-one",
+        ),
+        pytest.param(
+            {
+                "": _feeds(system_information="s", station_status="s"),
+                "de": _feeds(system_information="d", station_status="d"),
+                "fr": _feeds(vehicle_status="f"),
+            },
+            {"system_information": "s", "station_status": "s", "vehicle_status": "f"},
+            id="size-counts-the-untagged-endpoints-joined-in",
+        ),
+        pytest.param(
+            {
+                "en": _feeds(system_information="b", station_status="c"),
+                " en": _feeds(system_information="a", vehicle_status="v"),
+                "fr": _feeds(
+                    system_information="f", station_status="f", vehicle_status="f"
+                ),
+            },
+            # One language: "en" sorts after " en", so its entry wins.
+            {"system_information": "b", "station_status": "c", "vehicle_status": "v"},
+            id="padded-tags-merge-in-sorted-key-order",
+        ),
+        pytest.param(
+            {" ": _feeds(system_information="u"), "fr": {"feeds": []}},
+            {"system_information": "u"},
+            id="untagged-alone-when-no-language-lists-any",
+        ),
+    ],
+)
+def test_discovery_oracle_cases(
+    blocks: dict[str, object], expected: dict[str, str]
+) -> None:
+    """Deterministic companions to the property above, for the cases its
+    draws reach least often: the oracle and the library both give the
+    hand-worked table."""
+    assert _expected_language_table(blocks) == expected
+    assert _endpoints_from_discovery({"data": blocks}) == expected
 
 
 @st.composite

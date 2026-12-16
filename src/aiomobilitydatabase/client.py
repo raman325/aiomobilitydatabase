@@ -491,6 +491,70 @@ def _ranges(box: BoundingBox) -> tuple[tuple[float, float], tuple[float, float]]
     return (south, north), (west, east)
 
 
+def _outward(low: float, high: float) -> tuple[float, float]:
+    """Return the range one float step wider at each end."""
+    return math.nextafter(low, -math.inf), math.nextafter(high, math.inf)
+
+
+# Every latitude and every longitude, one float step past each end (see
+# _zone_queries).
+_EVERY_LATITUDE = _outward(-90.0, 90.0)
+_EVERY_LONGITUDE = _outward(-180.0, 180.0)
+
+type _Range = tuple[float, float]
+
+
+def _zone_queries(
+    boxes: Iterable[BoundingBox],
+) -> list[tuple[_Range, _Range, BoundingFilterMethod]]:
+    """Return the GTFS list's bounding queries for a zone's bounding boxes.
+
+    Each ``(dataset_latitudes, dataset_longitudes, bounding_filter_method)``;
+    together they return every feed whose box meets a box, each box being
+    one :meth:`Circle.bounding_boxes` returned (padded: every point the
+    circle holds is inside it, off its edge). Three per box:
+
+    - ``partially_enclosed`` for the box: a feed box with area that
+      crosses the box's edge, or holds the box.
+    - ``completely_enclosed`` for the box's latitudes across every
+      longitude: a feed box with area inside the box, and a box of zero
+      height (a segment along a parallel, or a point) at one of its
+      latitudes, however far it reaches east and west.
+    - ``completely_enclosed`` for the box's longitudes across every
+      latitude: a box of zero width (a segment along a meridian) at one of
+      its longitudes.
+
+    The API stores a box of zero width or height as a flat polygon, and
+    ``partially_enclosed`` (``ST_Overlaps`` or ``ST_Contains``) answers for
+    one by its GEOS version: a flat box crossing the query box passes with
+    GEOS 3.14, not 3.11 (whose ``ST_Disjoint`` even finds the two apart).
+    ``ST_Covers``, which ``completely_enclosed`` is, finds such a box inside
+    a query box with both, but with 3.14 not one touching the query box's
+    edge: so each band's ranges are one float step wider at each end than
+    the box's, and than every latitude or longitude. A flat box meeting
+    the box then lies off the band's edges, even at a pole or on the
+    antimeridian, where the box's edges are clamped, not padded.
+
+    The bands read more feeds than the box alone (any inside the band,
+    around the globe; for a box of every longitude, around a pole, the
+    longitude band is the globe), each tested exactly after. A query two
+    boxes share (the latitude band, for a circle split at the antimeridian)
+    is asked once.
+    """
+    queries: dict[tuple[_Range, _Range, BoundingFilterMethod], None] = {}
+    for box in boxes:
+        latitudes, longitudes = _ranges(box)
+        partially = BoundingFilterMethod.PARTIALLY_ENCLOSED
+        completely = BoundingFilterMethod.COMPLETELY_ENCLOSED
+        for query in (
+            (latitudes, longitudes, partially),
+            (_outward(*latitudes), _EVERY_LONGITUDE, completely),
+            (_EVERY_LATITUDE, _outward(*longitudes), completely),
+        ):
+            queries.setdefault(query)
+    return list(queries)
+
+
 def _key(feed: BasicFeed) -> object:
     """Return what identifies ``feed`` across pages: its id, else its value.
 
@@ -910,11 +974,19 @@ class MobilityDatabaseClient:
         an incomplete one) is in no zone, and a zone that holds no point
         (see :meth:`Circle.bounding_boxes`) gives ``[]`` with no request.
 
-        Asks :meth:`get_gtfs_feeds` about each of the zone's bounding boxes
-        with both ``partially_enclosed`` and ``completely_enclosed`` (each
-        alone misses some feeds), reading every page of each in turn, one
-        request at a time; a feed found more than once is one feed. At a
-        full page adding no feed id to those its query has given, the query
+        Asks :meth:`get_gtfs_feeds` three queries per bounding box of the
+        zone: ``partially_enclosed`` for the box, and
+        ``completely_enclosed`` for its latitudes around the globe and for
+        its longitudes pole to pole (each a float step wider; a query two
+        boxes share is asked once). Together they return every feed whose
+        box meets one, a box of zero width or height (a segment or a point)
+        too, on GEOS 3.11 and 3.14 alike -- except a flat box reaching
+        past a pole or past 180 degrees, which lies in none of the bands
+        asked about and is returned only where the API's GEOS finds it
+        crossing the query box (see ``_zone_queries``). Every
+        page of each is read in turn, one request at a time; a feed found
+        more than once is one feed. At a full page adding no feed id to
+        those its query has given, the query
         is asked for one feed far past any catalog's end: a server
         answering with feeds ignores ``offset`` (it repeats its first page,
         in any order), and reading on would never end, so
@@ -925,38 +997,33 @@ class MobilityDatabaseClient:
         :meth:`get_gtfs_feeds` raises it.
         """
         found: dict[object, GtfsFeed] = {}
-        for box in zone.bounding_boxes():
-            latitudes, longitudes = _ranges(box)
-            for method in (
-                BoundingFilterMethod.PARTIALLY_ENCLOSED,
-                BoundingFilterMethod.COMPLETELY_ENCLOSED,
-            ):
-                offset = 0
-                paging = _Paging(
-                    "GTFS",
-                    functools.partial(
-                        self.get_gtfs_feeds,
-                        limit=1,
-                        offset=_PROBE_OFFSET,
-                        dataset_latitudes=latitudes,
-                        dataset_longitudes=longitudes,
-                        bounding_filter_method=method,
-                    ),
+        for latitudes, longitudes, method in _zone_queries(zone.bounding_boxes()):
+            offset = 0
+            paging = _Paging(
+                "GTFS",
+                functools.partial(
+                    self.get_gtfs_feeds,
+                    limit=1,
+                    offset=_PROBE_OFFSET,
+                    dataset_latitudes=latitudes,
+                    dataset_longitudes=longitudes,
+                    bounding_filter_method=method,
+                ),
+            )
+            while True:
+                page = await self.get_gtfs_feeds(
+                    limit=_GTFS_FEEDS_MAX_LIMIT,
+                    offset=offset,
+                    dataset_latitudes=latitudes,
+                    dataset_longitudes=longitudes,
+                    bounding_filter_method=method,
                 )
-                while True:
-                    page = await self.get_gtfs_feeds(
-                        limit=_GTFS_FEEDS_MAX_LIMIT,
-                        offset=offset,
-                        dataset_latitudes=latitudes,
-                        dataset_longitudes=longitudes,
-                        bounding_filter_method=method,
-                    )
-                    _gather(found, page)
-                    # The GTFS list counts feeds: a short page is the last.
-                    if len(page) < _GTFS_FEEDS_MAX_LIMIT:
-                        break
-                    await paging.note(page)
-                    offset += _GTFS_FEEDS_MAX_LIMIT
+                _gather(found, page)
+                # The GTFS list counts feeds: a short page is the last.
+                if len(page) < _GTFS_FEEDS_MAX_LIMIT:
+                    break
+                await paging.note(page)
+                offset += _GTFS_FEEDS_MAX_LIMIT
         return feeds_in(zone, found.values())
 
     @_typed

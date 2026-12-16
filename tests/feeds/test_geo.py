@@ -1,12 +1,12 @@
 """Tests for circular-zone geometry."""
 
-import contextlib
 import decimal
 import itertools
 import math
+import random
 import sys
-import time
 import tracemalloc
+from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +18,8 @@ from hypothesis import strategies as st
 from aiomobilitydatabase import BoundingBox
 from aiomobilitydatabase._geo import (
     _EARTH_RADIUS_M,
+    _M_PER_DEG_LAT,
+    _place,
     _wrapped_longitude,
     distance_to_box_m,
 )
@@ -25,10 +27,9 @@ from aiomobilitydatabase.feeds import geo
 from aiomobilitydatabase.feeds.geo import (
     Circle,
     PointGrid,
-    _candidate_pairs,
     _exact_rings,
+    _interior_disconnected,
     _orientation,
-    _positions,
     _touch,
     great_circle_m,
     in_circle,
@@ -36,6 +37,8 @@ from aiomobilitydatabase.feeds.geo import (
     polygon_overlaps_circle,
 )
 from aiomobilitydatabase.feeds.models import FlexPolygon
+
+from tests.feeds._steps import steps_taken
 
 LA = (34.0522, -118.2437)
 
@@ -330,26 +333,61 @@ def _circle(count: int, radius: float = 1.0) -> list[tuple[float, float]]:
     )
 
 
-def _edges(rings: list[list[tuple[float, float]]]) -> list[tuple[Any, ...]]:
-    exact = _exact_rings(rings)
-    return [
+def _cleaned(rings: list[list[tuple[float, float]]]) -> list[list[tuple[int, int]]]:
+    """The rings as polygon_is_valid reads them: exact, repeats dropped."""
+    cleaned = []
+    for ring in _exact_rings(rings):
+        points = [p for i, p in enumerate(ring) if i == 0 or p != ring[i - 1]]
+        assume(len(points) >= 4 and points[0] == points[-1])
+        cleaned.append(points)
+    return cleaned
+
+
+def _wrong_by_brute_force(rings: list[list[tuple[int, int]]]) -> bool:
+    """Whether any two edges meet as no polygon's may, every pair judged."""
+    edges = [
         (r, i, ring[i], ring[i + 1])
-        for r, ring in enumerate(exact)
+        for r, ring in enumerate(rings)
         for i in range(len(ring) - 1)
     ]
+    return any(
+        not geo._meet_allowed(rings, first, second)
+        for first, second in itertools.combinations(edges, 2)
+    )
 
 
-def test_a_large_zone_validates_in_linear_time() -> None:
-    """A 20,000-vertex ring checks in a fraction of a second, not minutes:
-    the grid keeps candidate pairs near the edge count."""
-    ring = _circle(20_000)
-    assert sum(1 for _ in _candidate_pairs(_edges([ring]))) < 10 * 20_000
-    assert polygon_is_valid([ring])
+def _orientations(rings: list[list[tuple[float, float]]]) -> tuple[bool, int]:
+    """polygon_is_valid's answer, and the orientations it took to give it."""
+    real = geo._orientation
+    calls = 0
+
+    def counted(a: tuple[int, int], b: tuple[int, int], c: tuple[int, int]) -> int:
+        nonlocal calls
+        calls += 1
+        return real(a, b, c)
+
+    with patch.object(geo, "_orientation", counted):
+        answer = polygon_is_valid(rings)
+    return answer, calls
 
 
-def test_coarse_holes_in_a_detailed_exterior_stay_near_linear() -> None:
-    """Long hole edges among short exterior ones each sit only in the
-    cells they cross, not paired with every edge."""
+def _n_log_n(rings: list[list[tuple[float, float]]]) -> float:
+    edges = sum(len(ring) - 1 for ring in rings)
+    return edges * math.log2(edges)
+
+
+def test_a_large_zone_validates_in_n_log_n_steps() -> None:
+    """A 20,000-vertex ring: each edge placed on the sweep line by
+    bisection, a few orientations a level."""
+    rings = [_circle(20_000)]
+    answer, steps = _orientations(rings)
+    assert answer
+    assert steps < 8 * _n_log_n(rings)
+
+
+def test_coarse_holes_in_a_detailed_exterior_stay_n_log_n() -> None:
+    """Long hole edges among short exterior ones are only compared with
+    the edges beside them on the sweep line."""
     holes = [
         _ring(
             (x / 10, -0.05),
@@ -360,8 +398,62 @@ def test_coarse_holes_in_a_detailed_exterior_stay_near_linear() -> None:
         for x in range(-5, 5)
     ]
     rings = [_circle(20_000), *holes]
-    assert sum(1 for _ in _candidate_pairs(_edges(rings))) < 10 * 20_000
-    assert polygon_is_valid(rings)
+    answer, steps = _orientations(rings)
+    assert answer
+    assert steps < 8 * _n_log_n(rings)
+
+
+def _slivers(count: int) -> list[list[tuple[float, float]]]:
+    """``count`` tall thin holes side by side, each as tall as the zone."""
+    height, width = 10.0 * count, 4.0 * count + 4
+    exterior = _ring((0, 0), (width, 0), (width, height + 2), (0, height + 2))
+    holes = [
+        _ring(
+            (4 * i + 2, 1),
+            (4 * i + 3, 1),
+            (4 * i + 3, height + 1),
+            (4 * i + 2, height + 1),
+        )
+        for i in range(count)
+    ]
+    return [exterior, *holes]
+
+
+@pytest.mark.parametrize(
+    "ring",
+    [
+        [(0.5, -0.5), (0, -1.5), (0, -2), (1, -1), (0.5, 0), (1.5, 0), (0, -0.5)],
+        [(-2.5, 2), (-2, 2), (-1, 1.5), (-1, 2.5), (0, 2.5)],
+    ],
+)
+def test_edges_side_by_side_once_one_between_ends_are_judged(
+    ring: list[tuple[float, float]],
+) -> None:
+    """Two edges that cross come side by side on the sweep line only when
+    the edge between them ends, no edge starting there: judged then."""
+    assert not polygon_is_valid([_ring(*ring)])
+    assert geo._edges_meet_wrongly(_exact_rings([_ring(*ring)]))
+
+
+def test_a_thousand_long_parallel_edges_take_n_log_n_steps() -> None:
+    """1,000 holes as tall as the zone, side by side: a grid shares every
+    cell among them, taking hundreds of steps per edge and log of edges,
+    more the more there are; the sweep, a few dozen at any size."""
+    rings = _slivers(1000)
+    answer, _steps = steps_taken(
+        lambda: polygon_is_valid(rings), budget=int(80 * _n_log_n(rings))
+    )
+    assert answer
+
+
+@pytest.mark.parametrize("count", [250, 1000, 4000])
+def test_long_parallel_edges_validate_in_n_log_n_steps(count: int) -> None:
+    """Thousands of edges side by side along the whole zone (quadratic for
+    a grid, whose every cell they share) cost the sweep what any edges do."""
+    rings = _slivers(count)
+    answer, steps = _orientations(rings)
+    assert answer
+    assert steps < 8 * _n_log_n(rings)
 
 
 _COORDINATES = st.one_of(
@@ -407,29 +499,24 @@ def test_orientation_is_exact(
 
 
 @given(
-    segments=st.lists(
-        st.one_of(st.tuples(_POINTS, _POINTS), st.tuples(_TINY_POINTS, _POINTS)),
-        min_size=2,
-        max_size=12,
+    rings=st.lists(
+        st.lists(st.one_of(_POINTS, _TINY_POINTS), min_size=3, max_size=8),
+        min_size=1,
+        max_size=3,
     ),
     flat=st.booleans(),
 )
-@settings(max_examples=200)
-def test_every_touching_pair_is_a_candidate(
-    segments: list[tuple[tuple[float, float], tuple[float, float]]], flat: bool
+@settings(max_examples=300)
+def test_the_sweep_finds_a_wrong_meeting_wherever_every_pair_does(
+    rings: list[list[tuple[float, float]]], flat: bool
 ) -> None:
-    """The grid never loses a pair of segments that meet -- including when
-    every segment lies on one vertical line (a zero-width grid)."""
+    """On rings of any and of vanishing scale, and with every edge on one
+    vertical line (no width to shear by), the sweep finds two edges meeting
+    wrongly exactly when judging every pair of edges does."""
     if flat:
-        segments = [((0.0, a[1]), (0.0, b[1])) for a, b in segments]
-    [points] = _exact_rings([[point for segment in segments for point in segment]])
-    exact = list(zip(points[::2], points[1::2], strict=True))
-    edges = [(0, i, a, b) for i, (a, b) in enumerate(exact)]
-    candidates = set(_candidate_pairs(edges))
-    for i in range(len(exact)):
-        for j in range(i + 1, len(exact)):
-            if _touch(*exact[i], *exact[j]):
-                assert (i, j) in candidates
+        rings = [[(0.0, y) for _x, y in ring] for ring in rings]
+    cleaned = _cleaned([[*ring, ring[0]] for ring in rings])
+    assert geo._edges_meet_wrongly(cleaned) is _wrong_by_brute_force(cleaned)
 
 
 def _int_cross(o: tuple[int, int], a: tuple[int, int], b: tuple[int, int]) -> int:
@@ -544,15 +631,14 @@ def test_touch_equals_the_integer_oracle(
     assert _touch(c, d, a, b) is expected
 
 
-def test_a_vanishingly_short_edge_does_not_shrink_the_grid() -> None:
-    """Edges a subnormal long -- most of them, so the median is one -- must
-    not make every other edge span an astronomical number of cells (an
-    overflow, or hours of bucketing)."""
+def test_vanishingly_short_edges_beside_long_ones_validate() -> None:
+    """Edges a subnormal long, most of them, scale with the rest exactly:
+    the zone is valid, in a handful of steps."""
     tiny = [(k * 5e-324, 0.0) for k in range(6)]
     ring = _ring(*tiny, (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
-    assert polygon_is_valid([ring])
-    edges = _edges([ring])
-    assert len(set(_candidate_pairs(edges))) <= len(edges) * (len(edges) - 1) // 2
+    answer, steps = _orientations([ring])
+    assert answer
+    assert steps < 8 * _n_log_n([ring])
 
 
 @given(
@@ -585,8 +671,8 @@ def test_exact_rings_are_even_integers_in_proportion(
 
 
 def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
-    """A lattice of 2,500 holes checks in well under a second each way:
-    holes are compared only with those whose boxes overlap."""
+    """A lattice of 2,500 holes: each edge is compared only with those
+    beside it on the sweep line, in n log n steps, not with all 10,000."""
     side = 50
     holes = [
         _ring(
@@ -598,15 +684,169 @@ def test_many_holes_are_compared_by_sweep_not_all_pairs() -> None:
         for i in range(side)
         for j in range(side)
     ]
-    exterior = _ring((0, 0), (side, 0), (side, side), (0, side))
-    started = time.perf_counter()
-    assert polygon_is_valid([exterior, *holes])
-    assert time.perf_counter() - started < 10
+    rings = [_ring((0, 0), (side, 0), (side, side), (0, side)), *holes]
+    answer, _steps = steps_taken(
+        lambda: polygon_is_valid(rings), budget=int(80 * _n_log_n(rings))
+    )
+    assert answer
 
 
-def test_fine_detail_in_a_coarse_zone_stays_near_linear() -> None:
-    """A dense run of tiny edges inside one coarse cell is split finer,
-    not paired all against all."""
+def _crescent(count: int) -> list[tuple[float, float]]:
+    """A detailed crescent of radius 9 to 10, open on the east."""
+    outer = [
+        (10 * math.cos(math.radians(a)), 10 * math.sin(math.radians(a)))
+        for a in (10 + 340 * k / count for k in range(count + 1))
+    ]
+    inner = [
+        (9 * math.cos(math.radians(a)), 9 * math.sin(math.radians(a)))
+        for a in (350 - 340 * k / count for k in range(count + 1))
+    ]
+    return _ring(*outer, *inner)
+
+
+def test_small_holes_around_a_detailed_hole_are_placed_against_it() -> None:
+    """400 small holes inside a 20,000-edge crescent's box, though outside
+    the crescent, are valid; one more inside the crescent's band is not."""
+    side = 20
+    holes = [
+        _ring(
+            (-6 + 12 * i / side, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side),
+            (-6 + 12 * i / side + 0.01, -6 + 12 * j / side + 0.01),
+            (-6 + 12 * i / side, -6 + 12 * j / side + 0.01),
+        )
+        for i in range(side)
+        for j in range(side)
+    ]
+    exterior = _ring((-20, -20), (20, -20), (20, 20), (-20, 20))
+    assert polygon_is_valid([exterior, _crescent(10_000), *holes])
+    band = _ring((9.4, -0.01), (9.5, -0.01), (9.5, 0.01), (9.4, 0.01))
+    rotated = [(-x, y) for x, y in band]
+    assert not polygon_is_valid([exterior, _crescent(10_000), *holes, rotated])
+
+
+def _comb_hole(teeth: int) -> list[list[tuple[float, float]]]:
+    """A hole with ``teeth`` teeth reaching across a square zone, and a
+    small hole in every gap between two teeth."""
+    width = 4.0 * teeth + 10
+    exterior = _ring((0, 0), (width, 0), (width, 1000), (0, 1000))
+    comb = [(1.0, 1.0), (4.0 * teeth + 3, 1.0), (4.0 * teeth + 3, 2.0)]
+    for k in range(teeth - 1, -1, -1):
+        comb += [(4 * k + 2.0, 2.0), (4 * k + 2.0, 999.0)]
+        comb += [(4 * k + 1.0, 999.0), (4 * k + 1.0, 2.0)]
+    comb += [(1.0, 2.0), (1.0, 1.0)]
+    small = [
+        _ring(
+            (4 * k + 3.0, 500),
+            (4 * k + 3.5, 500),
+            (4 * k + 3.5, 500.5),
+            (4 * k + 3.0, 500.5),
+        )
+        for k in range(teeth - 1)
+    ]
+    return [exterior, comb, *small]
+
+
+def _comb_exterior(teeth: int) -> list[list[tuple[float, float]]]:
+    """A zone shaped as a comb of ``teeth`` teeth, a small hole in each."""
+    exterior = [(0.0, 0.0), (4.0 * teeth - 2, 0.0)]
+    for k in range(teeth - 1, -1, -1):
+        exterior += [(4 * k + 2.0, 1000.0), (4 * k + 0.0, 1000.0)]
+        if k:
+            exterior += [(4 * k + 0.0, 1.0), (4 * k - 2.0, 1.0)]
+    exterior.append((0.0, 0.0))
+    small = [
+        _ring(
+            (4 * k + 0.5, 500),
+            (4 * k + 1.0, 500),
+            (4 * k + 1.0, 500.5),
+            (4 * k + 0.5, 500.5),
+        )
+        for k in range(teeth)
+    ]
+    return [exterior, *small]
+
+
+@pytest.mark.parametrize("shape", [_comb_hole, _comb_exterior])
+def test_a_comb_places_its_holes_in_near_linear_work(
+    shape: Callable[[int], list[list[tuple[float, float]]]],
+) -> None:
+    """Every small hole lies beside every tooth's height, so placing points
+    ring by ring tests each tooth's edges against each hole: work growing
+    as the square of the teeth. Placed by one sweep, each edge is ordered
+    among the edges a line crosses once, by bisection: the exact
+    orientation tests per edge stay flat as the comb grows fourfold."""
+    per_edge = []
+    orientation = geo._orientation
+    for teeth in (250, 1000):
+        rings = shape(teeth)
+        calls = 0
+
+        def counted(a: Any, b: Any, c: Any) -> int:
+            nonlocal calls
+            calls += 1
+            return orientation(a, b, c)
+
+        with patch.object(geo, "_orientation", counted):
+            assert polygon_is_valid(rings)
+        per_edge.append(calls / sum(len(ring) - 1 for ring in rings))
+    assert per_edge[1] < 1.5 * per_edge[0]
+    assert per_edge[1] < 100
+
+
+def test_the_sweep_line_keeps_its_edges_in_order_in_bounded_blocks() -> None:
+    """Edges inserted in any order come out left to right, each insertion
+    naming the edge left of it; no block outgrows twice its size, so an
+    insertion or removal moves a block at most, whatever the line holds."""
+    count = 5 * geo._BLOCK
+    order = random.Random(7).sample(range(count), count)
+    edges = {x: geo._SweepEdge((2 * x, 0), (2 * x, 2), 1, x) for x in range(count)}
+    line = geo._SweepLine()
+    placed: list[int] = []
+    for x in order:
+        left = line.insert(edges[x])
+        below = [p for p in placed if p < x]
+        assert (left.key if left else None) == (max(below) if below else None)
+        placed.append(x)
+    blocks = line._blocks
+    assert all(len(block) <= 2 * geo._BLOCK for block in blocks)
+    assert [edge.key for block in blocks for edge in block] == list(range(count))
+    for x in order:
+        line.remove(edges[x])
+    assert line._blocks == []
+
+
+def test_a_hole_out_of_place_only_along_a_flat_run_cuts_the_interior() -> None:
+    """The hole spans the exterior's notch: only its bottom edge, flat,
+    lies outside the exterior, so no edge the sweep reads is out of place.
+    The run reaches the exterior at both ends, at vertices both rings
+    have, so they cut the interior apart, and the zone is refused."""
+    exterior = [(1, 4), (4, 3), (5, 1), (4, 0), (3, 1), (2, 0), (1, 1), (0, 1)]
+    exterior += [(0, 2), (1, 2), (1, 4)]
+    hole = [(2, 2), (4, 2), (4, 0), (2, 0), (2, 2)]
+    rings = _exact_rings([exterior, hole])
+    assert not geo._holes_misplaced(rings)  # its flat edge is not read
+    assert _interior_disconnected(rings)
+    assert not polygon_is_valid([exterior, hole])
+
+
+def test_holes_overlapping_between_shared_vertices_overlap() -> None:
+    """Each hole's first edge lies outside the other, but the diagonal of
+    the triangle, between the two corners it shares with the square, runs
+    through the square: a hole is placed beside every edge. (Holes
+    sharing two vertices also cut the interior apart, which
+    polygon_is_valid refuses anyway; the overlap test stands alone.)"""
+    exterior = [(-9, -9), (9, -9), (9, 9), (-9, 9), (-9, -9)]
+    square = [(4, 4), (0, 4), (0, 0), (4, 0), (4, 4)]
+    triangle = [(4, 4), (5, -1), (0, 0), (4, 4)]
+    assert geo._holes_misplaced(_exact_rings([exterior, square, triangle]))
+    assert geo._holes_misplaced(_exact_rings([exterior, triangle, square]))
+    assert not geo._holes_misplaced(_exact_rings([exterior, square]))
+    assert not geo._holes_misplaced(_exact_rings([exterior, triangle]))
+
+
+def test_fine_detail_in_a_coarse_zone_stays_n_log_n() -> None:
+    """A dense run of tiny edges among long ones costs what any edges do."""
     coarse, fine = 3000, 2000
     points = [
         (10 * math.cos(math.pi * k / coarse), 10 * math.sin(math.pi * k / coarse))
@@ -619,39 +859,36 @@ def test_fine_detail_in_a_coarse_zone_stays_near_linear() -> None:
     ]
     points += [(0.005, -0.001)]
     ring = [*points, points[0]]
-    assert sum(1 for _ in _candidate_pairs(_edges([ring]))) < 50 * len(ring)
-    assert polygon_is_valid([ring])
+    answer, steps = _orientations([ring])
+    assert answer
+    assert steps < 8 * _n_log_n([ring])
 
 
 _WIDE = st.tuples(st.integers(0, 300), st.integers(0, 300))
 
 
 @given(
-    segments=st.lists(
-        st.one_of(st.tuples(_SMALL, _SMALL), st.tuples(_WIDE, _WIDE)).filter(
-            lambda ab: ab[0] != ab[1]
-        ),
-        min_size=2,
-        max_size=30,
+    rings=st.lists(
+        st.lists(st.one_of(_SMALL, _WIDE), min_size=3, max_size=12),
+        min_size=1,
+        max_size=4,
     ),
-    split=st.sampled_from([2, 3, 8]),
+    shared=st.lists(st.tuples(st.integers(0, 99), st.integers(0, 99)), max_size=4),
 )
-@settings(max_examples=300)
-def test_split_cells_never_lose_a_touching_pair(
-    segments: list[tuple[tuple[int, int], tuple[int, int]]], split: int
+@settings(max_examples=500)
+def test_the_sweep_judges_integer_rings_as_every_pair_does(
+    rings: list[list[tuple[int, int]]], shared: list[tuple[int, int]]
 ) -> None:
-    """With every cell of more than two edges split finer (in halves,
-    thirds or eighths, so sub-cells overhang their parent), still every
-    pair of segments that meet is a candidate."""
-    [points] = _exact_rings([[point for segment in segments for point in segment]])
-    exact = list(zip(points[::2], points[1::2], strict=True))
-    edges = [(0, i, a, b) for i, (a, b) in enumerate(exact)]
-    with patch.object(geo, "_CROWDED", 2), patch.object(geo, "_SUBDIVISION", split):
-        candidates = set(_candidate_pairs(edges))
-    for i in range(len(exact)):
-        for j in range(i + 1, len(exact)):
-            if _touch(*exact[i], *exact[j]):
-                assert (i, j) in candidates
+    """Small and wide integer rings, crowded with crossings, touches,
+    collinear runs and vertices of one ring copied into another: the sweep
+    answers as judging every pair of edges does."""
+    points = [p for ring in rings for p in ring]
+    for target, source in shared:
+        ring = rings[target % len(rings)]
+        ring[target % len(ring)] = points[source % len(points)]
+    floats = [[(float(x), float(y)) for x, y in [*ring, ring[0]]] for ring in rings]
+    cleaned = _cleaned(floats)
+    assert geo._edges_meet_wrongly(cleaned) is _wrong_by_brute_force(cleaned)
 
 
 def _zigzag(edges: int, gap: float) -> list[tuple[float, float]]:
@@ -683,27 +920,16 @@ def _star(spikes: int, inner: float) -> list[tuple[float, float]]:
         pytest.param(_star(400, 2.0**-1000), id="400-spike star, valleys at 2**-1000"),
     ],
 )
-def test_near_degenerate_zones_validate_in_seconds(
+def test_near_degenerate_zones_validate_in_n_log_n_steps(
     ring: list[tuple[float, float]],
 ) -> None:
-    """Long, nearly parallel edges, or edges converging on a point, are
-    not split ever finer at every level of the coordinates' precision
-    (minutes to hours before): a split that leaves them together is
-    box-swept, and splitting any crowded cell has a budget."""
-    started = time.perf_counter()
-    assert polygon_is_valid([ring])
-    assert time.perf_counter() - started < 10
+    """Long, nearly parallel edges, or edges converging on a point, at
+    every level of the coordinates' precision: no more steps than any."""
+    answer, steps = _orientations([ring])
+    assert answer
+    assert steps < 8 * _n_log_n([ring])
 
 
-_GRID_KNOBS = st.fixed_dictionaries(
-    {
-        "_CROWDED": st.sampled_from([2, 3, 64]),
-        "_SUBDIVISION": st.sampled_from([2, 3, 8]),
-        "_MAX_DEPTH": st.sampled_from([1, 2, 12]),
-        # Fractions run out part-way through a split, on purpose.
-        "_BUDGET": st.sampled_from([0, 0.001, 0.01, 0.05, 0.2, 1, 4]),
-    }
-)
 _TINY = st.integers(0, 1074).map(lambda k: 2.0**-k)
 _NEAR_DEGENERATE_RINGS = st.one_of(
     st.builds(_zigzag, st.integers(5, 80), _TINY),
@@ -712,55 +938,23 @@ _NEAR_DEGENERATE_RINGS = st.one_of(
 )
 
 
-def _grid(knobs: dict[str, float]) -> contextlib.ExitStack:
-    stack = contextlib.ExitStack()
-    for name, value in knobs.items():
-        stack.enter_context(patch.object(geo, name, value))
-    return stack
-
-
-def _touching_pairs_by_brute_force(
-    edges: list[tuple[Any, ...]],
-) -> set[tuple[int, int]]:
-    return {
-        (i, j)
-        for i, j in itertools.combinations(range(len(edges)), 2)
-        if _touch(*edges[i][2:], *edges[j][2:])
-    }
-
-
 @given(
     ring=_NEAR_DEGENERATE_RINGS,
     dent=st.none() | st.tuples(st.integers(0, 10**6), st.integers(0, 10**6)),
-    knobs=_GRID_KNOBS,
 )
 @settings(max_examples=300, deadline=None)
 def test_the_answer_equals_checking_every_pair(
-    ring: list[tuple[float, float]],
-    dent: tuple[int, int] | None,
-    knobs: dict[str, float],
+    ring: list[tuple[float, float]], dent: tuple[int, int] | None
 ) -> None:
     """On zigzags, stars and polygons scaled down to the last float bit,
-    one vertex optionally moved onto another (a touch), the check answers
-    exactly as checking every pair of edges does -- whether cells are
-    split, box-swept, cut off by depth or out of budget part-way -- and
-    the candidates are exactly the pairs of edges that meet, once each."""
+    one vertex optionally moved onto another (a touch), the sweep answers
+    exactly as judging every pair of edges does."""
     if dent is not None:
         body = ring[:-1]
         body[dent[0] % len(body)] = body[dent[1] % len(body)]
         ring = _ring(*body)
-    edges = _edges([ring])
-    with _grid(knobs):
-        candidates = list(_candidate_pairs(edges))
-        answer = polygon_is_valid([ring])
-    assert len(set(candidates)) == len(candidates)
-    assert set(candidates) == _touching_pairs_by_brute_force(edges)
-    with patch.object(
-        geo,
-        "_candidate_pairs",
-        lambda edges: itertools.combinations(range(len(edges)), 2),
-    ):
-        assert answer is polygon_is_valid([ring])
+    cleaned = _cleaned([ring])
+    assert geo._edges_meet_wrongly(cleaned) is _wrong_by_brute_force(cleaned)
 
 
 @given(
@@ -768,30 +962,21 @@ def test_the_answer_equals_checking_every_pair(
         st.tuples(st.integers(-3, 3), st.integers(-3, 3)), min_size=2, max_size=40
     ),
     tiny=_TINY,
-    knobs=_GRID_KNOBS,
 )
 @settings(max_examples=300, deadline=None)
-def test_nearly_parallel_long_edges_yield_exactly_the_meeting_pairs(
-    offsets: list[tuple[int, int]], tiny: float, knobs: dict[str, float]
+def test_nearly_parallel_long_edges_are_judged_as_every_pair_is(
+    offsets: list[tuple[int, int]], tiny: float
 ) -> None:
-    """A bundle of long edges a few ``tiny`` apart at each end, crossing,
-    touching or overlapping where their offsets cross or tie: the
-    candidates are exactly the meeting pairs a brute-force check finds,
-    once each."""
+    """A ring of long edges a few ``tiny`` apart at each end, crossing,
+    touching or overlapping where their offsets cross or tie: the sweep
+    answers as judging every pair of edges does."""
     points = [
         point
         for left, right in offsets
         for point in ((0.0, left * tiny), (1.0, 1.0 + right * tiny))
     ]
-    [exact] = _exact_rings([points])
-    edges = [
-        (0, i, a, b)
-        for i, (a, b) in enumerate(zip(exact[::2], exact[1::2], strict=True))
-    ]
-    with _grid(knobs):
-        candidates = list(_candidate_pairs(edges))
-    assert len(set(candidates)) == len(candidates)
-    assert set(candidates) == _touching_pairs_by_brute_force(edges)
+    cleaned = _cleaned([[*points, points[0]]])
+    assert geo._edges_meet_wrongly(cleaned) is _wrong_by_brute_force(cleaned)
 
 
 def _bundle(edges: int, gap: float) -> list[tuple[float, float]]:
@@ -801,23 +986,17 @@ def _bundle(edges: int, gap: float) -> list[tuple[float, float]]:
     return _ring(*teeth, (2.0, top), (2.0, -1.0), (-1.0, -1.0), (-1.0, 0.0))
 
 
-@pytest.mark.parametrize("budget", [4, 0.01])
-def test_a_bundle_yields_each_meeting_pair_once(budget: float) -> None:
-    """Hundreds of long edges 1e-12 apart share every cell they cross: each
-    pair that meets (here only neighbours) is yielded once and nothing
-    else, even when splitting runs out of budget part-way and the cell is
-    finished by a sweep."""
+def test_a_bundle_validates_in_n_log_n_steps() -> None:
+    """Hundreds of long edges 1e-12 apart, every one beside the next."""
     ring = _bundle(600, 1e-12)
-    edges = _edges([ring])
-    with patch.object(geo, "_BUDGET", budget):
-        candidates = list(_candidate_pairs(edges))
-    assert len(candidates) == len(edges)
-    assert set(candidates) == _touching_pairs_by_brute_force(edges)
+    answer, steps = _orientations([ring])
+    assert answer
+    assert steps < 8 * _n_log_n([ring])
 
 
 def test_a_bundle_validates_in_linear_memory() -> None:
-    """No set of pairs is kept: a thousand edges that all overlap one
-    another's boxes (half a million box pairs) peak at a few megabytes."""
+    """No set of pairs is kept: a thousand edges whose boxes all overlap
+    (half a million pairs) peak at a few megabytes."""
     ring = _bundle(1000, 1e-12)
     tracemalloc.start()
     try:
@@ -828,35 +1007,148 @@ def test_a_bundle_validates_in_linear_memory() -> None:
     assert peak < 8_000_000
 
 
-def _position_by_brute_force(p: tuple[int, int], ring: list[tuple[int, int]]) -> int:
+def _inside_by_brute_force(p: tuple[int, int], ring: list[tuple[int, int]]) -> bool:
+    """Whether a point off the ring is inside it: a ray to +x crosses it an
+    odd number of times (an edge counted from its lower end up)."""
     inside = False
     for a, b in itertools.pairwise(ring):
-        if (
-            _orientation(a, b, p) == 0
-            and min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
-            and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
-        ):
-            return 0
         if (a[1] > p[1]) != (b[1] > p[1]) and (_orientation(a, b, p) > 0) == (
             b[1] > a[1]
         ):
             inside = not inside
-    return 1 if inside else -1
+    return inside
+
+
+def _valid_by_brute_force(rings: list[list[tuple[int, int]]]) -> bool:
+    """An oracle on integer rings, every pair of edges and every point
+    against every ring: each ring simple; two rings meeting only at
+    vertices both have; the middle of every hole edge inside the exterior
+    and outside every other hole; the interior connected."""
+    doubled = [
+        [
+            (2 * x, 2 * y)
+            for i, (x, y) in enumerate(ring)
+            if i == 0 or (x, y) != ring[i - 1]
+        ]
+        for ring in rings
+    ]
+    if not all(_simple_by_brute_force(ring) for ring in doubled):
+        return False
+    for r, ring in enumerate(doubled):
+        for other in doubled[r + 1 :]:
+            for a, b in itertools.pairwise(ring):
+                for c, d in itertools.pairwise(other):
+                    if _int_meet(a, b, c, d) and not (
+                        {a, b} & {c, d} and _orientation_differs(a, b, c, d)
+                    ):
+                        return False
+    # No ring touches another's edge between its ends: every middle is off
+    # every other ring.
+    for h, hole in enumerate(doubled[1:], start=1):
+        for a, b in itertools.pairwise(hole):
+            middle = ((a[0] + b[0]) // 2, (a[1] + b[1]) // 2)
+            if not _inside_by_brute_force(middle, doubled[0]):
+                return False
+            if any(
+                _inside_by_brute_force(middle, other)
+                for o, other in enumerate(doubled[1:], start=1)
+                if o != h
+            ):
+                return False
+    return not _interior_disconnected(doubled)
+
+
+def _orientation_differs(
+    a: tuple[int, int], b: tuple[int, int], c: tuple[int, int], d: tuple[int, int]
+) -> bool:
+    """Whether two edges sharing an end meet only there: not along a line."""
+    shared = ({a, b} & {c, d}).pop()
+    u = b if a == shared else a
+    v = d if c == shared else c
+    if _orientation(shared, u, v):
+        return True
+    return (u[0] - shared[0]) * (v[0] - shared[0]) + (u[1] - shared[1]) * (
+        v[1] - shared[1]
+    ) < 0
+
+
+_EXTERIORS = [
+    [(0, 0), (6, 0), (6, 6), (0, 6), (0, 0)],
+    [(0, 0), (6, 0), (0, 6), (0, 0)],
+    [(0, 0), (6, 0), (6, 3), (3, 3), (3, 6), (0, 6), (0, 0)],
+    [(0, 0), (6, 0), (6, 6), (4, 6), (4, 2), (2, 2), (2, 6), (0, 6), (0, 0)],
+    # A notch up from the bottom, to (3, 1): a hole over it spans it flat.
+    [
+        *((1, 4), (4, 3), (5, 1), (4, 0), (3, 1), (2, 0)),
+        *((1, 1), (0, 1), (0, 2), (1, 2), (1, 4)),
+    ],
+]
+_GRID = st.tuples(st.integers(0, 6), st.integers(0, 6))
+
+
+def _box_hole(
+    x: int, y: int, width: int, height: int, cut: int
+) -> list[tuple[int, int]]:
+    """A box, or with corner ``cut`` (of 4) cut off, the triangle left."""
+    corners = [(x, y), (x + width, y), (x + width, y + height), (x, y + height)]
+    kept = corners[:cut] + corners[cut + 1 :]
+    return [*kept, kept[0]]
+
+
+_HOLES = st.one_of(
+    st.lists(_GRID, min_size=3, max_size=4).map(lambda ring: [*ring, ring[0]]),
+    st.builds(
+        _box_hole,
+        st.integers(-1, 6),
+        st.integers(-1, 6),
+        st.integers(1, 3),
+        st.integers(1, 3),
+        st.integers(0, 4),
+    ),
+)
 
 
 @given(
-    ring=st.lists(_SMALL, min_size=3, max_size=8),
-    points=st.lists(_SMALL, max_size=12),
+    exterior=st.sampled_from(_EXTERIORS),
+    reverse=st.booleans(),
+    holes=st.lists(_HOLES, min_size=1, max_size=4),
+    flips=st.lists(st.booleans(), min_size=4, max_size=4),
 )
-@settings(max_examples=300)
-def test_one_pass_places_points_as_one_at_a_time(
-    ring: list[tuple[int, int]], points: list[tuple[int, int]]
+@example(  # a hole out of place only along its horizontal bottom edge
+    exterior=_EXTERIORS[4],
+    reverse=False,
+    holes=[_box_hole(2, 0, 2, 2, 4)],
+    flips=[True, False, False, False],
+)
+@example(  # a hole inside another, both inside the exterior
+    exterior=_EXTERIORS[0],
+    reverse=False,
+    holes=[_box_hole(1, 1, 3, 3, 4), _box_hole(2, 2, 1, 1, 4)],
+    flips=[False, True, False, False],
+)
+@example(  # holes meeting at a vertex, one also at the exterior's corner
+    exterior=_EXTERIORS[0],
+    reverse=True,
+    holes=[_box_hole(0, 0, 2, 2, 0), _box_hole(2, 2, 2, 2, 4)],
+    flips=[False, False, False, False],
+)
+@settings(max_examples=3000)
+def test_holes_are_placed_as_point_by_point_casts_place_them(
+    exterior: list[tuple[int, int]],
+    reverse: bool,
+    holes: list[list[tuple[int, int]]],
+    flips: list[bool],
 ) -> None:
-    """The batched ray cast places every point as a per-point cast does."""
-    closed = [*ring, ring[0]]
-    assert _positions(points, closed) == [
-        _position_by_brute_force(point, closed) for point in points
+    """On small integer zones crowded with holes touching, nested, outside
+    and overlapping, in either winding, the check equals an oracle that
+    casts a ray from the middle of every hole edge against every ring."""
+    rings = [exterior[::-1] if reverse else exterior]
+    rings += [
+        hole[::-1] if flip else hole for hole, flip in zip(holes, flips, strict=False)
     ]
+    expected = _valid_by_brute_force(rings)
+    floats = [[(float(x), float(y)) for x, y in ring] for ring in rings]
+    assert polygon_is_valid(floats) is expected
 
 
 # -- Circle and polygon overlap (GTFS-Flex zones) ------------------------------
@@ -1237,6 +1529,59 @@ def test_a_boundary_point_overlaps_at_radius_zero(
 
 
 @given(
+    south=st.integers(-60 * 1024, 60 * 1024),
+    west=st.integers(-170 * 1024, 170 * 1024),
+    rise=st.integers(-4000, 4000).filter(bool),
+    run=st.integers(-4000, 4000).filter(bool),
+    eighths=st.integers(1, 7),
+    side=st.sampled_from([1, -1]),
+    radius=st.sampled_from([5e-324, 1e-13, 1e-11, 1e-10, 1e-6]),
+)
+@example(
+    south=int(45.9912109375 * 1024),
+    west=int(-130.4033203125 * 1024),
+    rise=int((44.021484375 - 45.9912109375) * 1024),
+    run=int((-132.8720703125 + 130.4033203125) * 1024),
+    eighths=3,
+    side=1,
+    radius=1e-11,
+)
+@settings(max_examples=500)
+def test_a_tiny_circle_centred_on_a_diagonal_edge_overlaps(  # noqa: PLR0917
+    south: int, west: int, rise: int, run: int, eighths: int, side: int, radius: float
+) -> None:
+    """Centred exactly on an edge, a circle reaches it at any radius, on
+    either side of the polygon: a float distance off by a rounding residue
+    of about 1e-11 m once missed a smaller circle."""
+    lat_a, lon_a = south / 1024, west / 1024
+    dlat, dlon = rise / 1024, run / 1024
+    centre = (lat_a + dlat * eighths / 8, lon_a + dlon * eighths / 8)
+    third = (lat_a + dlat / 2 - side * dlon, lon_a + dlon / 2 + side * dlat)
+    triangle = FlexPolygon(
+        exterior=((lat_a, lon_a), (lat_a + dlat, lon_a + dlon), third, (lat_a, lon_a)),
+        holes=(),
+    )
+    assert polygon_overlaps_circle(triangle, Circle(*centre, radius))
+
+
+@pytest.mark.parametrize("ulps", [1, 3, 1000])
+def test_a_tiny_circle_beside_an_edge_reaches_it_only_as_far_as_its_radius(
+    ulps: int,
+) -> None:
+    """Near the boundary the answer is the exact distance's: a circle a
+    few ulps of latitude north of an edge (some 1e-11 m) reaches it at a
+    radius of that gap, and not at the double just below it."""
+    lat = 1.0 + ulps * math.ulp(1.0)
+    gap = (Fraction(lat) - 1) * Fraction(_M_PER_DEG_LAT)
+    polygon = _box(0.0, 0.0, 1.0, 1.0)
+    above = float(gap) if Fraction(float(gap)) >= gap else math.nextafter(float(gap), 1)
+    below = math.nextafter(above, 0)
+    assert Fraction(below) < gap <= Fraction(above)
+    assert not polygon_overlaps_circle(polygon, Circle(lat, 0.5, below))
+    assert polygon_overlaps_circle(polygon, Circle(lat, 0.5, above))
+
+
+@given(
     origin=st.tuples(_LATS, _LONS),
     count=st.integers(3, 9),
     radius=st.floats(50, 2000),
@@ -1270,6 +1615,24 @@ def test_radius_zero_on_a_convex_polygon_is_the_half_plane_test(
     assert polygon_overlaps_circle(polygon, _at(lat0, lon0, x, y, 0)) is all(
         cross > 0 for cross in crosses
     )
+
+
+@pytest.mark.parametrize(
+    "polygon",
+    [
+        # A repeated vertex at the centre: an edge of no length, no error.
+        FlexPolygon(((0.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)), ()),
+        FlexPolygon(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)), ()),
+        FlexPolygon(
+            ((-50.0, 120.0), (-49.0, 120.0), (-50.0, 121.0), (-50.0, 120.0)), ()
+        ),
+    ],
+)
+def test_an_infinite_radius_overlaps_every_polygon(polygon: FlexPolygon) -> None:
+    """A circle of infinite radius holds the whole globe, so it overlaps
+    every polygon -- answered, not an OverflowError from measuring an edge
+    against an infinite reach."""
+    assert polygon_overlaps_circle(polygon, Circle(0.0, 0.0, math.inf))
 
 
 @given(
@@ -1500,6 +1863,175 @@ def test_in_circle_is_the_great_circle_distance_within_the_radius(
     lat, lon = _destination(zone_lat, zone_lon, bearing, radius * reach)
     expected = great_circle_m(zone_lat, zone_lon, lat, lon) <= radius
     assert in_circle(zone, lat, lon) is expected
+
+
+def _past_a_pole(latitude: float, longitude: float, form: int) -> tuple[float, float]:
+    """Write a point as given, or as one past a pole (over it, round again)."""
+    over = longitude + 180.0
+    return [
+        (latitude, longitude),
+        (180.0 - latitude, over),
+        (-180.0 - latitude, over),
+        (latitude + 360.0, longitude),
+        (latitude - 720.0, longitude + 360.0),
+    ][form]
+
+
+@given(
+    zone_lat=st.floats(-90, 90),
+    zone_lon=st.floats(-180, 180),
+    radius=st.sampled_from([1.0, 500.0, 50_000.0, 3_000_000.0]).flatmap(
+        lambda scale: st.floats(0, scale)
+    )
+    | st.just(math.inf),
+    bearing=st.floats(0, 2 * math.pi),
+    reach=st.floats(0, 1.5),
+    zone_form=st.integers(0, 4),
+    point_form=st.integers(0, 4),
+)
+@example(
+    zone_lat=89.9999,
+    zone_lon=180.0,
+    radius=0.0,
+    bearing=0.0,
+    reach=0.0,
+    zone_form=1,
+    point_form=0,
+)
+@settings(max_examples=1000)
+def test_in_circle_and_great_circle_m_agree_past_a_pole(  # noqa: PLR0917
+    zone_lat: float,
+    zone_lon: float,
+    radius: float,
+    bearing: float,
+    reach: float,
+    zone_form: int,
+    point_form: int,
+) -> None:
+    """A centre or a point past a pole is no place: great_circle_m gives
+    it no distance and in_circle holds nothing there, however large the
+    circle (once, a centre just past 90 was measured by one and refused by
+    the other). Any other point is held exactly when its distance is
+    within the radius, and the grid and the boxes find it."""
+    lat, lon = _destination(zone_lat, zone_lon, bearing, min(radius, 2e7) * reach)
+    centre = _past_a_pole(zone_lat, zone_lon, zone_form)
+    point = _past_a_pole(lat, lon, point_form)
+    zone = Circle(*centre, radius)
+    held = in_circle(zone, *point)
+    distance = great_circle_m(*centre, *point)
+    assert held is (distance <= radius)
+    if _place(*centre) is None or _place(*point) is None:
+        assert math.isnan(distance)
+        assert not held
+        if _place(*centre) is None:
+            assert zone.bounding_boxes() == []
+            assert PointGrid([point]).candidates(zone) == []
+        return
+    if held:
+        candidates = PointGrid([point]).candidates(zone)
+        assert candidates is None or candidates == [0]
+        place = _place(*point)
+        assert place is not None
+        assert any(
+            box.minimum_latitude <= place[0] <= box.maximum_latitude
+            and box.minimum_longitude <= place[1] <= box.maximum_longitude
+            for box in zone.bounding_boxes()
+            if box.minimum_latitude is not None
+            and box.maximum_latitude is not None
+            and box.minimum_longitude is not None
+            and box.maximum_longitude is not None
+        )
+
+
+@pytest.mark.parametrize("pole", [90.0, -90.0])
+@pytest.mark.parametrize(
+    ("lon1", "lon2"), [(0.0, 100.0), (-180.0, 77.0), (12.5, 1e300), (180.0, -0.0)]
+)
+def test_a_pole_is_one_place_at_every_longitude(
+    pole: float, lon1: float, lon2: float
+) -> None:
+    """The same pole at two longitudes is no distance apart, and a
+    zero-radius circle there holds it; from a pole, a point's distance
+    doesn't depend on either longitude."""
+    assert great_circle_m(pole, lon1, pole, lon2) == 0.0
+    assert in_circle(Circle(pole, lon1, 0.0), pole, lon2)
+    assert PointGrid([(pole, lon2)]).candidates(Circle(pole, lon1, 0.0)) in (
+        None,
+        [0],
+    )
+    assert great_circle_m(pole, lon1, 45.0, 30.0) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(45.0, 30.0, pole, lon1) == great_circle_m(
+        pole, lon2, 45.0, 30.0
+    )
+    assert great_circle_m(pole, lon1, -pole, lon2) == great_circle_m(
+        pole, 0.0, -pole, 0.0
+    )
+
+
+_PAST_A_POLE = [
+    math.nextafter(90.0, 91.0),
+    math.nextafter(-90.0, -91.0),
+    90.000001,
+    -100.0,
+    180.0,
+    450.0,
+    9e306,
+    1e308,
+    -1.7e308,
+    math.inf,
+    -math.inf,
+    math.nan,
+]
+
+
+@pytest.mark.parametrize("latitude", _PAST_A_POLE)
+def test_a_latitude_past_a_pole_is_no_place(latitude: float) -> None:
+    """Past a pole (or not finite), a latitude is no place, however large:
+    no distance, in no zone, the centre of none, in no cell of the grid
+    (no overflow) and searched from by nothing."""
+    assert _place(latitude, 7.0) is None
+    assert math.isnan(great_circle_m(latitude, 7.0, 0.0, 0.0))
+    assert math.isnan(great_circle_m(0.0, 0.0, latitude, 7.0))
+    assert not in_circle(Circle(0.0, 0.0, math.inf), latitude, 7.0)
+    assert not in_circle(Circle(latitude, 7.0, math.inf), 0.0, 0.0)
+    assert not in_circle(Circle(latitude, 7.0, math.inf), latitude, 7.0)
+    zone = Circle(latitude, 7.0, 1e7)
+    assert zone.bounding_boxes() == []
+    whole = BoundingBox(
+        minimum_latitude=-90.0,
+        maximum_latitude=90.0,
+        minimum_longitude=-180.0,
+        maximum_longitude=180.0,
+    )
+    assert distance_to_box_m(zone, whole) is None
+    assert not polygon_overlaps_circle(_box(-1.0, -1.0, 1.0, 1.0), zone)
+    grid = PointGrid([(latitude, 7.0), (0.0, 0.0)])
+    assert grid.candidates(zone) == []
+    assert grid.candidates(Circle(89.0, 7.0, 10.0)) in ([], None)
+    flat = [p for batch, _bound in grid.widening(0.0, 0.0) for p in batch]
+    assert flat == [1]
+    assert list(grid.widening(latitude, 7.0)) == []
+
+
+@pytest.mark.parametrize(
+    ("given", "place"),
+    [
+        ((90.0, 200.0), (90.0, -160.0)),
+        ((-90.0, -180.0), (-90.0, -180.0)),
+        ((10.0, 540.0), (10.0, -180.0)),
+        ((-45.0, 30.0), (-45.0, 30.0)),
+        ((100.0, 10.0), None),
+        ((-90.5, 0.0), None),
+        ((0.0, math.inf), None),
+        ((0.0, math.nan), None),
+    ],
+)
+def test_a_point_s_place(
+    given: tuple[float, float], place: tuple[float, float] | None
+) -> None:
+    assert _place(*given) == place
 
 
 @pytest.mark.parametrize(
@@ -1757,3 +2289,29 @@ def test_180_and_minus_180_are_one_meridian(latitude: float) -> None:
         )
         assert distance_to_box_m(zone, west) == 0.0
         assert distance_to_box_m(zone, east) == 0.0
+
+
+@given(
+    lat1=st.floats(-90, 90),
+    lat2=st.floats(-90, 90),
+    longitude=st.floats(-540, 540),
+)
+@example(lat1=-0.8216843234506257, lat2=-9.091608338027143, longitude=-88.1751507338082)
+@example(lat1=8.783777049867538, lat2=36.547337171813666, longitude=-117.71733543154167)
+@settings(max_examples=500)
+def test_180_and_minus_180_measure_alike_from_any_point(
+    lat1: float, lat2: float, longitude: float
+) -> None:
+    """One meridian, one distance, to the last bit: the difference past
+    180 is turned exactly, not rounded twice (once by the subtraction,
+    again by the turn)."""
+    for lat_a, lon_a, lat_b, lon_b in (
+        (lat1, 180.0, lat2, longitude),
+        (lat2, longitude, lat1, 180.0),
+    ):
+        flipped = (
+            (lat_a, -180.0, lat_b, lon_b)
+            if lon_a == 180.0
+            else (lat_a, lon_a, lat_b, -180.0)
+        )
+        assert great_circle_m(lat_a, lon_a, lat_b, lon_b) == great_circle_m(*flipped)

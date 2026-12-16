@@ -260,7 +260,9 @@ class StaticBuildPhase(StrEnum):
 class Stop:
     """A transit stop from the static GTFS index.
 
-    ``description``/``url``/``zone_id`` are the verbatim ``stop_desc``/
+    ``latitude``/``longitude`` are its ``stop_lat``/``stop_lon``; a stop
+    stating only one of them has no position (both None), as one stating
+    neither. ``description``/``url``/``zone_id`` are the verbatim ``stop_desc``/
     ``stop_url``/``zone_id`` cells (empty -> None). ``wheelchair_boarding``
     and ``timezone`` are the values GTFS resolves for the stop, not its raw
     cells: a stop under a parent station takes the parent's
@@ -540,7 +542,7 @@ class StopArrival:
     handful of copied columns, so platform codes, coordinates, route
     colours and the rest are reachable without a second lookup; use
     ``route.display_name``/``stop.name`` for the human-readable strings.
-    ``stop_id``/``route_id`` stay as the raw ids a feed referenced, which
+    ``stop_id``/``route_id`` stay the ids a feed referenced (read trimmed), which
     is what RT rows and filters key on, and a ``route_id`` naming a route
     absent from routes.txt leaves ``route`` None rather than inventing
     one. ``direction_id`` stays a raw int (0/1 with feed-defined meaning),
@@ -709,7 +711,7 @@ class UpcomingTrip:
     schedule, so a realtime-only trip is neither. A
     past-midnight departure (>24:00:00) is flagged relative to the
     service day it belongs to, not the clock day it happens on, and
-    frequency-materialized repetitions count as ordinary trips (the day's
+    frequencies.txt repetitions count as ordinary trips (the day's
     first repetition is the first departure).
 
     ``vehicle_id``/``vehicle`` identify the vehicle running this trip, as
@@ -818,37 +820,48 @@ class VehiclePosition:
     ``latitude``/``longitude`` are None for a vehicle that reports no
     position -- it may say only which trip it runs and where along it, as
     a docked :class:`GbfsVehicle` may -- or one with a coordinate that
-    isn't finite, which is no place (both None, as GBFS drops such a
-    coordinate). A zone filter never includes a vehicle without a
-    position. ``bearing``, ``speed`` and ``odometer`` are each None when
-    unset or not finite, and kept otherwise, with a position or without:
-    the spec doesn't tie them to the fix.
+    isn't finite or a latitude past a pole, which is no place (both None,
+    as GBFS drops such a position). A zone filter never includes a
+    vehicle without a position. ``bearing``, ``speed`` and ``odometer``
+    are each None when unset or not finite, and kept otherwise, with a
+    position or without: the spec doesn't tie them to the fix.
 
     ``stop_id``/``current_stop_sequence`` identify the vehicle's current
-    stop as the producer sent them (raw, unresolved). ``current_status``
+    stop as the producer sent them (read trimmed, unresolved). ``current_status``
     describes the vehicle's relationship to the stop
     ``current_stop_sequence`` names: it is "Ignored if
     current_stop_sequence is missing" (None), and with one an unset status
     is IN_TRANSIT_TO, which "is assumed".
     ``timestamp`` is when the position was measured, or, for a vehicle
     that does not say, when the message was built (the spec has consumers
-    "use the message timestamp"); None only when neither says.
+    "use the message timestamp"); None when neither says, and when the
+    vehicle's own can't be read (listed in ``unreadable_fields``).
     ``congestion_level`` is None when unset (its protobuf default,
     UNKNOWN_CONGESTION_LEVEL, carries no information to synthesize);
-    ``license_plate`` is the vehicle descriptor's verbatim plate.
+    ``license_plate`` is the vehicle descriptor's plate.
 
     ``route``/``stop`` are the whole static records, matching
-    :class:`StopArrival`; ``route_id``/``stop_id`` stay as the raw ids the
-    producer sent, which may name something the static dataset does not
-    have (leaving the record None).
+    :class:`StopArrival`; ``route_id``/``stop_id`` are the ids the
+    producer sent (read trimmed, as a static cell is), which may name
+    something the static dataset does not have (leaving the record None).
 
     ``trip_start_date``/``trip_start_time`` are the parsed
     ``TripDescriptor.start_date``/``start_time`` (a GTFS time: since the
     start of the service day, as GTFS-Flex windows are) -- the pair that pins
     WHICH instance of a trip this vehicle is running. Without them a
     frequency-based trip's concurrent repetitions cannot be told apart.
-    Both degrade to None on absent or malformed values, like every other
-    RT descriptor here.
+    Both are None when absent or blank, and when stated but unreadable.
+
+    ``unreadable_fields`` names the fields the vehicle states but that
+    can't be read, spelled as the spec's fields of the VehiclePosition
+    message, in this record's order: ``position.latitude`` and
+    ``position.longitude`` (a position that is no place: both listed,
+    both None), ``position.bearing`` and ``position.speed`` (not finite),
+    ``trip.start_date`` and ``trip.start_time`` (they don't parse, or a
+    time past what a duration holds: the vehicle then rides no run),
+    ``position.odometer`` (not finite), and ``timestamp`` (no datetime
+    holds it: None, where the message's stands in only for a vehicle that
+    sends none). None there means unknown, not absent.
     """
 
     vehicle_id: str | None
@@ -874,6 +887,7 @@ class VehiclePosition:
     stop: Stop | None
     current_stop_sequence: int | None
     license_plate: str | None
+    unreadable_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1111,6 +1125,12 @@ class GbfsStation:
     ``vehicle_types_available`` maps vehicle type id -> count; {} when the
     station publishes an empty breakdown (zero of every type), None when it
     is absent or has no usable entries.
+
+    ``latitude``/``longitude`` are None when the station states no usable
+    position: a coordinate that isn't a finite number, a latitude past a
+    pole, or only half a position. ``unreadable_fields`` then names each
+    of ``lat``/``lon`` the station states (not blank), so None alone means
+    the document left it out.
     """
 
     id: str
@@ -1134,6 +1154,7 @@ class GbfsStation:
     region_id: str | None
     vehicle_types_available: Mapping[str, int] | None
     rental_uris: Mapping[str, str] | None
+    unreadable_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze mapping fields given as plain dicts."""
@@ -1158,7 +1179,9 @@ class GbfsVehicle:
     GBFS reads as "available indefinitely". A value stated but unreadable
     (no offset, so no instant; not a Datetime string at all) is None too,
     and is then named in ``unreadable_fields``, so None alone keeps its
-    spec meaning.
+    spec meaning. So are ``lat``/``lon`` when stated (not blank) but
+    making no usable position, as on :class:`GbfsStation`: a docked
+    vehicle like that is kept, and a zone places it at its station.
     """
 
     id: str
@@ -1255,9 +1278,10 @@ class FlexLocation:
 
     A locations.geojson Feature: ``id`` is the one ``stop_times.location_id``
     names, ``name``/``description`` its ``stop_name``/``stop_desc``
-    properties, and ``polygons`` its Polygon (one) or MultiPolygon (each
-    part). A Feature without an id or with any malformed ring is not kept:
-    a zone with only some of its parts would be smaller than the producer's.
+    properties -- each trimmed and None when blank, as a CSV cell is -- and
+    ``polygons`` its Polygon (one) or MultiPolygon (each part). A Feature
+    without an id or with any malformed ring is not kept: a zone with only
+    some of its parts would be smaller than the producer's.
     """
 
     id: str
@@ -1313,6 +1337,27 @@ class BookingRule:
 
 
 @dataclass(frozen=True)
+class Frequency:
+    """One frequencies.txt row: when a frequency-based trip repeats.
+
+    Only a row that makes a start is one: a row whose ``end_time`` is not
+    after its ``start_time`` repeats the trip at no time, and is left out.
+    Field names are the spec's. The trip repeats at ``start_time``, then
+    every ``headway_secs`` seconds, while before ``end_time`` (both GTFS
+    times: time since the start of the service day; None past what a
+    duration holds, garbage). ``exact_times`` is
+    True for 1 (a fixed schedule), False for 0 or empty (service that
+    "does not follow a fixed schedule"), and None where the cell is
+    unparseable.
+    """
+
+    start_time: timedelta | None
+    end_time: timedelta | None
+    headway_secs: int
+    exact_times: bool | None
+
+
+@dataclass(frozen=True)
 class OnDemandService:
     """One GTFS-Flex call: on-demand pickup or drop-off at a place, in a window.
 
@@ -1326,6 +1371,22 @@ class OnDemandService:
     service day starts, on a frequencies.txt trip with no timed call (see
     ``exact_times``), or past what a duration holds (garbage) -- unknown,
     never "no limit".
+
+    A frequency-based trip's call is one entry, however often the trip
+    repeats: ``trip_id`` is the trip's own, the windows are the ones the
+    feed states for it, ``frequencies`` are its frequencies.txt rows in file
+    order (those making a start: see :class:`Frequency`), and
+    ``template_departure`` is the time its repetitions start from -- the
+    departure of its first timed call that is not a GTFS-Flex window (None,
+    like a window, past what a duration holds). The trip repeats at each
+    start a row makes (a start two rows make is made once, by the row listed
+    first), and its repetition starting at ``S`` is this call moved by ``S -
+    template_departure``: trip id ``{trip_id}#{S in seconds}``, each window
+    moved (None if that falls before the service day starts), and
+    ``exact_times`` that of the row making ``S``. A dated window of a
+    repetition (:class:`OnDemandWindow`) carries that repetition as its
+    ``service``. On every other call ``frequencies`` is empty and
+    ``template_departure`` None.
 
     ``pickup_type``/``drop_off_type`` say whether, and how, a rider may be
     picked up or dropped off there ("travel is possible from one stop or
@@ -1349,7 +1410,8 @@ class OnDemandService:
     exact_times is unparseable, and on a frequencies.txt trip with no timed
     call to repeat from (Flex calls alone, or windows around untimed stops:
     it is kept as one trip, and its windows are None, the template's being
-    no run's).
+    no run's). On a frequency-based trip's entry it is what every row's
+    ``exact_times`` is, where they agree, else None.
     """
 
     trip_id: str
@@ -1375,6 +1437,8 @@ class OnDemandService:
     drop_off_booking_rule: BookingRule | None
     wheelchair_accessible: WheelchairAccess | None
     exact_times: bool | None
+    frequencies: tuple[Frequency, ...] = ()
+    template_departure: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -1435,10 +1499,12 @@ class OnDemandWindow:
     ``start_pickup_drop_off_window``/``end_pickup_drop_off_window`` placed
     on the GTFS service date (UTC instants), approximate where
     ``service.exact_times`` is False and of unknown exactness where it is
-    None. ``pickup_booking``/``drop_off_booking`` place the call's booking
-    rules on this window (see :class:`BookingWindow`); None where the call
-    names no rule, names one the dataset lacks (``service`` keeps the id),
-    or names one whose window cannot be placed.
+    None. A frequency-based trip's window is one repetition's, and
+    ``service`` is that repetition (see :class:`OnDemandService`).
+    ``pickup_booking``/``drop_off_booking`` place the call's booking rules
+    on this window (see :class:`BookingWindow`); None where the call names
+    no rule, names one the dataset lacks (``service`` keeps the id), or
+    names one whose window cannot be placed.
     """
 
     service: OnDemandService

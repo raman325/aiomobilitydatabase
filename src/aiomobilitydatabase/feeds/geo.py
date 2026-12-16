@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import itertools
 import math
 from collections import defaultdict
@@ -20,8 +21,9 @@ from .._geo import (
     _M_PER_DEG_LAT,
     _QUARTER_TURN_DEG,
     Circle,
-    _holds_nothing,
+    _centre,
     _longitude_half_width,
+    _place,
     _wrapped_longitude,
     great_circle_m,
     in_circle,
@@ -71,31 +73,26 @@ class PointGrid:
     Built once (off the event loop) from points given in order; a circle's
     candidates are the positions of the points in the cells covering the
     padded bounding box :func:`in_circle` prefilters with, so every point
-    the circle holds is among them. A point with a non-finite coordinate
-    is in no cell: it is in no circle either. :meth:`widening` reads the
-    same cells outward from a centre, for the points nearest it.
+    the circle holds is among them. A point with no place (see
+    :func:`_place`: a coordinate that isn't finite, a latitude past a
+    pole) is in no cell: it is in no circle either. Any other point is in
+    the cell of its place, as :func:`in_circle` reads it: far past 180,
+    its meridian.
+    :meth:`widening` reads the same cells outward from a centre, for the
+    points nearest it.
     """
 
     def __init__(self, points: Iterable[tuple[float, float]]) -> None:
         """Bucket ``points``; their positions are their indexes in the iterable."""
         cells: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
-        off_globe: list[int] = []
         for position, (latitude, longitude) in enumerate(points):
-            if math.isfinite(latitude) and math.isfinite(longitude):
-                cells[_grid_row(latitude), _grid_column(longitude)].append(position)
-                if abs(latitude) > _QUARTER_TURN_DEG:
-                    off_globe.append(position)
+            place = _place(latitude, longitude)
+            if place is not None:
+                cells[_grid_row(place[0]), _grid_column(place[1])].append(position)
         self._cells = {cell: tuple(found) for cell, found in cells.items()}
-        # For widening: a point past a pole (no stop is: the build refuses
-        # one) is clamped into an edge row, but its distance is not that
-        # row's, so widening yields it at once and leaves it out of the rows.
-        self._off_globe = tuple(off_globe)
-        excluded = frozenset(off_globe)
         by_row: defaultdict[int, list[tuple[int, tuple[int, ...]]]] = defaultdict(list)
         for (row, column), found in sorted(self._cells.items()):
-            kept = tuple(p for p in found if p not in excluded) if excluded else found
-            if kept:
-                by_row[row].append((column, kept))
+            by_row[row].append((column, found))
         # Each occupied row's columns, ascending, and their points: a run of
         # columns is two bisections away, however many cells it spans.
         self._rows = {
@@ -106,34 +103,34 @@ class PointGrid:
     def candidates(self, zone: Circle) -> list[int] | None:
         """Return the positions of the points ``zone`` may hold, ascending.
 
-        ``[]`` for a zone whose values describe no circle (a centre that
-        isn't finite, a radius NaN or negative): it holds nothing, so there
+        ``[]`` for a zone whose values describe no circle (a centre that is
+        no place, a radius NaN or negative): it holds nothing, so there
         is nothing to scan. None (scan every point) when the zone holds a
         pole (its box spans every longitude), its radius is infinite, or it
         covers more cells than hold a point -- reading every point is then
-        no slower. The centre's longitude is brought exactly into
-        [-180, 180] first, as each point's is (see
-        :func:`_wrapped_longitude`): far past 180 a float can't resolve the
-        box's metre of padding, and the box would shrink to the centre's
-        column. The padded box encloses the circle by a metre or more; it
-        is still widened by a cell on each side, so the rounding of the
-        division that turns a longitude or latitude into its cell never
+        no slower. The centre is read at its place first, as each point is
+        (see :func:`_place`): far past 180 a float can't resolve the box's
+        metre of padding, and the box would shrink to the centre's column.
+        The padded box encloses the circle by a metre or more; it is still
+        widened by a cell on each side, so the rounding of the division
+        that turns a longitude or latitude into its cell never
         decides, at a cell's edge, whether a point is a candidate --
         however small the padding is against that edge.
         """
-        if _holds_nothing(zone):
+        centre = _centre(zone)
+        if centre is None:
             return []
         padded_m = zone.radius_m * _BBOX_SAFETY + _BBOX_PAD_M
         if not math.isfinite(padded_m):
             return None
-        longitude = _wrapped_longitude(zone.longitude)
-        dlon_deg = _longitude_half_width(zone.latitude, padded_m)
+        latitude, longitude = centre
+        dlon_deg = _longitude_half_width(latitude, padded_m)
         if dlon_deg is None:
             return None
         dlat_deg = padded_m / _M_PER_DEG_LAT
         rows = range(
-            _grid_row(zone.latitude - dlat_deg) - 1,
-            _grid_row(zone.latitude + dlat_deg) + 2,
+            _grid_row(latitude - dlat_deg) - 1,
+            _grid_row(latitude + dlat_deg) + 2,
         )
         first = math.floor((longitude - dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
         last = math.floor((longitude + dlon_deg + _HALF_TURN_DEG) / _GRID_CELL_DEG)
@@ -159,9 +156,8 @@ class PointGrid:
         yet yielded is farther from the centre than, as
         :func:`great_circle_m` measures it: so a caller holding enough
         points nearer than the bound may stop. The last batch's bound is
-        ``math.inf``, once every point has been yielded. A point with a
-        non-finite coordinate is never yielded (it has no distance); one
-        past a pole is in the first batch, as its cell is not its place.
+        ``math.inf``, once every point has been yielded. A point with no
+        place (see :func:`_place`) is never yielded: it has no distance.
 
         The batches grow outward over the cells: rows ``2**k`` cells either
         side of the centre's, and the columns covering a circle of that
@@ -190,22 +186,21 @@ class PointGrid:
         not yet yielded measures strictly more than the bound, and a caller
         may stop on a distance equal to it: no point left could tie.
 
-        The centre must be a place: finite, its latitude within [-90, 90]
-        (else ``ValueError``); its longitude is brought exactly into range
-        first (see :func:`_wrapped_longitude`).
+        A centre with no place (a coordinate that isn't finite, a latitude
+        past a pole) yields nothing: no point is near it. Otherwise its
+        longitude is brought exactly into range first (see :func:`_place`).
         """
-        if not (math.isfinite(latitude) and math.isfinite(longitude)):
-            raise ValueError(f"centre must be finite, got ({latitude}, {longitude})")
-        if abs(latitude) > _QUARTER_TURN_DEG:
-            raise ValueError(f"latitude must be within -90 to 90, got {latitude}")
-        return self._widening(latitude, _wrapped_longitude(longitude))
+        centre = _place(latitude, longitude)
+        if centre is None:
+            return iter(())
+        return self._widening(*centre)
 
     def _widening(
         self, latitude: float, longitude: float
     ) -> Iterator[tuple[list[int], float]]:
         """:meth:`widening` for a valid centre, its longitude in range."""
         centre_row, centre_column = _grid_row(latitude), _grid_column(longitude)
-        batch = list(self._off_globe)
+        batch: list[int] = []
         # The visited rectangle: rows south..north (none yet), and columns
         # ``half`` either side of the centre's (-1: none; None: every one).
         visited_south, visited_north = centre_row + 1, centre_row
@@ -446,17 +441,40 @@ def _axis_sign(vertex: _Vertex, axis: int) -> int:
     return _sign(vertex.offsets()[axis])
 
 
-def _touches_origin(a: _Vertex, b: _Vertex) -> bool:
-    """Return whether the segment ab passes through the origin, exactly."""
-    return (
-        all(
-            min(_axis_sign(a, axis), _axis_sign(b, axis))
-            <= 0
-            <= max(_axis_sign(a, axis), _axis_sign(b, axis))
-            for axis in (0, 1)
-        )
-        and _cross_sign(a, b) == 0
+def _reaches(
+    a: _Vertex, b: _Vertex, scales: tuple[float, float], radius: float
+) -> bool:
+    """Return whether the segment ab comes within ``radius`` of the origin.
+
+    In the exact plane (each vertex's exact offsets times the plane's
+    scales, see :class:`_Vertex`), so a circle centred on an edge, however
+    small, reaches it, and one a rounding error off it does not. From the
+    floats when their distance is further from the radius than everything
+    it can be off by: the vertices' own errors (the distance moves no more
+    than its ends do) and :func:`_segment_distance`'s rounding, a few ulps
+    of the vertices' magnitudes. Else from the exact offsets, in rationals.
+    """
+    distance = _segment_distance(a[:2], b[:2])
+    bound = (
+        a.ex
+        + a.ey
+        + b.ex
+        + b.ey
+        + 16 * _UNIT * (abs(a.x) + abs(a.y) + abs(b.x) + abs(b.y))
     )
+    if abs(distance - radius) > 2 * bound and bound > _TINY:
+        return distance <= radius
+    sx, sy = Fraction(scales[0]), Fraction(scales[1])
+    (ax, ay), (bx, by) = a.offsets(), b.offsets()
+    ax, ay, bx, by = ax * sx, ay * sy, bx * sx, by * sy
+    dx, dy = bx - ax, by - ay
+    reach = Fraction(radius) ** 2
+    if ax * dx + ay * dy >= 0:  # the foot is at a or before it (or no length)
+        return ax * ax + ay * ay <= reach
+    if bx * dx + by * dy <= 0:  # at b or past it
+        return bx * bx + by * by <= reach
+    cross = ax * dy - ay * dx
+    return cross * cross <= reach * (dx * dx + dy * dy)
 
 
 def _encloses_origin(ring: Sequence[_Vertex]) -> bool:
@@ -484,7 +502,9 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
     longitude that times the cosine of the centre's latitude). They overlap
     when the centre lies inside the polygon (inside its exterior and no
     hole) or any of its edges, holes' included, comes within the radius --
-    so a boundary touching the circle counts. The scaling is exact at the
+    so a boundary touching the circle counts, decided exactly where
+    rounding could (a circle centred on an edge reaches it at any radius).
+    The scaling is exact at the
     centre and drifts with distance from it: well under 1% within a few
     kilometres outside polar latitudes.
 
@@ -497,23 +517,28 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
 
     Meant for circles of up to a few hundred kilometres that do not reach a
     pole; beyond that the plane bends too far from the sphere. (Unlike
-    :func:`in_circle`, which measures on the sphere at any radius.) A centre
-    far past 180 is its meridian: wrapped exactly first (see
-    :func:`_wrapped_longitude`). A zone whose values describe no circle (a
-    centre that isn't finite, a radius NaN or negative) overlaps nothing,
-    as it holds no point (see :func:`in_circle`).
+    :func:`in_circle`, which measures on the sphere at any radius.) The
+    centre is read at its place first, as :func:`in_circle` reads it (see
+    :func:`_place`): far past 180, its meridian, wrapped exactly. A zone
+    whose values describe no circle (a centre that is no place, a radius
+    NaN or negative) overlaps nothing, as it holds no point (see
+    :func:`in_circle`); one of infinite radius holds the whole globe, and
+    overlaps every polygon.
     """
-    if _holds_nothing(zone):
+    placed = _centre(zone)
+    if placed is None:
         return False
     radius = zone.radius_m
+    if radius == math.inf:
+        return True  # no reach to measure an edge against
     # Far past 180, the shift and the plane's differences would round away
     # the meridian the centre names.
-    centre = _wrapped_longitude(zone.longitude)
+    centre_lat, centre = placed
     dlat = radius * _BBOX_SAFETY / _M_PER_DEG_LAT
     latitudes = [lat for lat, _lon in polygon.exterior]
-    if max(latitudes) < zone.latitude - dlat or min(latitudes) > zone.latitude + dlat:
+    if max(latitudes) < centre_lat - dlat or min(latitudes) > centre_lat + dlat:
         return False  # wholly north or south of the circle
-    scale = _M_PER_DEG_LAT * math.cos(math.radians(zone.latitude))
+    scale = _M_PER_DEG_LAT * math.cos(math.radians(centre_lat))
     longitudes = [lon for _lat, lon in polygon.exterior]
     # Anchored on the zone's middle longitude, not any one vertex: within
     # half a turn wide, every other copy then lies a quarter turn or more
@@ -528,23 +553,21 @@ def polygon_overlaps_circle(polygon: FlexPolygon, zone: Circle) -> bool:
             return [
                 _Vertex(
                     (lon + shift - centre) * scale,
-                    (lat - zone.latitude) * _M_PER_DEG_LAT,
+                    (lat - centre_lat) * _M_PER_DEG_LAT,
                     4 * _UNIT * (abs(lon) * scale + east),
-                    4 * _UNIT * (abs(lat) + abs(zone.latitude)) * _M_PER_DEG_LAT,
-                    (lon, shift, centre, lat, zone.latitude),
+                    4 * _UNIT * (abs(lat) + abs(centre_lat)) * _M_PER_DEG_LAT,
+                    (lon, shift, centre, lat, centre_lat),
                 )
                 for lat, lon in ring
             ]
 
         rings = [plane(polygon.exterior), *(plane(hole) for hole in polygon.holes)]
-        # At radius zero, touching is exact: a distance rounded to 0.0 is no
-        # touch, nor one rounded off it a miss.
-        reaches = (
-            _touches_origin
-            if radius == 0
-            else lambda a, b: _segment_distance(a[:2], b[:2]) <= radius
-        )
-        if any(reaches(a, b) for ring in rings for a, b in _edges(ring)):
+        # Exact near the boundary, at any radius: a distance rounded below
+        # the radius is no reach, nor one rounded above it a miss.
+        scales = (scale, _M_PER_DEG_LAT)
+        if any(
+            _reaches(a, b, scales, radius) for ring in rings for a, b in _edges(ring)
+        ):
             return True
         return _encloses_origin(rings[0]) and not any(
             _encloses_origin(hole) for hole in rings[1:]
@@ -637,485 +660,279 @@ def _meet_only_at_a_shared_end(
     ) == (-_sign(v[0] - p[0]), -_sign(v[1] - p[1]))
 
 
-def _cells(
-    a: _IntPoint,
-    b: _IntPoint,
-    origin: _IntPoint,
-    size: int,
-    limit: int | None = None,
-) -> list[tuple[int, int]]:
-    """Return every grid cell the closed segment ab passes through.
+class _SweepEdge(NamedTuple):
+    """A ring's edge that isn't horizontal, its ends ordered by y."""
 
-    Column by column: the segment's y-range over each column's closed slab,
-    computed exactly, gives the rows. A point of the segment lies in the
-    cell of its own floor coordinates, which this always returns. With
-    ``limit``, only cells with both indices in ``[0, limit)`` are walked.
+    low: _IntPoint
+    high: _IntPoint
+    weight: int  # what crossing it adds to the weighted winding number
+    key: int  # its index in the sweep's own tables
+
+
+def _left_of(e: _SweepEdge, f: _SweepEdge) -> bool:
+    """Return whether ``e`` lies left of ``f`` along the sweep line.
+
+    Both are active at a common height, and no two edges meet wrongly
+    below it (:func:`_edges_meet_wrongly` stops at the first, and the
+    hole sweep runs once there is none), so their order is the same at
+    every height both span: read at the later of their lower ends, which
+    lies in the other's span. The later lower end, if not shared, is not
+    on the other edge either (they would touch), so its side decides;
+    sharing it, the upper ends part (they would overlap otherwise).
     """
-    (x1, y1), (x2, y2) = (a, b) if a <= b else (b, a)
-    x0, y0 = origin
-    top = None if limit is None else limit - 1
-    if x1 == x2:
-        column = (x1 - x0) // size
-        first, last = (y1 - y0) // size, (y2 - y0) // size
-        if top is not None:
-            if not 0 <= column <= top:
-                return []
-            first, last = max(first, 0), min(last, top)
-        return [(column, row) for row in range(first, last + 1)]
-    dx, dy = x2 - x1, y2 - y1
-    # floor((y(x) - y0) / size) with y(x) = y1 + dy (x - x1) / dx, exactly
-    base, unit = (y1 - y0) * dx, dx * size
-    first, last = (x1 - x0) // size, (x2 - x0) // size
-    if top is not None:
-        first, last = max(first, 0), min(last, top)
-    cells = []
-    for column in range(first, last + 1):
-        left = x0 + column * size
-        low = (base + dy * (max(x1, left) - x1)) // unit
-        high = (base + dy * (min(x2, left + size) - x1)) // unit
-        if low > high:
-            low, high = high, low
-        if top is not None:
-            low, high = max(low, 0), min(high, top)
-        cells += [(column, row) for row in range(low, high + 1)]
-    return cells
+    if e.low[1] >= f.low[1]:
+        side = _orientation(f.low, f.high, e.low) or _orientation(f.low, f.high, e.high)
+        return side > 0
+    return _orientation(e.low, e.high, f.low) < 0
 
 
-# A cell holding more edges than this is split into a finer grid of its own
-# (each side cut in _SUBDIVISION): detail clustered in a few cells of an
-# otherwise coarse zone stays near-linear. Splitting stops at unit cells,
-# _MAX_DEPTH levels down, where long edges run together, or once a crowded
-# cell of the top grid has spent _BUDGET steps per pair of its edges; the
-# edges of a cell not split are box-swept instead (see _split_pairs).
-_CROWDED = 64
-_SUBDIVISION = 8
-_MAX_DEPTH = 12
-_BUDGET = 4
-
-type _Cell = tuple[int, int]
-# A half-open box [x0, x1) x [y0, y1): a cell clipped to its ancestors.
-type _Region = tuple[int, int, int, int]
+def _sweep_order(e: _SweepEdge, f: _SweepEdge) -> int:
+    """Order two edges starting at one height, as :func:`_left_of` does."""
+    return -1 if _left_of(e, f) else 1
 
 
-def _pair_count(count: int) -> int:
-    return count * (count - 1) // 2
+_BLOCK = 256
 
 
-class _Budget:
-    """Steps left to split one crowded cell of the top grid."""
+class _SweepLine:
+    """The edges a horizontal line crosses, left to right.
 
-    __slots__ = ("left",)
-
-    def __init__(self, left: float) -> None:
-        self.left = left
-
-    def spend(self, steps: int) -> None:
-        self.left -= steps
-
-    @property
-    def spent(self) -> bool:
-        return self.left < 0
-
-
-def _meeting_point(
-    a: _IntPoint, b: _IntPoint, c: _IntPoint, d: _IntPoint
-) -> _IntPoint | None:
-    """Return the floor of the one point where ab and cd meet, if any.
-
-    For segments not parallel, their lines' crossing ``a + (b - a) t``
-    (the only point they can share); along one line, the first (lowest x,
-    then y) point of both, or None if they are apart there; None for
-    parallel lines apart. Floored exactly, the crossing places the pair in
-    the half-open cell holding it. Whether the segments really meet is left
-    to the caller.
+    Held in blocks of at most ``2 * _BLOCK``, found by bisection over the
+    blocks' last edges, then within one block: a search costs O(log n)
+    comparisons, and an insertion or removal moves at most a block.
     """
-    dx1, dy1 = b[0] - a[0], b[1] - a[1]
-    dx2, dy2 = d[0] - c[0], d[1] - c[1]
-    den = dx1 * dy2 - dy1 * dx2
-    if den:
-        num = (c[0] - a[0]) * dy2 - (c[1] - a[1]) * dx2
-        return a[0] + dx1 * num // den, a[1] + dy1 * num // den
-    if _orientation(a, b, c) or _orientation(c, d, a):
-        return None
-    first, last = max(min(a, b), min(c, d)), min(max(a, b), max(c, d))
-    return first if first <= last else None
 
+    def __init__(self) -> None:
+        self._blocks: list[list[_SweepEdge]] = []
 
-def _within(point: _IntPoint, region: _Region) -> bool:
-    return region[0] <= point[0] < region[2] and region[1] <= point[1] < region[3]
+    def _first(self, right: Callable[[_SweepEdge], bool]) -> tuple[int, int]:
+        """Return where the first edge ``right`` holds for is (monotone)."""
+        blocks = self._blocks
+        low, high = 0, len(blocks)
+        while low < high:
+            middle = (low + high) // 2
+            if right(blocks[middle][-1]):
+                high = middle
+            else:
+                low = middle + 1
+        if low == len(blocks):
+            return low, 0
+        block = blocks[low]
+        first, last = 0, len(block) - 1
+        while first < last:
+            middle = (first + last) // 2
+            if right(block[middle]):
+                last = middle
+            else:
+                first = middle + 1
+        return low, first
 
+    def _previous(self, block: int, index: int) -> _SweepEdge | None:
+        """Return the edge before a position, if any."""
+        if index:
+            return self._blocks[block][index - 1]
+        return self._blocks[block - 1][-1] if block else None
 
-def _buckets(
-    edges: list[_Edge],
-    members: Iterable[int],
-    origin: _IntPoint,
-    size: int,
-    limit: int | None,
-) -> tuple[dict[_Cell, list[int]], dict[int, list[_Cell]]]:
-    """Return the ``members`` in each cell they cross, and each one's cells."""
-    buckets: defaultdict[_Cell, list[int]] = defaultdict(list)
-    cells_of: dict[int, list[_Cell]] = {}
-    for index in members:
-        _r, _i, a, b = edges[index]
-        cells_of[index] = cells = _cells(a, b, origin, size, limit)
-        for cell in cells:
-            buckets[cell].append(index)
-    return buckets, cells_of
+    def around(self, point: _IntPoint) -> tuple[_SweepEdge | None, _SweepEdge | None]:
+        """Return the edge just left of ``point`` and the first not left of it.
 
-
-def _cell_of(
-    point: _IntPoint, origin: _IntPoint, size: int, clip: _Region | None
-) -> _Cell | None:
-    """Return the cell of this grid holding ``point``, if within ``clip``."""
-    if clip is not None and not _within(point, clip):
-        return None
-    return (point[0] - origin[0]) // size, (point[1] - origin[1]) // size
-
-
-def _meets(edges: list[_Edge], first: int, second: int) -> _IntPoint | None:
-    """Return two edges' meeting point (floored), or None if they do not meet."""
-    _r, _i, a, b = edges[first]
-    _r, _i, c, d = edges[second]
-    return _meeting_point(a, b, c, d) if _touch(a, b, c, d) else None
-
-
-def _leaf_pairs(
-    edges: list[_Edge],
-    buckets: dict[_Cell, list[int]],
-    cells_of: dict[int, list[_Cell]],
-    leaves: set[_Cell],
-    grid: tuple[_IntPoint, int, _Region | None],
-    *,
-    budget: _Budget | None,
-) -> Iterator[tuple[int, int]]:
-    """Yield the pairs meeting in a leaf cell (one not split) of this grid.
-
-    Each edge walks its leaf cells, marking each partner the first time it
-    is met (``partner``, linear in the edges), so a pair sharing many
-    cells is weighed once here.
-    """
-    partner: dict[int, int] = {}
-    steps = 0
-    for i, cells in cells_of.items():
-        _r, _i, (ax, ay), (bx, by) = edges[i]
-        dx, dy = bx - ax, by - ay
-        for cell in cells:
-            if cell not in leaves:
-                continue
-            inside = buckets[cell]  # ascending, as the members
-            later = inside[bisect.bisect_right(inside, i) :]
-            steps += len(later) + 1
-            for j in later:
-                if partner.get(j) == i:
-                    continue
-                partner[j] = i
-                # _touch's first test, inline: j wholly to one side of i's line
-                _r, _i, (cx, cy), (ex, ey) = edges[j]
-                o1 = dx * (cy - ay) - dy * (cx - ax)
-                o2 = dx * (ey - ay) - dy * (ex - ax)
-                if (o1 > 0 and o2 > 0) or (o1 < 0 and o2 < 0):
-                    continue
-                point = _meets(edges, i, j)
-                if point is not None and _cell_of(point, *grid) in leaves:
-                    yield i, j
-    if budget is not None:
-        budget.spend(steps)
-
-
-def _swept_pairs(
-    edges: list[_Edge],
-    boxes: list[_Region],
-    members: Iterable[int],
-    accept: Callable[[_IntPoint], bool],
-    budget: _Budget | None = None,
-) -> Iterator[tuple[int, int]]:
-    """Yield the pairs of ``members`` meeting at a point ``accept`` takes.
-
-    Swept by box, as _holes_overlap: sorted by left side, each edge is
-    compared with those not yet ended to its left. Edges that meet share a
-    point, so their boxes overlap. O(m log m) plus the comparisons, at most
-    one per pair: near-linear for long thin edges side by side (a fine
-    zigzag), quadratic only where the boxes themselves pile up.
-    """
-    steps = 0
-    active: list[int] = []
-    for k in sorted(members, key=lambda k: boxes[k][0]):
-        x0, y0, _x1, y1 = boxes[k]
-        _r, _i, (ax, ay), (bx, by) = edges[k]
-        dx, dy = bx - ax, by - ay
-        active = [g for g in active if boxes[g][2] >= x0]
-        steps += len(active) + 1
-        for g in active:
-            if boxes[g][1] > y1 or y0 > boxes[g][3]:
-                continue
-            # _touch's first test, inline: g wholly to one side of k's line
-            _r, _i, (cx, cy), (ex, ey) = edges[g]
-            o1 = dx * (cy - ay) - dy * (cx - ax)
-            o2 = dx * (ey - ay) - dy * (ex - ax)
-            if (o1 > 0 and o2 > 0) or (o1 < 0 and o2 < 0):
-                continue
-            point = _meets(edges, g, k)
-            if point is not None and accept(point):
-                yield (g, k) if g < k else (k, g)
-        active.append(k)
-    if budget is not None:
-        budget.spend(steps)
-
-
-class _OutOfBudgetError(Exception):
-    """A crowded cell's split ran out of budget (see _split_pairs)."""
-
-
-# One level of a split in progress: its grid, its sub-cells done (meeting
-# points there all yielded), and the sub-cell being split, if any.
-type _Level = tuple[tuple[_IntPoint, int, _Region], set[_Cell], list[_Cell | None]]
-
-
-def _done(point: _IntPoint, path: list[_Level]) -> bool:
-    """Return whether the split had yielded the pairs meeting at ``point``."""
-    for grid, done, current in path:
-        cell = _cell_of(point, *grid)
-        if cell in done:
-            return True
-        if cell != current[0]:
-            return False
-    return False
-
-
-def _split_pairs(  # noqa: PLR0917
-    edges: list[_Edge],
-    boxes: list[_Region],
-    members: list[int],
-    corner: _IntPoint,
-    size: int,
-    clip: _Region,
-    budget: _Budget,
-    path: list[_Level],
-) -> Iterator[tuple[int, int]]:
-    """Yield the pairs of a crowded cell's ``members`` meeting in ``clip``.
-
-    The cell (``size`` wide at ``corner``) is re-bucketed on a finer grid;
-    two edges meeting in the cell meet in the sub-cell holding that point.
-    A crowded sub-cell is split again, unless it is a unit cell,
-    ``_MAX_DEPTH`` levels down, or one of several sub-cells each holding
-    over half of this cell's edges: long, nearly parallel edges running
-    together, which every finer grid would split the same way again,
-    multiplying the work at each level. (One such sub-cell alone is split:
-    edges converging on a point, a sunburst, separate further in.) The
-    sub-cells not split are box-swept together, once.
-
-    Every step is charged to ``budget``; once it is spent, the next split
-    or sweep raises _OutOfBudgetError instead, leaving ``path`` to tell
-    which sub-cells are done.
-    """
-    sub = -(-size // _SUBDIVISION)
-    grid = (corner, sub, clip)
-    buckets, cells_of = _buckets(edges, members, corner, sub, -(-size // sub))
-    budget.spend(sum(len(cells) for cells in cells_of.values()))
-    leaves = {cell for cell, inside in buckets.items() if len(inside) <= _CROWDED}
-    current: list[_Cell | None] = [None]
-    path.append((grid, set(leaves), current))
-    yield from _leaf_pairs(edges, buckets, cells_of, leaves, grid, budget=budget)
-    done = path[-1][1]
-    dominant = sum(1 for inside in buckets.values() if 2 * len(inside) > len(members))
-    swept: set[_Cell] = set()
-    for (column, row), inside in buckets.items():
-        x, y = corner[0] + column * sub, corner[1] + row * sub
-        region = (
-            max(clip[0], x),
-            max(clip[1], y),
-            min(clip[2], x + sub),
-            min(clip[3], y + sub),
+        Each edge on the line spans ``point``'s height, so the first edge
+        ``point`` isn't right of is where it lies: on that edge, or left of it.
+        """
+        block, index = self._first(
+            lambda other: _orientation(other.low, other.high, point) >= 0
         )
-        if (column, row) in leaves or region[0] >= region[2] or region[1] >= region[3]:
-            continue
-        if not (
-            sub > 1
-            and len(path) < _MAX_DEPTH
-            and (dominant == 1 or 2 * len(inside) <= len(members))
-        ):
-            swept.add((column, row))
-            continue
-        if budget.spent:
-            raise _OutOfBudgetError
-        current[0] = column, row
-        yield from _split_pairs(edges, boxes, inside, (x, y), sub, region, budget, path)
-        current[0] = None
-        done.add((column, row))
-    if swept:
-        if budget.spent:
-            raise _OutOfBudgetError
-        members_swept = {k for cell in swept for k in buckets[cell]}
-        yield from _swept_pairs(
-            edges,
-            boxes,
-            members_swept,
-            lambda point: _cell_of(point, *grid) in swept,
-            budget,
-        )
-    path.pop()
+        blocks = self._blocks
+        right = blocks[block][index] if block < len(blocks) else None
+        return self._previous(block, index), right
+
+    def insert(self, edge: _SweepEdge) -> _SweepEdge | None:
+        """Insert ``edge`` in its place; return the edge left of it, if any."""
+        blocks = self._blocks
+        block, index = self._first(lambda other: _left_of(edge, other))
+        left = self._previous(block, index)
+        if block == len(blocks):  # rightmost: at the end of the last block
+            if not blocks:
+                blocks.append([])
+            block = len(blocks) - 1
+            index = len(blocks[block])
+        blocks[block].insert(index, edge)
+        if len(blocks[block]) > 2 * _BLOCK:
+            whole = blocks[block]
+            blocks[block : block + 1] = [whole[:_BLOCK], whole[_BLOCK:]]
+        return left
+
+    def remove(self, edge: _SweepEdge) -> None:
+        """Remove ``edge``, which is on the line."""
+        block, index = self._first(lambda other: not _left_of(other, edge))
+        del self._blocks[block][index]
+        if not self._blocks[block]:
+            del self._blocks[block]
 
 
-def _crowded_pairs(
-    edges: list[_Edge], boxes: list[_Region], members: list[int], region: _Region
-) -> Iterator[tuple[int, int]]:
-    """Yield the pairs of a crowded top-grid cell's ``members`` meeting in it.
+def _meet_allowed(rings: list[list[_IntPoint]], first: _Edge, second: _Edge) -> bool:
+    """Return whether two edges meet, if at all, only as a polygon's may.
 
-    Split (_split_pairs) within a budget of ``_BUDGET * m * (m - 1) / 2``
-    steps for m edges -- cell visits, partners weighed, box comparisons --
-    and, if that runs out, finished by one box sweep of the whole cell,
-    which yields only the pairs meeting where the split had not got to.
-    The step that spends the budget overruns it by one sweep at most, so
-    the cell costs O(m^2) in all, whatever the coordinates' magnitude or
-    precision.
+    Neighbours in a ring only at their shared vertex, and not folding back
+    along each other; other edges of one ring not at all; edges of two
+    rings only at a vertex both have. The same either way round.
     """
-    budget = _Budget(_BUDGET * _pair_count(len(members)))
-    path: list[_Level] = []
-    size = region[2] - region[0]
-    try:
-        yield from _split_pairs(
-            edges, boxes, members, region[:2], size, region, budget, path
-        )
-    except _OutOfBudgetError:
-        yield from _swept_pairs(
-            edges,
-            boxes,
-            members,
-            lambda point: _within(point, region) and not _done(point, path),
-        )
+    r1, i1, a, b = first
+    r2, i2, c, d = second
+    if r1 != r2:
+        return not _touch(a, b, c, d) or _meet_only_at_a_shared_end(a, b, c, d)
+    count = len(rings[r1]) - 1
+    if (i2 - i1) % count in (1, count - 1):
+        return _meet_only_at_a_shared_end(a, b, c, d)
+    return not _touch(a, b, c, d)
 
 
-def _candidate_pairs(edges: list[_Edge]) -> Iterator[tuple[int, int]]:
-    """Yield index pairs ``(i, j)``, ``i < j``, of the edges that meet.
+def _edges_meet_wrongly(rings: list[list[_IntPoint]]) -> bool:
+    """Return whether any two of the rings' edges meet as no polygon's may.
 
-    Each meeting pair exactly once, and no other. Edges are bucketed on a
-    grid, each in just the cells its line crosses; a crowded cell is split
-    finer or box-swept (_split_pairs). Two edges that meet share the cell
-    holding their meeting point (_meeting_point, one per pair) and are
-    yielded from that cell alone, so no set of pairs is kept.
+    See :func:`_meet_allowed`. Every meeting allowed is at a vertex of both
+    edges, with no overlap; and two edges of one ring that aren't
+    neighbours share a vertex exactly when the ring passes a point twice,
+    which is looked for first. The rest is one sweep upward (Shamos and
+    Hoey's), judging with :func:`_meet_allowed` each two edges that come
+    side by side on the line: O(n log n) for n edges, however they lie.
 
-    Cells are the size of the median edge, coarsened so the edges cover
-    about 8n cells in all and so no more than about 4n fit across the zone:
-    memory stays linear in the edge count (a split holds only the cells of
-    the one cell it splits, at most _MAX_DEPTH deep). Time is about the
-    edge count for evenly spread vertices, with or without a few long
-    edges or a cluster of fine detail. It is more where many edges converge
-    on one point (a sunburst of spikes) or run together (a bundle of
-    nearly parallel edges), which no grid separates: up to quadratic --
-    seconds for a few thousand such edges, minutes for tens of thousands
-    -- but no worse. A crowded cell of m edges costs O(m^2)
-    (_crowded_pairs), and the cells' m^2 sum to O(n^2) over the O(n) cell
-    memberships.
+    The plane is sheared first, ``(x, y)`` to ``(x, k y + x)`` with ``k``
+    past the width: exactly, in integers, keeping every side of every
+    line, so every meeting. No edge is then horizontal, and points are met
+    in order of ``(y, x)``, one height for each.
+
+    Take the lowest point where two edges meet wrongly (the lowest of the
+    points they share), and two such edges. Below it no edges meet
+    wrongly, so the line's order holds up to it. If it is a vertex of
+    both, they overlap upward from it, both starting there along one
+    direction, or are one ring's, through the point twice. If edges start
+    there and it is inside another edge, that edge is the first on the
+    line not left of the point (:meth:`_SweepLine.around`), judged with
+    the rightmost edge starting there. Otherwise two edges meeting wrongly
+    there are on the line just below it -- each through the point, or
+    ending there -- and side by side among those: an edge between them
+    would reach the point too, no vertex lying between. They came side by
+    side at a vertex below, and were judged there.
     """
-    xs = [x for _r, _i, a, b in edges for x in (a[0], b[0])]
-    ys = [y for _r, _i, a, b in edges for y in (a[1], b[1])]
-    extents = sorted(max(abs(b[0] - a[0]), abs(b[1] - a[1])) for *_, a, b in edges)
-    span = max(max(xs) - min(xs), max(ys) - min(ys))
-    travel = sum(abs(b[0] - a[0]) + abs(b[1] - a[1]) for *_, a, b in edges)
-    size = max(
-        extents[len(extents) // 2],
-        span // (4 * len(edges)),
-        travel // (6 * len(edges)),
-        1,
-    )
-    origin = (min(xs), min(ys))
-    grid = (origin, size, None)
-    boxes = [_box((a, b)) for *_, a, b in edges]
-    buckets, cells_of = _buckets(edges, range(len(edges)), origin, size, None)
-    leaves = {cell for cell, inside in buckets.items() if len(inside) <= _CROWDED}
-    yield from _leaf_pairs(edges, buckets, cells_of, leaves, grid, budget=None)
-    swept: set[_Cell] = set()
-    for (column, row), inside in buckets.items():
-        if (column, row) in leaves:
-            continue
-        if size == 1:
-            swept.add((column, row))
-            continue
-        x, y = origin[0] + column * size, origin[1] + row * size
-        yield from _crowded_pairs(edges, boxes, inside, (x, y, x + size, y + size))
-    if swept:
-        members = {k for cell in swept for k in buckets[cell]}
-        yield from _swept_pairs(
-            edges,
-            boxes,
-            members,
-            lambda point: _cell_of(point, *grid) in swept,
-        )
-
-
-def _position(p: _IntPoint, ring: Sequence[_IntPoint]) -> int:
-    """Return 1 if ``p`` is inside ``ring`` (closed), 0 on it, -1 outside."""
-    return _positions([p], ring)[0]
-
-
-def _positions(points: Sequence[_IntPoint], ring: Sequence[_IntPoint]) -> list[int]:
-    """Place each point against ``ring`` (closed): 1 inside, 0 on it, -1 out.
-
-    One pass over the ring for all the points: each edge visits only the
-    points whose y lies in its own y-range (found by bisection), toggling
-    their parity where a ray to +x crosses it.
-    """
-    order = sorted(range(len(points)), key=lambda k: points[k][1])
-    ys = [points[k][1] for k in order]
-    inside = [False] * len(points)
-    on = [False] * len(points)
-    for a, b in itertools.pairwise(ring):
-        low, high = min(a[1], b[1]), max(a[1], b[1])
-        for k in order[bisect.bisect_left(ys, low) : bisect.bisect_right(ys, high)]:
-            p = points[k]
-            orientation = _orientation(a, b, p)
-            if orientation == 0 and _within_box(p, a, b):
-                on[k] = True
-            elif (a[1] > p[1]) != (b[1] > p[1]) and (orientation > 0) == (b[1] > a[1]):
-                inside[k] = not inside[k]
-    return [0 if on[k] else 1 if inside[k] else -1 for k in range(len(points))]
-
-
-def _arc_points(ring: Sequence[_IntPoint], shared: set[_IntPoint]) -> list[_IntPoint]:
-    """Return one point on each arc ``ring`` splits into at ``shared`` points.
-
-    The midpoint of the edge leaving each shared vertex (of the first edge
-    if none is shared) -- exact, every coordinate being even. With no edge
-    touching the other ring except at shared vertices, an edge's interior,
-    and so each arc, lies wholly on one side of it: these points place the
-    whole ring.
-    """
-    starts = [i for i, point in enumerate(ring[:-1]) if point in shared] or [0]
-    return [
-        ((ring[i][0] + ring[i + 1][0]) // 2, (ring[i][1] + ring[i + 1][1]) // 2)
-        for i in starts
+    if any(len(set(ring)) < len(ring) - 1 for ring in rings):
+        return True  # a ring through a point twice
+    edges: list[_Edge] = [
+        (r, i, ring[i], ring[i + 1])
+        for r, ring in enumerate(rings)
+        for i in range(len(ring) - 1)
     ]
+    xs = [x for ring in rings for x, _y in ring]
+    lean = max(xs) - min(xs) + 1
+    starts: defaultdict[_IntPoint, list[_SweepEdge]] = defaultdict(list)
+    ends: defaultdict[_IntPoint, list[_SweepEdge]] = defaultdict(list)
+    for key, (_r, _i, (ax, ay), (bx, by)) in enumerate(edges):
+        a, b = (ax, lean * ay + ax), (bx, lean * by + bx)
+        low, high = (a, b) if a[1] < b[1] else (b, a)
+        edge = _SweepEdge(low, high, 0, key)
+        starts[low].append(edge)
+        ends[high].append(edge)
 
+    def wrong(e: _SweepEdge | None, f: _SweepEdge | None) -> bool:
+        if e is None or f is None:
+            return False
+        return not _meet_allowed(rings, edges[e.key], edges[f.key])
 
-def _box(ring: Sequence[_IntPoint]) -> tuple[int, int, int, int]:
-    return (
-        min(p[0] for p in ring),
-        min(p[1] for p in ring),
-        max(p[0] for p in ring),
-        max(p[1] for p in ring),
-    )
-
-
-def _holes_overlap(holes: list[list[_IntPoint]]) -> bool:
-    """Return whether any two holes overlap (rings meeting only at vertices).
-
-    Swept by box: only holes whose boxes overlap are compared, each way --
-    if no arc of either lies inside the other, their interiors are apart.
-    """
-    boxes = [_box(hole) for hole in holes]
-    corners = [set(hole) for hole in holes]
-    active: list[int] = []
-    for h in sorted(range(len(holes)), key=lambda k: boxes[k][0]):
-        active = [g for g in active if boxes[g][2] >= boxes[h][0]]
-        for g in active:
-            if boxes[g][3] < boxes[h][1] or boxes[h][3] < boxes[g][1]:
-                continue
-            for inner, outer in ((h, g), (g, h)):
-                shared = corners[inner] & corners[outer]
-                if 1 in _positions(_arc_points(holes[inner], shared), holes[outer]):
-                    return True
-        active.append(h)
+    line = _SweepLine()
+    for point in sorted(starts.keys() | ends.keys(), key=lambda p: p[1]):
+        for edge in ends.get(point, ()):
+            line.remove(edge)
+        left, right = line.around(point)
+        rising = starts.get(point, [])
+        headings = set()
+        for edge in rising:
+            dx, dy = edge.high[0] - point[0], edge.high[1] - point[1]
+            step = math.gcd(dx, dy)
+            headings.add((dx // step, dy // step))
+        if len(headings) < len(rising):
+            return True  # two edges overlapping upward from here
+        if not rising:
+            if wrong(left, right):
+                return True
+            continue
+        rising.sort(key=functools.cmp_to_key(_sweep_order))
+        if wrong(left, rising[0]) or wrong(rising[-1], right):
+            return True
+        for edge in rising:
+            line.insert(edge)
     return False
+
+
+def _ring_orientation(ring: Sequence[_IntPoint]) -> int:
+    """Return 1 for a closed simple ring wound anticlockwise, -1 clockwise."""
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in itertools.pairwise(ring))
+    return 1 if area > 0 else -1
+
+
+def _holes_misplaced(rings: list[list[_IntPoint]]) -> bool:
+    """Return whether a hole lies outside the exterior or inside another hole.
+
+    For rings that meet only at vertices both have. Each ring is weighted
+    so that the weighted winding number about a point (the rings about it,
+    each counted with its weight) is 1 inside the exterior, less 1 for
+    each hole it is inside: the polygon's interior is exactly where it is
+    1. A hole is in place exactly when, beside every one of its edges, on
+    the side away from its own inside, the number is 1: inside the
+    exterior and no other hole. (No ring touches an edge between its ends,
+    so that side is in one region of the other rings, and the hole's own
+    weight there is 0.)
+
+    Only the edges that aren't horizontal are read. A horizontal edge out
+    of place changes no answer of :func:`polygon_is_valid`: its hole's
+    straight horizontal run through it lies, from the edge each way, in
+    the region the edge is wrongly in -- outside the exterior, or inside
+    another hole -- until it meets that ring, at a vertex both have (rings
+    meet nowhere else), or turns, where its next edge isn't horizontal and
+    is out of place too (each stretch between vertices shared with other
+    rings lies on one side of each). Meeting it both ways, the hole and
+    that ring share two vertices, which cut the interior apart
+    (:func:`_interior_disconnected`).
+
+    One sweep upward finds the number beside every edge. The rings don't
+    cross, so the edges a horizontal line meets keep their order as it
+    moves; the number just left of an edge is the number just right of
+    the edge before it (0 with none), and crossing an edge rightward takes
+    its weight off. O(n log n) for n edges: each edge is placed among the
+    others once, by bisection.
+    """
+    starts: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
+    ends: defaultdict[int, list[_SweepEdge]] = defaultdict(list)
+    # A hole's other edge, and whether its side away from the hole is -x.
+    beside: list[tuple[_SweepEdge, bool]] = []
+    count = 0  # edges keyed so far
+    for r, ring in enumerate(rings):
+        anticlockwise = _ring_orientation(ring) > 0  # inside left of each edge
+        weight = (1 if anticlockwise else -1) * (1 if r == 0 else -1)
+        for a, b in itertools.pairwise(ring):
+            if a[1] == b[1]:
+                continue  # crossed by no line the sweep reads (see above)
+            up = b[1] > a[1]
+            low, high = (a, b) if up else (b, a)
+            edge = _SweepEdge(low, high, weight if up else -weight, count)
+            count += 1
+            starts[low[1]].append(edge)
+            ends[high[1]].append(edge)
+            if r:  # away from the hole is left exactly when its inside is
+                # right; the left of an edge heading up is -x
+                beside.append((edge, anticlockwise != up))
+    left_number = [0] * count  # the number just -x of each edge
+    line = _SweepLine()
+    for y in sorted(starts.keys() | ends.keys()):
+        for edge in ends.get(y, ()):
+            line.remove(edge)
+        for edge in sorted(starts.get(y, ()), key=functools.cmp_to_key(_sweep_order)):
+            before = line.insert(edge)
+            if before is not None:
+                left_number[edge.key] = left_number[before.key] - before.weight
+    return any(
+        (left_number[edge.key] if minus_x else left_number[edge.key] - edge.weight) != 1
+        for edge, minus_x in beside
+    )
 
 
 def _interior_disconnected(rings: list[list[_IntPoint]]) -> bool:
@@ -1177,26 +994,8 @@ def polygon_is_valid(rings: Sequence[Sequence[Point]]) -> bool:
         if len(points) < 4 or points[0] != points[-1]:  # noqa: PLR2004
             return False
         cleaned.append(points)
-    edges: list[_Edge] = [
-        (r, i, ring[i], ring[i + 1])
-        for r, ring in enumerate(cleaned)
-        for i in range(len(ring) - 1)
-    ]
-    for first, second in _candidate_pairs(edges):
-        r1, i1, a, b = edges[first]
-        r2, i2, c, d = edges[second]
-        count = len(cleaned[r1]) - 1
-        if r1 != r2:
-            ok = not _touch(a, b, c, d) or _meet_only_at_a_shared_end(a, b, c, d)
-        elif (i2 - i1) % count in (1, count - 1):
-            ok = _meet_only_at_a_shared_end(a, b, c, d)
-        else:
-            ok = not _touch(a, b, c, d)
-        if not ok:
-            return False
-    exterior, holes = cleaned[0], cleaned[1:]
-    corners = set(exterior)
-    arcs = [p for hole in holes for p in _arc_points(hole, corners)]
-    if any(position != 1 for position in _positions(arcs, exterior)):
-        return False
-    return not _holes_overlap(holes) and not _interior_disconnected(cleaned)
+    return not (
+        _edges_meet_wrongly(cleaned)
+        or _holes_misplaced(cleaned)
+        or _interior_disconnected(cleaned)
+    )

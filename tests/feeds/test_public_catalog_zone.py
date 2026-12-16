@@ -43,6 +43,16 @@ GTFS: list[tuple[str, _Bounds]] = [
     ("mdb-40", (-0.5, 0.5, 187, 188)),  # past 180: the API's filter can't match
     ("mdb-41", (-0.5, 0.5, -173, -172)),
 ]
+# Boxes of zero height or width, the segment or point each covers, for the
+# zones that reach them.
+FLAT: list[tuple[str, _Bounds]] = [
+    ("mdb-50", (0, 0, -1, 1)),  # along the equator, through (0, 0) and past
+    ("mdb-51", (-1, 1, 0.05, 0.05)),  # along a meridian, 5.6 km from (0, 0)
+    ("mdb-52", (0.01, 0.01, 0.01, 0.01)),  # a point, 1.6 km from (0, 0)
+    ("mdb-53", (0, 0, 179.9, 180)),  # along the equator to the antimeridian
+    ("mdb-54", (-0.1, 0.1, 180, 180)),  # on the antimeridian
+    ("mdb-55", (89.95, 89.95, 180, 180)),  # a point past the pole from (89.9, 0)
+]
 GBFS = [(feed_id.replace("mdb-", "gbfs-"), bounds) for feed_id, bounds in GTFS]
 
 ZONES = [
@@ -174,8 +184,9 @@ async def test_both_clients_agree_on_gtfs(
     zone: Circle,
 ) -> None:
     mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
-    serve_gtfs(mock_api, [gtfs(i, _api_box(b)) for i, b in GTFS])
-    serve(mock_api, *(_row(GTFS_ROW, i, b) for i, b in GTFS), GBFS_ROW)
+    feeds = [*GTFS, *FLAT]
+    serve_gtfs(mock_api, [gtfs(i, _api_box(b)) for i, b in feeds])
+    serve(mock_api, *(_row(GTFS_ROW, i, b) for i, b in feeds), GBFS_ROW)
     from_api = _ids(await catalog.get_gtfs_feeds_in(zone))
     from_export = _ids(await public.get_gtfs_feeds_in(zone))
     assert from_api == from_export
@@ -190,8 +201,9 @@ async def test_both_clients_agree_on_gbfs(
     zone: Circle,
 ) -> None:
     mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
-    serve_gbfs(mock_api, [[gbfs(i, _api_box(b)) for i, b in GBFS]])
-    serve(mock_api, GTFS_ROW, *(_row(GBFS_ROW, i, b) for i, b in GBFS))
+    feeds = [*GBFS, *((i.replace("mdb-", "gbfs-"), b) for i, b in FLAT)]
+    serve_gbfs(mock_api, [[gbfs(i, _api_box(b)) for i, b in feeds]])
+    serve(mock_api, GTFS_ROW, *(_row(GBFS_ROW, i, b) for i, b in feeds))
     from_api = _ids(await catalog.get_gbfs_feeds_in(zone))
     from_export = _ids(await public.get_gbfs_feeds_in(zone))
     assert from_api == from_export
@@ -212,10 +224,8 @@ async def test_a_box_of_zero_width_or_height_is_what_it_covers(
     template: dict[str, str],
     other: dict[str, str],
 ) -> None:
-    """A known difference from the API (see the public catalog's
-    differences): here a degenerate box is the segment or point it covers,
-    where the API's answer for one depends on its GEOS version, so only
-    the export's answer is asserted."""
+    """A degenerate box is the segment or point it covers, as the API
+    client finds it (see test_both_clients_agree_on_gtfs)."""
     serve(
         mock_api,
         other,
