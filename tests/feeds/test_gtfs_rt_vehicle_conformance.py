@@ -21,11 +21,18 @@ from aiomobilitydatabase.feeds.models import (
     VehicleStopStatus,
     WheelchairAccess,
 )
-from aiomobilitydatabase.feeds.rt import stops_from_message, vehicles_from_message
+from aiomobilitydatabase.feeds.rt import (
+    stops_from_message,
+    vehicle_run_claims,
+    vehicles_from_message,
+)
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.test_gtfs_rt_conformance import (
+    _DIRECTED,
     _EIGHT,
+    _at,
+    _board,
     _descriptor_message,
     _run_feeds,
 )
@@ -531,3 +538,300 @@ def test_a_detoured_run_shows_the_accessibility_its_update_states() -> None:
     assert _run_feeds(files, replacement_stop, [update]) == {
         ("T", WheelchairAccess.NOT_POSSIBLE)
     }
+
+
+# --- Blank is absent; a start past what a time holds is unusable ---------------
+
+
+def test_blank_vehicle_ids_are_absent() -> None:
+    """A blank trip, route, stop or vehicle id names none, as an empty one:
+    a blank route_id gives way to the trip's route, as an empty one does."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.route_id = "  "
+    vehicle.stop_id = "\t"
+    vehicle.vehicle.id = " "
+    vehicle.vehicle.label = " "
+    vehicle.vehicle.license_plate = " "
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={"T": "R"}
+    )
+    assert (read.trip_id, read.route_id, read.stop_id) == ("T", "R", None)
+    assert (read.vehicle_id, read.label, read.license_plate) == (None, None, None)
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "  "
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={"  ": "R"}
+    )
+    assert (read.trip_id, read.route_id) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("start_time", "expected", "unreadable"),
+    [
+        ("  ", None, ()),
+        ("23999999999:59:59", timedelta(seconds=86_399_999_999_999), ()),
+        ("24000000000:00:00", None, ("trip.start_time",)),
+        ("99999999999999:00:00", None, ("trip.start_time",)),
+    ],
+)
+def test_a_vehicle_start_time_a_time_cannot_hold_is_none(
+    start_time: str, expected: timedelta | None, unreadable: tuple[str, ...]
+) -> None:
+    """An hour past what a timedelta holds raised OverflowError out of the
+    whole message; it is unreadable, as any start_time that doesn't parse
+    (named in ``unreadable_fields``), where a blank one is absent."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_time = start_time
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.trip_start_time == expected
+    assert read.unreadable_fields == unreadable
+
+
+@pytest.mark.parametrize(
+    ("latitude", "longitude"),
+    [
+        (95.0, 0.0),  # past a pole
+        (-90.5, 10.0),
+        (-1e30, 10.0),
+        (10.0, math.nan),  # not finite
+        (math.inf, 10.0),
+        (10.0, None),  # half a position
+        (None, 10.0),
+    ],
+)
+def test_a_realtime_stop_that_is_no_place_has_no_position(
+    latitude: float | None, longitude: float | None
+) -> None:
+    """A realtime Stop's coordinates are read as every point is: a pair
+    that is no place (a latitude past a pole, a coordinate that isn't
+    finite) or half a pair is no position, both None -- as a GBFS station
+    or a GTFS-RT vehicle has -- so a board can't hold it at a place that
+    doesn't exist. A pair that is a place is kept as published."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    odd = message.entity.add(id="odd")
+    odd.stop.stop_id = "S0"
+    if latitude is not None:
+        odd.stop.stop_lat = latitude
+    if longitude is not None:
+        odd.stop.stop_lon = longitude
+    good = message.entity.add(id="good")
+    good.stop.stop_id = "S1"
+    good.stop.stop_lat = 90.0
+    good.stop.stop_lon = 190.0
+    stops = stops_from_message(message)
+    assert (stops["S0"].latitude, stops["S0"].longitude) == (None, None)
+    assert (stops["S1"].latitude, stops["S1"].longitude) == (90.0, 190.0)
+
+
+def test_a_blank_rt_stop_id_or_parent_station_is_none() -> None:
+    """A realtime Stop with a blank stop_id is no stop; a blank
+    parent_station, zone_id or stop_timezone is none, as in stops.txt."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    blank = message.entity.add(id="b")
+    blank.stop.stop_id = "  "
+    kept = message.entity.add(id="k")
+    kept.stop.stop_id = "N1"
+    kept.stop.parent_station = "  "
+    kept.stop.zone_id = " "
+    kept.stop.stop_timezone = "\t"
+    stops = stops_from_message(message)
+    assert list(stops) == ["N1"]
+    assert stops["N1"].parent_station is None
+    assert (stops["N1"].zone_id, stops["N1"].timezone) == (None, None)
+
+
+# --- An unreadable start names no run ------------------------------------------
+
+_THURSDAY = datetime(2026, 7, 30, 7, 45, tzinfo=UTC)
+
+
+def _positions(trip_id: str, **starts: str) -> gtfs_realtime_pb2.FeedMessage:
+    """One positioned vehicle BUS naming ``trip_id`` and the given starts,
+    in a feed stamped Thursday 07:45."""
+    message, vehicle = _vehicle_message(header_timestamp=int(_THURSDAY.timestamp()))
+    vehicle.vehicle.id = "BUS"
+    vehicle.trip.trip_id = trip_id
+    for field, value in starts.items():
+        setattr(vehicle.trip, field, value)
+    vehicle.position.latitude = 0.0
+    vehicle.position.longitude = 0.0
+    return message
+
+
+_STARTS = [
+    ({}, "BUS"),
+    ({"start_date": "20260730"}, "BUS"),
+    ({"start_date": "  "}, "BUS"),
+    ({"start_time": "\t"}, "BUS"),
+    ({"start_date": "20261332"}, None),
+    ({"start_date": "2026073"}, None),
+    ({"start_time": "8:00"}, None),
+    ({"start_time": "24000000000:00:00"}, None),
+]
+
+
+@pytest.mark.parametrize(("starts", "expected"), _STARTS)
+def test_a_vehicle_whose_start_is_unreadable_rides_no_run(
+    starts: dict[str, str], expected: str | None
+) -> None:
+    """A TripDescriptor that resolves to no trip instance "is considered an
+    error and the entity ... may be discarded": a vehicle whose start_date
+    or start_time is stated but can't be read rides no run -- never the
+    run an absent start would have named. A blank start is an absent one.
+    The vehicle is still a vehicle: it is on the map."""
+
+    async def body(handle: TransitFeedHandle) -> tuple[str | None, int]:
+        [row] = [
+            row
+            for row in await _board(_THURSDAY, with_vehicles=True)(handle)
+            if row.trip_id == "T"
+        ]
+        vehicles = await handle.get_vehicles()
+        return (row.vehicle.vehicle_id if row.vehicle else None), len(vehicles)
+
+    assert _run_feeds(
+        _DIRECTED,
+        body,
+        [_descriptor_message(timestamp=_THURSDAY)],
+        [_positions("T", **starts)],
+    ) == (expected, 1)
+
+
+@pytest.mark.parametrize(("starts", "expected"), _STARTS)
+def test_a_new_trips_vehicle_with_an_unreadable_start_is_not_its_vehicle(
+    starts: dict[str, str], expected: str | None
+) -> None:
+    """The same for a trip the schedule doesn't know: a NEW trip's vehicle
+    is the one naming its trip_id, unless that vehicle names no run."""
+    trip_updates = _descriptor_message(
+        {
+            "trip_id": "N",
+            "start_date": "20260730",
+            "relationship": gtfs_realtime_pb2.TripDescriptor.NEW,
+            "calls": [("S0", None, _at(30), False)],
+        },
+        timestamp=_THURSDAY,
+    )
+    board = _run_feeds(
+        _DIRECTED,
+        _board(_THURSDAY, with_vehicles=True),
+        [trip_updates],
+        [_positions("N", **starts)],
+    )
+    [row] = [r for r in board if r.trip_id == "N"]
+    assert (row.vehicle.vehicle_id if row.vehicle else None) == expected
+
+
+def test_vehicle_run_claims_follow_the_vehicle_entities() -> None:
+    """One answer per vehicle entity, in order: a vehicle claims a run when
+    it names a trip_id and every start it states can be read."""
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    message.entity.add(id="alert").alert.SetInParent()
+    for n, (trip_id, starts) in enumerate(
+        [
+            ("T", {}),
+            ("T", {"start_date": " ", "start_time": " "}),
+            ("T", {"start_date": "20260730", "start_time": "08:00:00"}),
+            ("T", {"start_date": "20261332"}),
+            ("T", {"start_time": "8:00"}),
+            ("", {}),
+            ("  ", {"start_date": "20260730"}),
+        ]
+    ):
+        trip = message.entity.add(id=f"v{n}").vehicle.trip
+        trip.trip_id = trip_id
+        for field, value in starts.items():
+            setattr(trip, field, value)
+    assert vehicle_run_claims(message) == [
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+
+
+# --- unreadable_fields: stated but unreadable is not absent ---------------------
+
+
+@pytest.mark.parametrize(
+    ("starts", "unreadable"),
+    [
+        ({}, ()),
+        ({"start_date": " ", "start_time": "\t"}, ()),
+        ({"start_date": "20260730", "start_time": "08:00:00"}, ()),
+        ({"start_date": "20261332"}, ("trip.start_date",)),
+        ({"start_date": "2026-07-30"}, ("trip.start_date",)),
+        ({"start_time": "8:00"}, ("trip.start_time",)),
+        (
+            {"start_date": "garbage!", "start_time": "not-a-time"},
+            ("trip.start_date", "trip.start_time"),
+        ),
+    ],
+)
+def test_a_vehicles_unreadable_start_is_named(
+    starts: dict[str, str], unreadable: tuple[str, ...]
+) -> None:
+    """A start stated but unreadable reads as None, as an absent one does;
+    ``unreadable_fields`` tells the two apart. A blank start is absent."""
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    for field, value in starts.items():
+        setattr(vehicle.trip, field, value)
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.unreadable_fields == unreadable
+    for name in unreadable:  # trip.start_date -> trip_start_date
+        assert getattr(read, name.replace(".", "_")) is None
+
+
+def test_unreadable_fields_follow_the_records_order() -> None:
+    """Every unreadable field at once, named in the order VehiclePosition
+    holds what each becomes."""
+    message, vehicle = _vehicle_message(header_timestamp=1_785_500_100)
+    vehicle.position.latitude = math.nan
+    vehicle.position.longitude = 0.0
+    vehicle.position.bearing = math.inf
+    vehicle.position.speed = math.nan
+    vehicle.position.odometer = -math.inf
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_date = "20261332"
+    vehicle.trip.start_time = "8:00"
+    vehicle.timestamp = 2**63
+    [read] = vehicles_from_message(
+        message, routes_by_id={}, stops_by_id={}, trip_routes={}
+    )
+    assert read.unreadable_fields == (
+        "position.latitude",
+        "position.longitude",
+        "position.bearing",
+        "position.speed",
+        "trip.start_date",
+        "trip.start_time",
+        "position.odometer",
+        "timestamp",
+    )
+    assert read.timestamp is None
+
+
+def test_a_vehicle_on_the_map_keeps_its_unreadable_fields() -> None:
+    """``get_vehicles()`` hands back the vehicle as read, listing what it
+    states unreadably."""
+
+    async def body(handle: TransitFeedHandle) -> list[tuple[str, ...]]:
+        return [vehicle.unreadable_fields for vehicle in await handle.get_vehicles()]
+
+    message, vehicle = _vehicle_message()
+    vehicle.trip.trip_id = "T"
+    vehicle.trip.start_date = "20261332"
+    assert _run_feeds(_feed(), body, [], [message]) == [("trip.start_date",)]

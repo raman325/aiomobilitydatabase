@@ -22,6 +22,7 @@ from hypothesis import strategies as st
 from aiomobilitydatabase.feeds.geo import Circle, polygon_overlaps_circle
 from aiomobilitydatabase.feeds.models import (
     BookingType,
+    Frequency,
     OnDemandService,
     PickupDropOffType,
     WheelchairAccess,
@@ -30,6 +31,7 @@ from aiomobilitydatabase.feeds.static_index import StaticIndex
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
+from tests.feeds.on_demand import expanded
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
 from tests.feeds.test_time_window_properties import _run
 
@@ -321,7 +323,29 @@ def test_repetitions_carry_their_shifted_windows_and_an_unknown_one_is_none(
             )
         },
     )
-    services = _services(index, Circle(0.0, 0.0, 10.0))
+    # One entry for the call, carrying when its trip repeats; each
+    # repetition is that call moved to its start.
+    [entry] = _services(index, Circle(0.0, 0.0, 10.0))
+    assert (
+        entry.trip_id,
+        entry.start_pickup_drop_off_window,
+        entry.end_pickup_drop_off_window,
+        entry.frequencies,
+        entry.template_departure,
+        entry.exact_times,
+    ) == (
+        "T",
+        timedelta(hours=7),
+        timedelta(hours=9),
+        (
+            Frequency(
+                timedelta(minutes=30), timedelta(hours=1, minutes=31), 3600, False
+            ),
+        ),
+        timedelta(hours=8),
+        False,
+    )
+    services = expanded([entry])
     # No exact_times column: "0 or empty", a headway -- approximate windows.
     assert {s.exact_times for s in services} == {False}
     assert [
@@ -396,7 +420,14 @@ def test_windows_are_exact_as_frequencies_txt_says(tmp_path: Path) -> None:
             "G,10:00:00,10:01:00,600,x\n",
         )
     )
-    services = _services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0))
+    entries = _services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0))
+    assert [(s.trip_id, s.exact_times) for s in entries] == [
+        ("E", True),
+        ("G", None),
+        ("H", False),
+        ("P", True),
+    ]
+    services = expanded(entries)
     assert [(s.trip_id, s.exact_times) for s in services] == [
         ("E#28800", True),
         ("G#36000", None),
@@ -460,7 +491,7 @@ def test_a_frequency_trip_of_flex_calls_alone_has_unknown_exactness(
             "T,06:00:00,10:00:00,600,0\n",
         )
     )
-    [service] = _services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0))
+    [service] = expanded(_services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0)))
     assert (
         service.trip_id,
         service.exact_times,
@@ -512,7 +543,7 @@ def test_a_repetition_at_the_service_day_start_keeps_its_windows(
             "T,00:00:00,00:01:00,600,x\n",
         )
     )
-    [service] = _services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0))
+    [service] = expanded(_services(_build(tmp_path, feed), Circle(0.0, 0.0, 10.0)))
     assert (
         service.trip_id,
         service.exact_times,
