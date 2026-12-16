@@ -564,11 +564,8 @@ async def test_stations_nearest_arguments(handle: TransitFeedHandle) -> None:
         handle.stations_nearest(34.05, -118.25, limit=-1)
     with pytest.raises(ValueError, match="limit"):
         handle.stations_nearest(math.nan, 0.0, limit=-1)
-    for latitude in (90.000001, -91.0, 1e300):
-        with pytest.raises(ValueError, match="latitude"):
-            handle.stations_nearest(latitude, 0.0)
-        with pytest.raises(ValueError, match="latitude"):
-            handle.stations_nearest(latitude, 0.0, limit=0)
+    with pytest.raises(ValueError, match="limit"):
+        handle.stations_nearest(91.0, 0.0, limit=-1)
 
 
 @pytest.mark.parametrize(
@@ -580,13 +577,20 @@ async def test_stations_nearest_arguments(handle: TransitFeedHandle) -> None:
         (-math.inf, 0.0),
         (0.0, math.inf),
         (0.0, -math.inf),
+        (90.000001, 0.0),
+        (math.nextafter(90.0, 91.0), 0.0),
+        (-91.0, 0.0),
+        (1e300, 0.0),
+        (-1.7e308, 0.0),
     ],
 )
-async def test_a_centre_that_is_not_finite_is_near_no_station(
+async def test_a_centre_that_is_no_place_is_near_no_station(
     handle: TransitFeedHandle, latitude: float, longitude: float
 ) -> None:
-    """As a circle about it holds no stop, however large (in_circle)."""
+    """A coordinate that isn't finite, or a latitude past a pole, is no
+    place: as a circle about it holds no stop, however large (in_circle)."""
     assert handle.stations_nearest(latitude, longitude) == []
+    assert handle.stations_nearest(latitude, longitude, limit=0) == []
     assert handle.stations_nearest(latitude, longitude, limit=3) == []
     assert _whole_globe(handle, latitude, longitude, None) == []
 

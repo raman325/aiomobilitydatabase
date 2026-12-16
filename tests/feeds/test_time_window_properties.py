@@ -19,6 +19,7 @@ against an oracle built from the raw feed files.
 
 import asyncio
 import csv
+import dataclasses
 import io
 import zipfile
 from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
@@ -35,12 +36,13 @@ from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
 from aiomobilitydatabase.feeds.models import (
     ArrivalsQuery,
+    PickupDropOffType,
     StopArrival,
     TripQuery,
     UpcomingTrip,
 )
 from aiomobilitydatabase.feeds.rt import TripUpdateEntry
-from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.static_index import StaticIndex, TripCall
 from aiomobilitydatabase.feeds.transit import (
     TransitFeedHandle,
     _board_settles,
@@ -49,6 +51,8 @@ from aiomobilitydatabase.feeds.transit import (
     _horizons,
 )
 
+from tests.feeds._blank import trim
+from tests.feeds.repetitions import concrete_trip_ids, run_slot, start_slots
 from tests.feeds.test_properties import _index_from_zip_bytes, _random_gtfs_zip
 
 _SETTINGS = settings(
@@ -123,10 +127,16 @@ def _anchor(index: StaticIndex) -> tuple[str, list[str]]:
     ``_random_gtfs_zip`` guarantees the first trip's first two stop_times
     rows reference real ids, which is where non-empty answers come from.
     """
-    rows = index._conn.execute(
-        "SELECT t.source_trip_id, st.stop_id FROM stop_times st "
-        "JOIN trips t ON t.id = st.trip_id ORDER BY st.rowid LIMIT 2"
-    ).fetchall()
+    # A frequency template's calls are kept apart, so its trip anchors only
+    # a feed whose every timed trip repeats.
+    rows = (
+        index._conn.execute(
+            "SELECT trip_id, stop_id FROM stop_times ORDER BY rowid LIMIT 2"
+        ).fetchall()
+        or index._conn.execute(
+            "SELECT trip_id, stop_id FROM template_stop_times ORDER BY rowid LIMIT 2"
+        ).fetchall()
+    )
     if not rows:
         reject()
     return rows[0][0], [stop_id for _, stop_id in rows]
@@ -169,9 +179,15 @@ async def _uncapped[T](
 
     # Every day back to the feed's longest stop time, plus two: reaches
     # every run whatever the clocks do -- no reasoning about day starts.
+    # A frequency template's calls repeat no later than its rows' ends
+    # carry them: each repetition starts before its row's end_time.
     longest = index._conn.execute(
-        "SELECT MAX(MAX(COALESCE(arrival_secs, 0), COALESCE(departure_secs, 0))) "
-        "FROM stop_times"
+        "SELECT MAX(secs) FROM ("
+        " SELECT MAX(COALESCE(arrival_secs, 0), COALESCE(departure_secs, 0)) AS secs"
+        " FROM stop_times UNION ALL"
+        " SELECT MAX(COALESCE(st.arrival_secs, 0), COALESCE(st.departure_secs, 0))"
+        " - f.anchor_secs + f.end_secs"
+        " FROM template_stop_times st JOIN frequencies f ON f.trip_id = st.trip_id)"
     ).fetchone()[0]
     look_back = timedelta(days=(longest or 0) // 86_400 + 2)
 
@@ -185,65 +201,8 @@ async def _uncapped[T](
     def no_long_reach(*_a: object) -> set[date]:
         return set()
 
-    async def naive_detours(
-        updates: Any,
-        modifications: Sequence[Any],
-        *,
-        rt_stops: Any,
-        stops_by_id: Any,
-        wanted_stops: Any,
-        window: Any,
-    ) -> list[Any]:
-        # Every named run, rebuilt on its own day: no relevance filter, no
-        # template, no shifting.
-        if not modifications:
-            return []
-        removed = (
-            updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
-        )
-        source_ids = sorted({trip for mod in modifications for trip in mod.trip_ids})
-        concrete = index.concrete_trip_ids(source_ids)
-        plain_starts = index.plain_trip_starts(source_ids)
-        runs = {
-            (trip_id, service_date)
-            for mod in modifications
-            for source_id in mod.trip_ids
-            for trip_id in concrete.get(source_id, ())
-            for service_date in mod.service_dates
-        }
-        no_update = TripUpdateEntry(
-            stop_updates=(), delay_seconds=None, vehicle_id=None
-        )
-        trips: list[Any] = []
-        for instance in index.instance_trip_calls(sorted(runs)):
-            source = instance.source_trip_id
-            applicable = transit_module._applicable(
-                modifications,
-                source,
-                instance.service_date,
-                instance.start_secs
-                if instance.start_secs is not None
-                else plain_starts.get(source),
-            )
-            run = (source, instance.service_date, instance.start_secs)
-            if not applicable or run in removed:
-                continue  # a removed or replaced run is not rebuilt
-            calls = transit_module._modified_calls(
-                instance, applicable, rt_stops, stops_by_id
-            )
-            if calls == instance.calls or not transit_module._run_reaches(
-                calls, window
-            ):
-                continue
-            trips.append(
-                transit_module._detoured_run(
-                    instance, calls, updates.trips.pop(run, no_update)
-                )
-            )
-        return trips
-
     handle._addressed_runs = nothing_up_front  # type: ignore[method-assign]
-    handle._detoured_runs = naive_detours  # type: ignore[method-assign]
+    naive_detoured_runs(handle)
     index._scan_start = generous_look_back  # type: ignore[method-assign]
     index._scan_end = to_the_window_s_end  # type: ignore[method-assign]
     index._long_reach_days = no_long_reach  # type: ignore[method-assign]
@@ -255,15 +214,300 @@ async def _uncapped[T](
         transit_module._horizons = _horizons
         del handle._addressed_runs
         del handle._detoured_runs
+        del handle._detours
         del index._scan_start
         del index._scan_end
         del index._long_reach_days
 
 
+# A call being rebuilt, its arrival and departure in whole seconds after
+# its run's day start (see rebuilt_reference).
+_Row = tuple[TripCall, int | None, int | None]
+
+
+def _named_call(
+    rows: Sequence[_Row], stop_sequence: int | None, stop_id: str | None
+) -> int | None:
+    """Return where among ``rows``'s own calls a StopSelector names one.
+
+    By its stop_sequence -- the first call with it, whose stop must be
+    ``stop_id`` where one is given too -- else by a stop the trip visits
+    once; None if none.
+    """
+    own = [n for n, (call, _a, _d) in enumerate(rows) if not call.replacement]
+    if stop_sequence is not None:
+        found = [n for n in own if rows[n][0].stop_sequence == stop_sequence]
+        if not found or stop_id not in (None, rows[found[0]][0].stop_id):
+            return None
+        return found[0]
+    visits = [n for n in own if stop_id is not None and rows[n][0].stop_id == stop_id]
+    return visits[0] if len(visits) == 1 else None
+
+
+def _span(
+    rows: Sequence[_Row], modification: Any, *, by_sequence: bool
+) -> tuple[int, int | None] | None:
+    """Return the calls a modification's selectors name: start, and end.
+
+    ``by_sequence``: by their stop_sequences alone (as resolved). None
+    where the start names none, or an end names none or one before it.
+    """
+    start = _named_call(
+        rows,
+        modification.start_stop_sequence,
+        None if by_sequence else modification.start_stop_id,
+    )
+    if start is None:
+        return None
+    if modification.end_stop_sequence is None and (
+        by_sequence or modification.end_stop_id is None
+    ):
+        return start, None
+    end = _named_call(
+        rows,
+        modification.end_stop_sequence,
+        None if by_sequence else modification.end_stop_id,
+    )
+    if end is None or end < start:
+        return None
+    return start, end
+
+
+def _applied(
+    rows: list[_Row], modification: Any, placed: Callable[[str], bool]
+) -> list[_Row]:
+    """Return ``rows`` with one resolved modification applied, in seconds."""
+    span = _span(rows, modification, by_sequence=True)
+    if span is None:
+        return rows
+    start, end = span
+    if end is None:
+        kept = resume = start if modification.replacements else start + 1
+    else:
+        kept, resume = start, end + 1
+    reference, arrival, departure = rows[start - 1 if start else start]
+    anchor = arrival if arrival is not None else departure
+    inserted: list[_Row] = []
+    for offset, replacement in enumerate(modification.replacements):
+        travel = replacement.travel_time_to_stop
+        if not placed(replacement.stop_id) or travel is None or anchor is None:
+            continue
+        call = TripCall(
+            stop_sequence=reference.stop_sequence * 1000 + offset + 1,
+            stop_id=replacement.stop_id,
+            arrival=None,
+            departure=None,
+            pickup_type=PickupDropOffType.REGULAR,
+            drop_off_type=PickupDropOffType.REGULAR,
+            timepoint_exact=True,
+            stop_headsign=None,
+            replacement=True,
+        )
+        inserted.append((call, anchor + travel, anchor + travel))
+    delay = modification.propagated_delay_seconds
+    return (
+        rows[:kept]
+        + inserted
+        + [
+            (
+                call,
+                None if arrival is None else arrival + delay,
+                None if departure is None else departure + delay,
+            )
+            for call, arrival, departure in rows[resume:]
+        ]
+    )
+
+
+def rebuilt_reference(
+    instance: Any, modifications: Sequence[Any], rt_stops: Any, static_stops: Any
+) -> list[TripCall]:
+    """Return ``instance``'s calls as one entity's ``modifications`` rebuild them.
+
+    The reference for every lazy rebuild, its time arithmetic its own:
+    each time is whole seconds after the run's day start, moved as plain
+    integers through every modification, and given an instant only at
+    the end -- lost only if that final value has none, a replacement
+    with none dropped. Selectors are resolved against the trip's own
+    calls first, dropping a modification naming none or ending before its
+    start; the rest apply latest span first, equal starts in feed order,
+    each by the stop_sequences its selectors named. Replacements are
+    timed from the call before the span (the span's first where it
+    starts the trip), by arrival else departure; the delay moves the
+    calls after the span -- after the start where nothing is replaced or
+    inserted.
+    """
+    base = instance.day_start_utc
+    second = timedelta(seconds=1)
+    rows: list[_Row] = [
+        (
+            call,
+            None if call.arrival is None else (call.arrival - base) // second,
+            None if call.departure is None else (call.departure - base) // second,
+        )
+        for call in instance.calls
+    ]
+    named = []
+    for modification in modifications:
+        span = _span(rows, modification, by_sequence=False)
+        if span is not None:
+            start, end = span
+            named.append(
+                (
+                    start,
+                    dataclasses.replace(
+                        modification,
+                        start_stop_sequence=rows[start][0].stop_sequence,
+                        start_stop_id=None,
+                        end_stop_sequence=None
+                        if end is None
+                        else rows[end][0].stop_sequence,
+                        end_stop_id=None,
+                    ),
+                )
+            )
+    if not named:
+        return list(instance.calls)
+
+    def placed(stop_id: str) -> bool:
+        return stop_id in rt_stops or stop_id in static_stops
+
+    for _start, modification in sorted(named, key=lambda found: found[0], reverse=True):
+        rows = _applied(rows, modification, placed)
+
+    def instant(secs: int | None) -> datetime | None:
+        if secs is None:
+            return None
+        try:
+            return base + timedelta(seconds=secs)
+        except OverflowError:
+            return None
+
+    return [
+        dataclasses.replace(
+            call, arrival=instant(arrival), departure=instant(departure)
+        )
+        for call, arrival, departure in rows
+        if not call.replacement or instant(arrival) is not None
+    ]
+
+
+def naive_detoured_runs(handle: TransitFeedHandle) -> None:
+    """Make ``handle`` build every detoured run up front, naively.
+
+    Every run a detour names, rebuilt on its own day: no relevance filter,
+    no reference run, no search by date -- each entity's trips times its
+    dates, walked, every repetition of a trip listed, and each run's
+    entity found by scanning them all for the last naming it. Nothing is
+    left to rebuild as a query goes, so a lazy rebuild must answer the
+    same. It hands the query no families, so none of the lazy machinery
+    runs at all: no read leaves a run's schedule out (``skips``), no
+    query rebuilds one (``cover``), no detour bounds a scan (``ceiling``)
+    and no scope reads one (``every_run``). Each scheduled row a detour
+    hides is hidden as any realtime trip hides the run it ``replaces``.
+    Alert scopes read where the built runs call, and where every other
+    entity naming one of them sends it, as that entity rebuilds it on its
+    day. The real method still runs, and must find no detoured run
+    TripUpdates address that this one missed. Undone by deleting
+    ``handle._detoured_runs`` and ``handle._detours``.
+    """
+    index = handle._index
+    original = TransitFeedHandle._detoured_runs.__get__(handle)
+    original_detours = TransitFeedHandle._detours.__get__(handle)
+    # Every entity's rebuild of each run it names that a later one takes.
+    overridden: list[Any] = []
+
+    async def every_run(
+        updates: Any,
+        owners: Any,
+        *,
+        rt_stops: Any,
+        stops_by_id: Any,
+        wanted_stops: Any,
+        window: Any,
+    ) -> tuple[dict[Any, Any], list[Any]]:
+        claims = owners.claims
+        removed = (
+            updates.canceled_trips | updates.deleted_trips | updates.replaced_trips
+        )
+        source_ids = sorted({trip for claim in claims for trip in claim.trip_ids})
+        concrete = concrete_trip_ids(index, source_ids)
+        plain_starts = index.plain_trip_starts(source_ids)
+        slots = start_slots(index, source_ids)
+        runs = {
+            (trip_id, service_date)
+            for claim in claims
+            for source_id in claim.trip_ids
+            for trip_id in concrete.get(source_id, ())
+            for service_date in claim.dates
+        }
+        no_update = TripUpdateEntry(
+            stop_updates=(), delay_seconds=None, vehicle_id=None
+        )
+        built: dict[Any, Any] = {}
+        overridden.clear()
+        for instance in index.instance_trip_calls(sorted(runs)):
+            source = instance.source_trip_id
+            day = instance.service_date
+            slot = run_slot(slots, plain_starts, source, instance.start_secs)
+            naming = [
+                claim
+                for claim in claims
+                if source in claim.trip_ids and day in claim.days and claim.names(slot)
+            ]
+            run = (source, day, instance.start_secs)
+            if not naming or run in removed:
+                continue  # a removed or replaced run is not rebuilt
+            *others, owner = naming
+            for claim in others:
+                calls = rebuilt_reference(
+                    instance, claim.modifications, rt_stops, stops_by_id
+                )
+                if calls != instance.calls:
+                    overridden.append(
+                        transit_module._detoured_run(instance, calls, no_update)
+                    )
+            calls = rebuilt_reference(
+                instance, owner.modifications, rt_stops, stops_by_id
+            )
+            if calls == instance.calls:
+                continue
+            if not transit_module._run_reaches(calls, window):
+                # Outside the window it shows no call, but it still stands
+                # in place of its schedule.
+                calls = []
+            built[run] = transit_module._detoured_run(
+                instance, calls, updates.trips.pop(run, no_update)
+            )
+        found, _families = await original(
+            updates,
+            owners,
+            rt_stops=rt_stops,
+            stops_by_id=stops_by_id,
+            wanted_stops=wanted_stops,
+            window=window,
+        )
+        missed = {key for key, trip in found.items() if trip is not None}
+        assert not missed, missed
+        return built, []  # nothing left to rebuild lazily, nor to hide
+
+    async def detours(*args: Any, **kwargs: Any) -> Any:
+        found = await original_detours(*args, **kwargs)
+
+        async def every_entity_s_run() -> list[Any]:
+            return list(overridden)
+
+        found.every_run = every_entity_s_run
+        return found
+
+    handle._detoured_runs = every_run  # type: ignore[method-assign]
+    handle._detours = detours  # type: ignore[method-assign]
+
+
 def _trip_ids(index: StaticIndex) -> list[str]:
     """Producer-facing trip ids, the anchor's first."""
     anchor = _anchor(index)[0]
-    rows = index._conn.execute("SELECT DISTINCT source_trip_id FROM trips")
+    rows = index._conn.execute("SELECT id FROM trips")
     return [anchor, *sorted(row[0] for row in rows if row[0] != anchor)]
 
 
@@ -421,9 +665,14 @@ def _with_lead(
     if lead is None:
         return entities, []
     anchor_stop = _anchor(index)[1][0]
-    sequence = index._conn.execute(
-        "SELECT stop_sequence FROM stop_times ORDER BY rowid LIMIT 1"
-    ).fetchone()[0]
+    sequence = (
+        index._conn.execute(
+            "SELECT stop_sequence FROM stop_times ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        or index._conn.execute(
+            "SELECT stop_sequence FROM template_stop_times ORDER BY rowid LIMIT 1"
+        ).fetchone()
+    )[0]
     if lead[0] == "shift":
         spec: tuple[Any, ...] = ("trip_delay", 0, lead[1], lead[2], None)
         stops = [anchor_stop]
@@ -624,7 +873,10 @@ def _run[T](
                     return [message]
 
                 handle._fetch_entity_messages = fetch  # type: ignore[method-assign]
-            return await body(handle)
+            try:
+                return await body(handle)
+            finally:
+                handle.close()  # the index it holds now, a swapped-in one included
 
     try:
         return asyncio.run(scenario())
@@ -1044,7 +1296,7 @@ def test_runs_tied_on_every_sorted_field_keep_the_earlier_run_first() -> None:
 
 def _secs(cell: str) -> int | None:
     """An independent GTFS time parser: H:MM:SS, hours past 24 allowed."""
-    parts = cell.strip().split(":")
+    parts = trim(cell).split(":")
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
         return None
     hours, minutes, seconds = (int(part) for part in parts)

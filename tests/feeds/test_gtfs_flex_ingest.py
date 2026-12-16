@@ -24,6 +24,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
+from aiomobilitydatabase.feeds.geo import Circle
 from aiomobilitydatabase.feeds.models import (
     BookingRule,
     BookingType,
@@ -35,6 +36,7 @@ from aiomobilitydatabase.feeds.static_index import StaticIndex, repetition_trip_
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _Loaded, _Snapshot
 
 from tests.feeds.fixtures import build_flex_gtfs_zip_bytes
+from tests.feeds.on_demand import repeated_rows
 from tests.feeds.test_gtfs_schedule_conformance import _build, _feed, _zip
 from tests.feeds.test_time_window_properties import _run
 
@@ -479,6 +481,50 @@ def test_a_name_that_is_no_text_reads_as_none(tmp_path: Path) -> None:
     index.close()
 
 
+def test_a_features_id_and_text_are_read_as_csv_cells_are(tmp_path: Path) -> None:
+    """Trimmed of every character at or below U+0020, and absent when
+    blank: the padded id is the zone the stop_times cell ``Z1`` names, so
+    the call at it is found; a name of spaces is no name; other Unicode
+    whitespace is the text's own."""
+    feature = _zone(
+        "\t Z1\x00 ",
+        properties={"stop_name": " \x1f ", "stop_desc": "\u3000Far "},
+    )
+    files = _with_zones(
+        _collection(feature),
+        stop_times="trip_id,stop_id,location_id,start_pickup_drop_off_window,"
+        "end_pickup_drop_off_window,stop_sequence\n"
+        "T,,Z1,08:00:00,09:00:00,1\n",
+    )
+    index = _build(tmp_path, files)
+    assert [
+        (location.id, location.name, location.description)
+        for location in index.flex_locations()
+    ] == [("Z1", None, "\u3000Far")]
+
+    async def body(handle: TransitFeedHandle) -> list[tuple[str, str | None]]:
+        services = await handle.get_on_demand_services(Circle(0.5, 0.5, 10.0))
+        return [(service.trip_id, service.location_id) for service in services]
+
+    assert _run(index, body) == [("T", "Z1")]
+
+
+def test_a_padded_zone_id_repeats_the_plain_one(tmp_path: Path) -> None:
+    """Ids are compared once trimmed: the last Feature wins, as for any
+    repeated id."""
+    index = _build(
+        tmp_path,
+        _with_zones(
+            _collection(
+                _zone("Z", properties={"stop_name": "first"}),
+                _zone(" Z ", properties={"stop_name": "second"}),
+            )
+        ),
+    )
+    assert [(loc.id, loc.name) for loc in index.flex_locations()] == [("Z", "second")]
+    index.close()
+
+
 def test_a_zones_file_with_a_byte_order_mark_loads(tmp_path: Path) -> None:
     feed = _with_zones("\ufeff" + json.dumps(_collection(_zone())))
     index = _build(tmp_path, feed)
@@ -555,6 +601,8 @@ def test_booking_rule_cells_parse_leniently_and_are_kept_as_stated(
 # -- Property strategies ------------------------------------------------------
 
 _IDS = st.sampled_from(["A", "B", "C", "D"])
+# Padding a GeoJSON id or text may carry: what a CSV cell's trimming drops.
+_PADDING = st.text(st.sampled_from(["\x00", "\t", "\x1f", " "]), max_size=2)
 
 
 @st.composite
@@ -613,13 +661,13 @@ def _valid_features(draw: st.DrawFn) -> tuple[dict[str, Any], FlexLocation]:
     zone_id = draw(_IDS)
     feature = {
         "type": "Feature",
-        "id": zone_id,
+        "id": draw(_PADDING) + zone_id + draw(_PADDING),
         "properties": {} if name is None else {"stop_name": name},
         "geometry": geometry,
     }
     location = FlexLocation(
         id=zone_id,
-        name=name or None,
+        name=None if name is None else name.strip(_GTFS_SPACES) or None,
         description=None,
         polygons=tuple(
             FlexPolygon(
@@ -651,6 +699,7 @@ def _invalid_features(draw: st.DrawFn) -> dict[str, Any]:
         st.sampled_from(
             [
                 "no id",
+                "blank id",
                 "number id",
                 "point",
                 "unclosed",
@@ -677,6 +726,8 @@ def _invalid_features(draw: st.DrawFn) -> dict[str, Any]:
         part.append(list(part[0]))
     elif how == "no id":
         del feature["id"]
+    elif how == "blank id":
+        feature["id"] = draw(_PADDING)
     elif how == "number id":
         feature["id"] = 1
     elif how == "point":
@@ -691,8 +742,9 @@ def _invalid_features(draw: st.DrawFn) -> dict[str, Any]:
 def _zones_documents(
     draw: st.DrawFn,
 ) -> tuple[dict[str, Any], list[FlexLocation]]:
-    """A FeatureCollection, and the zones it must load as: by id, the last
-    Feature with an id claiming it (an invalid one leaving no zone)."""
+    """A FeatureCollection, and the zones it must load as: by id (trimmed),
+    the last Feature with an id claiming it (an invalid one leaving no
+    zone; a blank id is none)."""
     entries = draw(
         st.lists(
             st.one_of(
@@ -704,8 +756,10 @@ def _zones_documents(
     )
     claims: dict[str, FlexLocation | None] = {}
     for feature, location in entries:
-        if isinstance(feature.get("id"), str):
-            claims[feature["id"]] = location
+        if isinstance(zone_id := feature.get("id"), str) and (
+            zone_id := zone_id.strip(_GTFS_SPACES)
+        ):
+            claims[zone_id] = location
     document = _collection(*(feature for feature, _ in entries))
     return document, [
         location
@@ -739,12 +793,14 @@ _TYPE_CELLS = st.one_of(
     ),
     st.sampled_from([("", None), ("real", None)]),
 )
-# Text survives a CSV round trip except a bare carriage return (read as a
-# newline) and control characters.
+# Text survives a CSV round trip but for control characters, and loses
+# the spaces around it (GTFS: extra spaces "should be removed"; every
+# character at or below U+0020, as MobilityData's validator trims): a cell
+# of those alone is blank.
+_GTFS_SPACES = "".join(map(chr, range(0x21)))
 _TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), max_size=6)
-_TEXT_CELLS = _TEXT.map(lambda text: (text, text or None))
-# An id cell of whitespace alone is blank.
-_ID_CELLS = _TEXT.map(lambda text: (text, text if text.strip() else None))
+_TEXT_CELLS = _TEXT.map(lambda text: (text, text.strip(_GTFS_SPACES) or None))
+_ID_CELLS = _TEXT_CELLS
 
 _NOTICE_COLUMNS = (
     "prior_notice_duration_min",
@@ -802,7 +858,7 @@ def _booking_rules_files(draw: st.DrawFn) -> tuple[str, list[BookingRule]]:
         unreadable = tuple(
             column
             for column in _NOTICE_COLUMNS
-            if row.get(column, "").strip() and values[column] is None
+            if row.get(column, "").strip(_GTFS_SPACES) and values[column] is None
         )
         if rule_id:
             expected[rule_id] = BookingRule(
@@ -826,7 +882,11 @@ def _location_group_files(
             max_size=8,
         )
     )
-    names = {group_id: name or None for group_id, name in groups if group_id}
+    names = {
+        group_id: name.strip(_GTFS_SPACES) or None
+        for group_id, name in groups
+        if group_id
+    }
     stops: dict[str, dict[str, None]] = {}
     for group_id, stop_id in members:
         if group_id and stop_id:
@@ -996,10 +1056,10 @@ def test_every_repetition_carries_the_templates_flex_calls_shifted(
     files, expected = feed
     with tempfile.TemporaryDirectory() as directory:
         index = _build(Path(directory), files)
-    stored = index._conn.execute(
-        "SELECT trip_id, stop_sequence, start_window_secs, end_window_secs "
-        "FROM flex_stop_times"
-    ).fetchall()
+    stored = [
+        (row.trip_id, row.stop_sequence, row.start_window_secs, row.end_window_secs)
+        for row in repeated_rows(index.on_demand_rows(["Z"], [], []))
+    ]
     assert sorted(stored, key=repr) == expected
     index.close()
 

@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import zipfile
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
@@ -30,6 +31,9 @@ from aiomobilitydatabase.feeds.rt import stated_copy_calls, trip_updates_from_me
 from aiomobilitydatabase.feeds.static_index import StaticIndex, TripCall
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle, _run_calls
 
+from tests.feeds._blank import is_blank
+from tests.feeds.on_demand import repeated_rows
+from tests.feeds.repetitions import concrete_trip_ids
 from tests.feeds.test_gtfs_rt_conformance import _detour, _run_feeds
 from tests.feeds.test_gtfs_schedule_conformance import (
     _MIDNIGHT,
@@ -109,6 +113,27 @@ def _flex_rows(index: StaticIndex) -> list[tuple[object, ...]]:
         "start_window_secs, end_window_secs, pickup_type, drop_off_type "
         "FROM flex_stop_times ORDER BY trip_id, stop_sequence"
     ).fetchall()
+
+
+def _zone_calls(index: StaticIndex) -> list[tuple[object, ...]]:
+    """Every Flex call serving the zone Z -- each repetition's -- in order.
+
+    A frequency trip's call is one row carrying its rows: written out here.
+    """
+    return sorted(
+        (
+            row.trip_id,
+            row.stop_sequence,
+            row.stop_id,
+            row.location_id,
+            row.location_group_id,
+            row.start_window_secs,
+            row.end_window_secs,
+            row.pickup_type,
+            row.drop_off_type,
+        )
+        for row in repeated_rows(index.on_demand_rows(["Z"], [], []))
+    )
 
 
 # -- stops.txt is optional when zones are defined -----------------------------
@@ -216,10 +241,11 @@ def test_a_frequency_template_anchors_on_its_first_fixed_call(tmp_path: Path) ->
         ("T#21600", _MIDNIGHT.replace(hour=6)),
         ("T#22200", _MIDNIGHT.replace(hour=6, minute=10)),
     ]
-    assert _flex_rows(index) == [
+    assert _zone_calls(index) == [
         ("T#21600", 0, None, "Z", None, 10800, 14400, 2, 1),
         ("T#22200", 0, None, "Z", None, 11400, 15000, 2, 1),
     ]
+    assert _flex_rows(index) == []
     index.close()
 
 
@@ -239,7 +265,7 @@ def test_a_window_first_trip_anchors_on_its_first_timed_call(tmp_path: Path) -> 
     assert [(row[0], row[3]) for row in _board(index, ["S1"])] == [
         ("T#21600", _MIDNIGHT.replace(hour=6)),
     ]
-    assert _flex_rows(index) == [
+    assert _zone_calls(index) == [
         ("T#21600", 1, None, "Z", None, 25200 - 7800, 28200 - 7800, 2, 1)
     ]
     index.close()
@@ -302,7 +328,8 @@ def test_the_kept_trip_never_shows_its_untimed_stop(tmp_path: Path) -> None:
     feed = _around_untimed(
         "trip_id,start_time,end_time,headway_secs\nT,06:00:00,07:00:00,600\n"
     )
-    assert _board(_build(tmp_path, feed), ["S0"], hours=48) == []
+    with closing(_build(tmp_path, feed)) as index:
+        assert _board(index, ["S0"], hours=48) == []
 
 
 @pytest.mark.parametrize(
@@ -380,15 +407,17 @@ def test_a_frequency_template_repeats_keeps_or_fails_by_its_shape(
             "SELECT id, exact_times FROM trips ORDER BY id"
         ).fetchall()
         if anchored:
-            assert [trip_id for trip_id, _ in trips] == [
-                "T",
-                "T#21600",
-                "T#22200",
-                "T#22800",
-                "T#23400",
-                "T#24000",
-                "T#24600",
-            ]
+            assert concrete_trip_ids(index, ["T"]) == {
+                "T": [
+                    "T",
+                    "T#21600",
+                    "T#22200",
+                    "T#22800",
+                    "T#23400",
+                    "T#24000",
+                    "T#24600",
+                ]
+            }
         else:
             assert trips == [("T", None)]
             assert index._conn.execute(
@@ -634,7 +663,7 @@ def _flex_row(
 
 def _stored_flex(row: dict[str, str]) -> tuple[object, ...] | None:
     """The flex_stop_times record a drawn row should become, if any."""
-    stop_id = row.get("stop_id", "").strip() and row["stop_id"]
+    stop_id = not is_blank(row.get("stop_id", "")) and row["stop_id"]
     flex = any(
         row[column]
         for column in (
@@ -673,16 +702,18 @@ def _csv(fieldnames: list[str], rows: list[dict[str, str]]) -> str:
 def _without_flex(
     outcome: dict[str, list[tuple[object, ...]]] | str,
 ) -> tuple[object, list[tuple[object, ...]]]:
-    """Split an outcome into everything but flex_stop_times, and that.
+    """Split an outcome into everything but the Flex calls, and those.
 
-    The zones the Flex rows name (locations.geojson, which only the Flex
-    feed ships) are dropped too: no fixed-route query reads them.
+    The Flex calls are flex_stop_times and template_flex_stop_times (a
+    frequency trip's). The zones the Flex rows name (locations.geojson,
+    which only the Flex feed ships) are dropped too: no fixed-route query
+    reads them.
     """
     if isinstance(outcome, str):
         return outcome, []
     rest = dict(outcome)
     del rest["locations"]
-    return rest, rest.pop("flex_stop_times")
+    return rest, [*rest.pop("flex_stop_times"), *rest.pop("template_flex_stop_times")]
 
 
 _REPEAT = "repeats stop_sequence"
@@ -769,7 +800,7 @@ def test_flex_rows_change_no_fixed_route_answer(
     stored_calls = [
         (row["trip_id"], int(row["stop_sequence"]))
         for row in fixed
-        if row["stop_id"].strip()
+        if not is_blank(row["stop_id"])
     ] + [call[:2] for row in flex if (call := _stored_flex(row)) is not None]
     repeats = len(stored_calls) != len(set(stored_calls))
     event(f"a stop_sequence repeats: {repeats}")

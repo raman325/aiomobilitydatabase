@@ -6,11 +6,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from aiomobilitydatabase.feeds.exceptions import FeedParseError
-from aiomobilitydatabase.feeds.static_index import StaticIndex
+from aiomobilitydatabase.feeds.static_index import (
+    StaticIndex,
+    _FrequencyRow,
+    _less,
+    _Repetitions,
+)
 
+from tests.feeds._steps import steps_taken
 from tests.feeds.fixtures import build_frequencies_gtfs_zip_bytes
+from tests.feeds.test_gtfs_schedule_conformance import _build, _feed
 
 DATASET = "mdb-100-202607310000"
 TZ = "America/Los_Angeles"
@@ -230,3 +239,142 @@ def test_frequency_template_without_anchor_raises(tmp_path: Path) -> None:
     zip_path.write_bytes(buf.getvalue())
     with pytest.raises(FeedParseError, match="anchor"):
         StaticIndex.build(zip_path, ":memory:", DATASET, "UTC")
+
+
+_ROW = st.tuples(
+    st.integers(0, 60),
+    st.integers(1, 60),
+    st.integers(1, 15),
+    st.sampled_from([0, 1, None]),
+).map(lambda cells: _FrequencyRow(cells[0], cells[0] + cells[1], cells[2], cells[3]))
+_SECS = st.integers(-5, 130)
+
+
+@given(
+    st.lists(_ROW, max_size=8),
+    st.none() | _SECS,
+    st.none() | _SECS,
+    _SECS,
+    st.lists(_SECS, max_size=8, unique=True).map(sorted),
+)
+# A start at a slot's very end names the next repetition, not this one.
+@example([_FrequencyRow(0, 20, 10, 0)], None, None, 0, [0, 10])
+# A name between slots leads to the next repetition, starting at hi itself.
+@example([_FrequencyRow(0, 30, 10, 1)], None, 10, 0, [5, 10])
+# The search stops past hi, and starts at lo itself (a name at lo counts).
+@example([_FrequencyRow(0, 30, 10, 1)], None, 5, 0, [10])
+@example([_FrequencyRow(0, 30, 10, 1)], 10, None, 0, [10])
+def test_repetitions_answer_as_their_rows_read_one_by_one(
+    rows: list[_FrequencyRow],
+    lo: int | None,
+    hi: int | None,
+    secs: int,
+    named: list[int],
+) -> None:
+    """Rows overlapping, repeated or not, every question answers what
+    reading each row in file order answers: the first listed row holding a
+    start makes it -- that very row, its exact_times and headway the
+    repetition's."""
+    repetitions = _Repetitions("T", 0, tuple(rows))
+
+    def maker(start: int) -> _FrequencyRow | None:
+        return next((row for row in rows if row.holds(start)), None)
+
+    every = [start for start in range(130) if maker(start) is not None]
+
+    def slot_end(start: int) -> int:
+        """Only an exact_times=0 repetition's slot spans its headway, cut
+        at the next start."""
+        row = maker(start)
+        assert row is not None
+        if row.exact_times != 0:
+            return start + 1
+        following = [later for later in every if later > start]
+        return min([start + row.headway, *following[:1]])
+
+    found = repetitions.starts(lo, hi)
+    expected = [
+        (start, maker(start))
+        for start in every
+        if (lo is None or start >= lo) and (hi is None or start <= hi)
+    ]
+    assert found == expected
+    assert all(row is made for (_, row), (_, made) in zip(found, expected, strict=True))
+    assert repetitions.row_of(secs) is maker(secs)
+    assert repetitions.latest_by(secs) == max(
+        (start for start in every if start <= secs), default=None
+    )
+    assert repetitions.latest_by(None) == max(every, default=None)
+    assert repetitions.earliest_from(secs) == min(
+        (start for start in every if start >= secs), default=None
+    )
+    assert [repetitions.slot_end(start) for start in every] == [
+        slot_end(start) for start in every
+    ]
+    named_starts = [
+        start
+        for start in every
+        if any(start <= name < slot_end(start) for name in named)
+    ]
+    assert list(repetitions.named_by(named)) == named_starts
+    # Bounded, it answers the unbounded answer cut to [lo, hi].
+    assert list(repetitions.named_by(named, lo, hi)) == [
+        start
+        for start in named_starts
+        if (lo is None or start >= lo) and (hi is None or start <= hi)
+    ]
+
+
+def test_a_trip_of_many_frequency_rows_answers_at_once(tmp_path: Path) -> None:
+    """16,000 rows of one repetition each: three days of departures read each
+    row reaching the window once, never each row against every other
+    (about 540 steps a row; against every other, past 6,000)."""
+
+    def clock(secs: int) -> str:
+        return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+
+    rows = "".join(f"T,{clock(n * 15)},{clock(n * 15 + 1)},60\n" for n in range(16_000))
+    feed = _feed(frequencies="trip_id,start_time,end_time,headway_secs\n" + rows)
+    index = _build(tmp_path, feed)
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    departures, _steps = steps_taken(
+        lambda: index.upcoming_departures(["S0"], None, now, timedelta(hours=72), 1),
+        budget=1000 * 16_000,
+    )
+    index.close()
+    assert [departure.departure for departure in departures] == [now]
+
+
+_RANGE = st.tuples(st.integers(-3, 25), st.integers(-3, 25))
+
+
+@given(
+    st.integers(0, 20), st.none() | st.integers(-2, 22), st.lists(_RANGE, max_size=4)
+)
+def test_a_range_less_skipped_ranges_is_what_is_left(
+    first: int, last: int | None, skip: list[tuple[int, int]]
+) -> None:
+    """The parts left are apart, ascending, and hold exactly the seconds of
+    the range no skipped range holds -- a skipped range ending before it
+    starts holding none."""
+    parts = _less(first, last, skip)
+    top = 30 if last is None else last
+    held = [
+        secs for lo, hi in parts for secs in range(lo, (top if hi is None else hi) + 1)
+    ]
+    assert held == sorted(set(held))
+    assert held == [
+        secs
+        for secs in range(first, top + 1)
+        if not any(lo <= secs <= hi for lo, hi in skip)
+    ]
+
+
+def test_only_repeating_trips_are_remembered(tmp_path: Path) -> None:
+    """Asking whether a thousand realtime trips repeat keeps none of them:
+    the cache holds the feed's repeating trips at most."""
+    index = _index(tmp_path)
+    assert index._frequency_trips_of([f"RT{n}" for n in range(1000)]) == {}
+    assert set(index._frequency_trips_of(["F1", "RT0"])) == {"F1"}
+    assert set(index._frequency_trips) == {"F1"}
+    index.close()
