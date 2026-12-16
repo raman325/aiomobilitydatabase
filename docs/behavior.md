@@ -266,7 +266,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `None` (as a docked GBFS vehicle's are), and no zone includes it. Any
   vehicle's `current_status` is `None` without a `current_stop_sequence`
   (the spec ignores it then), and its `timestamp` falls back to the
-  message's when it sends none.
+  message's when it sends none (or 0, its unset value) -- never when it
+  sends one no datetime holds: that one is the vehicle's own, unreadable,
+  so `timestamp` is `None`, not the feed's time credited to the vehicle. A start stated but unreadable reads as
+  `None`, as an absent one does, but the vehicle rides no run (see
+  "An unreadable start names no run"). As on GBFS records and
+  `BookingRule`, `unreadable_fields` names what the vehicle states but
+  can't be read, so `None` alone means it wasn't stated. Names are the
+  spec's fields of the VehiclePosition message, in the record's order:
+  `position.latitude` and `position.longitude` (a position that is no
+  place; both are listed), `position.bearing`, `position.speed`,
+  `trip.start_date`, `trip.start_time`, `position.odometer` and
+  `timestamp`. A blank start, or a `timestamp` of 0, is absent and not
+  listed.
 - **Rows name their service day**: `StopArrival.service_date` and
   `UpcomingTrip.service_date` are the GTFS service day of the run a row
   belongs to (an after-midnight departure of Thursday's service, shown
@@ -379,8 +391,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `form_factor`/`propulsion_type` and an alert's `type` are enums, as the
   GTFS-RT vocabularies are: a value newer than this library is `None`, and
   its field is named in the record's `unreadable_fields`, so `None` alone
-  means the document left the field out. So is a vehicle's
-  `available_until` when it is stated but names no instant. An
+  means the document left the field out (or gave it as null or blank
+  text, which GBFS reads the same way). So is a vehicle's
+  `available_until` when it is stated but names no instant, and a
+  station's or vehicle's `lat`/`lon` when stated but making no usable
+  position -- not a finite number, no place, or half a
+  position -- in the record's order (`lat`, `lon`, then
+  `available_until`). An
   alert has `applies_to(station_id=..., region_id=...)` (no stations or
   regions listed: the whole system) and `is_active(at)`, shaped like a
   GTFS-RT alert's (a naive `at` raises `ValueError`).
@@ -547,11 +564,31 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   a zone places it at its station), and a
   `GbfsSystemInfo` with the operator's contact, licensing, and terms URLs.
   A flag (`is_renting`, `is_installed`, ...) is JSON `true`/`false`, or
-  `1`/`0`; any other value is `None` (unknown), never `True`. Text
-  (names, addresses, URLs, `rental_uris` links) is kept as the feed gives
-  it, but blank text (empty or whitespace only) is `None`, as a blank
-  GTFS stop name is no name; a blank localized entry gives way to the
-  next usable one.
+  `1`/`0`; any other value is `None` (unknown), never `True`. Every
+  string is read as a static cell is: the spaces around it (characters
+  at or below U+0020) are no part of it, so an id, a date or Datetime, a
+  version, a vocabulary value (`form_factor`, ...), a numeric `ttl`, an
+  endpoint name or URL and a `rental_uris` key or link read as without
+  them, and text (names, addresses) keeps only its inner spacing. Blank
+  text (empty, or those characters only) is `None`, as a blank GTFS stop
+  name is no name; a blank localized entry gives way to the next usable
+  one. A blank id is no id, as an empty one is: a station
+  or vehicle row with one is skipped, and a `system_information` with
+  one raises `FeedParseError`. An endpoint with a blank name or URL is
+  not listed, and a catalog version listing no other has no endpoints.
+  A GBFS 2.x system publishing several languages lists every file once
+  per language: the handle reads English's (`en-US` counts), else the
+  language listing the most files, then the tag first in sorted order --
+  never the listing order -- whether from the catalog record or from the
+  system's own `gbfs.json`, and never a mix of two. A language tag is
+  read trimmed, as a value's spaces are, wherever one is read (GBFS
+  endpoint and text languages, `GbfsSystemInfo.languages`, GTFS-RT
+  translations and image languages): ` en` is English, and a blank tag
+  is none. A file the catalog
+  lists with no language (as it lists `gbfs` for a 2.x system whose
+  `gbfs.json` doesn't list itself) is no language of its own: it joins
+  the language read, whose own files win, and is read alone only when
+  no language lists any.
   `last_reported` is exposed on both stations and vehicles so you can tell
   fresh data from stale, and is parsed from either GBFS 2.x POSIX seconds or
   3.0 RFC 3339 (whose offset is required: without one, a timestamp is

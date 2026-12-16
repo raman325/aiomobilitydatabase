@@ -9,7 +9,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from aiomobilitydatabase import BoundingBox, BoundingFilterMethod
-from aiomobilitydatabase.feeds import Circle, in_circle
+from aiomobilitydatabase.feeds import Circle, great_circle_m, in_circle
 from aiomobilitydatabase.feeds._bounds import Box, matches
 
 
@@ -141,17 +141,24 @@ def test_a_centre_far_past_180_has_its_in_range_equivalent_s_boxes(
         Circle(0.0, 0.0, -math.inf),
         Circle(100.0, 0.0, 1000.0),
         Circle(-100.0, 0.0, 1000.0),
+        Circle(90.0001, 0.0, 5.0),
+        Circle(math.nextafter(90.0, 91.0), 0.0, math.inf),
+        Circle(370.0, 20.0, 1000.0),
+        Circle(9e306, 0.0, 1000.0),
+        Circle(-1.7e308, 0.0, math.inf),
     ],
 )
 def test_a_circle_that_holds_no_point_has_no_box(zone: Circle) -> None:
     assert zone.bounding_boxes() == []
 
 
-def test_a_centre_past_a_pole_keeps_the_points_it_holds() -> None:
-    # in_circle holds (89.99, 7.0) for this centre: so must a box.
+def test_a_centre_past_a_pole_holds_nothing() -> None:
+    """Past a pole a centre is no place, however near the pole and large
+    the circle: in_circle and great_circle_m agree, holding nothing."""
     zone = Circle(91.0, 0.0, 300_000.0)
-    assert in_circle(zone, 89.99, 7.0)
-    assert any(_contains(box, 89.99, 7.0) for box in zone.bounding_boxes())
+    assert not in_circle(zone, 89.99, 7.0)
+    assert math.isnan(great_circle_m(91.0, 0.0, 89.99, 7.0))
+    assert zone.bounding_boxes() == []
 
 
 def _destination(
