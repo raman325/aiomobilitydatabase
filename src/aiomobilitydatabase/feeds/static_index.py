@@ -14,26 +14,31 @@ import io
 import itertools
 import json
 import lzma
+import math
+import operator
 import os
 import sqlite3
 import sys
 import tempfile
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import IntEnum
 from pathlib import Path
-from typing import IO, Any, NamedTuple
+from typing import IO, Any, Literal, NamedTuple, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .._json import loads as json_loads
 from ._booking import booking_window
-from ._numbers import ascii_number, exact_number
+from ._numbers import ascii_number, exact_number, past_limit
 from ._static_validators import DatasetValidators
+from ._text import _trim
 from .exceptions import FeedParseError
 from .geo import polygon_is_valid
 from .models import (
@@ -59,12 +64,27 @@ from .models import (
 # v5: calendar and calendar_dates dates stored canonical (YYYYMMDD, or NULL
 #     when unparseable) -- same columns, different contents, so old caches
 #     must not be reused.
+# v14: every cell read trimmed and CR kept in quoted cells, so text and
+#     blank cells store differently; agency.txt's first VALID zone in meta.
+#     Same columns, different contents.
+# v15: frequencies.txt stored as written, its trips' calls as templates
+#     (frequencies, template_stop_times, template_flex_stop_times):
+#     repetitions are made at query time; trips loses source_trip_id,
+#     start_secs and slot_secs, which only repetitions used.
+# v16: calendar_dates indexed by service and date, so a service's
+#     exceptions are read without scanning every service's.
+# v17: every call carries its trip's service (services, service_key),
+#     indexed by stop and service, so a board reads only the services
+#     running on its days.
+# v18: calls indexed by stop and departure too, so a board or a journey
+#     scans a stop's calls in its window where seeking each service would
+#     cost more.
 # BUMP THIS whenever _SCHEMA changes. A cache stamped with an older
 # version is discarded and rebuilt; leaving the number alone makes a
 # stale cache pass validation and then fail on the first query for a
 # column it does not have. test_schema_fingerprint_matches_version
 # fails if the two drift apart.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 18
 _BATCH_SIZE = 5000
 _SECONDS_OR_MINUTES_PER_UNIT = 60
 
@@ -93,36 +113,29 @@ CREATE TABLE routes (
 CREATE TABLE trips (
     id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
     service_id TEXT NOT NULL, headsign TEXT,
-    -- RT-matching identity: the GTFS trip id as a producer would reference
-    -- it, plus the repetition start for frequency-materialized trips.
-    -- Plain trips carry (their own id, NULL); synthetic repetition trips
-    -- carry (template trip id, repetition start seconds). Real columns
-    -- rather than string-parsing the synthetic "#"-suffixed id, which
-    -- would be ambiguous if a real trip id contained "#".
-    source_trip_id TEXT NOT NULL, start_secs INTEGER,
     wheelchair_accessible INTEGER, bikes_allowed INTEGER, direction_id INTEGER,
     short_name TEXT, block_id TEXT,
     -- The trip's first departure (see StaticIndex._store_first_departures),
-    -- filled once every stop_time is loaded; NULL with no timed call.
+    -- filled once every stop_time is loaded; NULL with no timed call (a
+    -- frequency trip's own row among them: its calls are a template).
     first_secs INTEGER,
-    -- An exact_times=0 repetition's headway: the slot of starts
-    -- [start_secs, start_secs + slot_secs) a realtime run of the trip may
-    -- take in its place. NULL for every trip that keeps exact times.
-    slot_secs INTEGER,
-    -- Whether the trip's times are as stated: 1 on a plain trip and on a
-    -- repetition whose frequencies.txt row says exact_times=1; 0 on a
-    -- headway repetition ("does not follow a fixed schedule"); NULL where
-    -- exact_times is unparseable, and on a frequencies.txt trip the loader
+    -- Whether the trip's times are as stated: 1 on a plain trip (and on a
+    -- frequency trip's own row: each repetition takes its frequencies.txt
+    -- row's exact_times); NULL on a frequencies.txt trip the loader
     -- cannot repeat (no timed call: Flex calls alone, windows around
-    -- untimed stops, or no calls), whose
-    -- windows are the template's, no run's -- read as unknown.
+    -- untimed stops, or no calls), whose windows are the template's, no
+    -- run's -- read as unknown.
     exact_times INTEGER
 );
 -- GTFS-RT's alternative trip matching names a trip by route, direction and
 -- first departure.
 CREATE INDEX ix_trips_route_start ON trips (route_id, direction_id, first_secs);
--- Realtime names trips by their GTFS id and repetition start.
-CREATE INDEX ix_trips_source ON trips (source_trip_id, start_secs);
+-- Each service trips.txt names, by a small integer key: a call carries its
+-- trip's service by key (see stop_times), a few bytes where an id written
+-- out could take dozens on every call.
+CREATE TABLE services (
+    service_key INTEGER PRIMARY KEY, service_id TEXT NOT NULL UNIQUE
+);
 -- Single-record feed metadata (feed_info.txt); dates stay raw YYYYMMDD
 -- text cells, parsed leniently at the model boundary like every other
 -- descriptive value.
@@ -130,13 +143,23 @@ CREATE TABLE feed_info (
     publisher_name TEXT, publisher_url TEXT, lang TEXT, version TEXT,
     start_date TEXT, end_date TEXT, contact_email TEXT, contact_url TEXT
 );
+-- ``service_key`` is the trip's service (see services); NULL for a trip
+-- trips.txt doesn't list, which no service runs.
 CREATE TABLE stop_times (
     trip_id TEXT NOT NULL, stop_id TEXT NOT NULL,
     arrival_secs INTEGER, departure_secs INTEGER, stop_sequence INTEGER NOT NULL,
     pickup_type INTEGER, drop_off_type INTEGER, timepoint INTEGER,
-    stop_headsign TEXT
+    stop_headsign TEXT, service_key INTEGER
 );
-CREATE INDEX ix_stop_times_stop_departure ON stop_times (stop_id, departure_secs);
+-- A board, or a journey's origin, reads the running services' calls at a
+-- stop in its window by whichever index costs less (see
+-- StaticIndex._seeks_by_service): seeking each service's, or scanning the
+-- stop's in time order, passing over the other services' calls in the
+-- index (which holds their service too) without reading their rows.
+CREATE INDEX ix_stop_times_stop_service
+    ON stop_times (stop_id, service_key, departure_secs);
+CREATE INDEX ix_stop_times_stop_departure
+    ON stop_times (stop_id, departure_secs, service_key);
 -- Per-trip ordered stop calls: RT delay propagation resolves StopTimeUpdates
 -- against a trip's full static stop order at query time, and the frequency
 -- loader reads whole templates by trip during build.
@@ -183,6 +206,51 @@ CREATE TABLE booking_rules (
     drop_off_message TEXT, phone_number TEXT, info_url TEXT, booking_url TEXT,
     unreadable TEXT
 );
+-- frequencies.txt, as written, for each trip the loader repeats (see
+-- StaticIndex._load_frequencies): its repetitions are made when a query
+-- asks about them, never stored. ``row_order`` is the row's place in the
+-- file -- a start two rows share is the first one's -- and ``anchor_secs``
+-- the template time each repetition's start stands for. Rows holding no
+-- start are left out.
+CREATE TABLE frequencies (
+    trip_id TEXT NOT NULL, row_order INTEGER NOT NULL,
+    start_secs INTEGER NOT NULL, end_secs INTEGER NOT NULL,
+    headway_secs INTEGER NOT NULL, exact_times INTEGER,
+    anchor_secs INTEGER NOT NULL
+);
+CREATE INDEX ix_frequencies_trip ON frequencies (trip_id, row_order);
+-- A repeated trip's calls: the template each repetition moves to its
+-- start. Kept apart from stop_times and flex_stop_times, which hold only
+-- the calls of trips that run as written. Laid out as stop_times is: the
+-- loader copies a template's rows whole.
+CREATE TABLE template_stop_times (
+    trip_id TEXT NOT NULL, stop_id TEXT NOT NULL,
+    arrival_secs INTEGER, departure_secs INTEGER, stop_sequence INTEGER NOT NULL,
+    pickup_type INTEGER, drop_off_type INTEGER, timepoint INTEGER,
+    stop_headsign TEXT, service_key INTEGER
+);
+-- A template's times are its repetitions' only once moved: read whole, by
+-- stop and service, or by stop, passing over the other services' calls
+-- in the index (see StaticIndex._seeks_by_service).
+CREATE INDEX ix_template_stop_times_stop_service
+    ON template_stop_times (stop_id, service_key);
+CREATE INDEX ix_template_stop_times_trip
+    ON template_stop_times (trip_id, stop_sequence);
+CREATE TABLE template_flex_stop_times (
+    trip_id TEXT NOT NULL, stop_sequence INTEGER NOT NULL,
+    stop_id TEXT, location_id TEXT, location_group_id TEXT,
+    start_window_secs INTEGER, end_window_secs INTEGER,
+    pickup_type INTEGER, drop_off_type INTEGER,
+    pickup_booking_rule_id TEXT, drop_off_booking_rule_id TEXT,
+    stop_headsign TEXT
+);
+CREATE INDEX ix_template_flex_stop_times_trip
+    ON template_flex_stop_times (trip_id, stop_sequence);
+CREATE INDEX ix_template_flex_stop_times_location
+    ON template_flex_stop_times (location_id);
+CREATE INDEX ix_template_flex_stop_times_group
+    ON template_flex_stop_times (location_group_id);
+CREATE INDEX ix_template_flex_stop_times_stop ON template_flex_stop_times (stop_id);
 CREATE TABLE calendar (
     service_id TEXT PRIMARY KEY,
     monday INTEGER, tuesday INTEGER, wednesday INTEGER, thursday INTEGER,
@@ -193,6 +261,7 @@ CREATE TABLE calendar_dates (
     service_id TEXT NOT NULL, date TEXT NOT NULL, exception_type INTEGER NOT NULL
 );
 CREATE INDEX ix_calendar_dates_date ON calendar_dates (date);
+CREATE INDEX ix_calendar_dates_service_date ON calendar_dates (service_id, date);
 """
 
 _EXCEPTION_SERVICE_ADDED = 1
@@ -227,9 +296,19 @@ _CACHE_DAMAGE: tuple[type[BaseException], ...] = (
 )
 # What reopening a just-built index can raise when it is no index: those,
 # but MemoryError -- on a file the build just wrote and closed, that is the
-# machine, and propagates -- and an unusable timezone in its meta.
+# machine, and propagates (the whole-file check alone reads it as damage,
+# as it does for open_cached) -- and an unusable timezone in its meta.
 _REOPEN_ERRORS: tuple[type[BaseException], ...] = (
     *(error for error in _CACHE_DAMAGE if error is not MemoryError),
+    ZoneInfoNotFoundError,
+    ValueError,
+    TypeError,
+)
+# What opening a cached index can raise when it is none to serve: damage
+# (MemoryError too: a damaged length can ask for more than there is), and
+# an unusable timezone in its meta. Each is a cache miss.
+_CACHE_MISSES: tuple[type[BaseException], ...] = (
+    *_CACHE_DAMAGE,
     ZoneInfoNotFoundError,
     ValueError,
     TypeError,
@@ -270,13 +349,14 @@ def _column_types() -> dict[str, type]:
     Every column is declared INTEGER, REAL or TEXT (none BLOB), and a name
     means one type in every table, so a result column's name -- an
     expression is aliased to the column it computes -- says what its
-    values must be. ``rowid`` is an integer.
+    values must be. ``rowid`` is an integer, and so is ``counted``, the
+    name a count of rows is given.
     """
     kinds = {"INTEGER": int, "REAL": float, "TEXT": str}
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(_SCHEMA)
-        found: dict[str, type] = {"rowid": int}
+        found: dict[str, type] = {"rowid": int, "counted": int}
         for (table,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         ).fetchall():
@@ -323,15 +403,28 @@ def _maybe_damaged(err: sqlite3.Error) -> bool:
     )
 
 
-class _Ids(NamedTuple):
-    """A caller- or data-sized list of ids, bound to one ``IN _IDS``."""
+class _Ids[T: (str, int)](NamedTuple):
+    """A caller- or data-sized list of ids (or keys), bound to one ``IN _IDS``."""
 
-    values: tuple[str, ...]
+    values: tuple[T, ...]
 
 
-def _ids(values: Iterable[str]) -> _Ids:
+def _ids(values: Iterable[str]) -> _Ids[str]:
     """Collect ``values`` as ids, each once: a repeat matches nothing more."""
     return _Ids(tuple(sorted(set(values))))
+
+
+def _keyed(column: str, *, by_service: bool) -> str:
+    """Return the service key ``column`` as a read keeping some keys names it.
+
+    Read by service (see StaticIndex._seeks_by_service): the bare column,
+    which SQLite seeks each key of in an index holding it. Scanned: under a
+    unary plus, which keeps SQLite from seeking any index by it
+    ("Disqualifying WHERE clause terms" in its query optimizer overview),
+    so the scan passes over the other services' calls as it reads them,
+    in the index, before joining anything to them.
+    """
+    return column if by_service else f"+{column}"
 
 
 # A journey needs a time at both ends, a pickup at the origin and a drop-off
@@ -396,7 +489,7 @@ class _RefusedError(ValueError):
     """A cell or row the library refused, in the library's own words."""
 
 
-def _coordinate(value: str, field: str, limit: float) -> float | None:
+def _coordinate(value: str, field: str, limit: int) -> float | None:
     """Parse a stop_lat/stop_lon cell: None when blank.
 
     Anything else that is not a finite ASCII decimal within ``[-limit,
@@ -405,36 +498,16 @@ def _coordinate(value: str, field: str, limit: float) -> float | None:
     always has: a spelling float() alone would accept is no more a
     coordinate than ``abc``, nor is latitude 200 a place. The range is
     the value as written, not its double: ``90.000000000000001`` is past
-    the pole, though its double is 90.0 (see :func:`_past_limit`).
+    the pole, though its double is 90.0 (see :func:`._numbers.past_limit`).
     """
-    if not value.strip():
+    if not _trim(value):
         return None
-    parsed = ascii_number(value)  # spaces and tabs only: no Unicode strip
+    parsed = ascii_number(value)  # trimmed (see _trim): no Unicode strip
     if parsed is None:
         raise _RefusedError(f"{field} is not a finite decimal number: {value!r}")
-    if _past_limit(parsed, limit, lambda: exact_number(value)):
+    if past_limit(parsed, limit, lambda: exact_number(value)):
         raise _RefusedError(f"{field} is outside -{limit} to {limit}: {value!r}")
     return parsed
-
-
-def _past_limit(
-    double: float, limit: float, written: Callable[[], Decimal | None]
-) -> bool:
-    """Report whether a number is past ``[-limit, limit]`` as written.
-
-    ``double`` is its nearest double, and ``written()`` its exact value.
-    Rounding to a double never crosses a number a double holds exactly, as
-    the limits are: a double inside the range is a number inside it, and
-    one outside a number outside. Only a double ON a limit can be either
-    (90.000000000000001 and 89.99999999999999999 both round to 90.0), so
-    only then is the exact value read -- a Decimal per number would cost
-    a large zones file several times its parse.
-    """
-    if abs(double) != limit:
-        return not -limit <= double <= limit
-    exact = written()
-    assert exact is not None  # the double came from the same spelling
-    return exact.copy_abs() > limit  # abs() would round to the context
 
 
 def _ascii_digits(value: str) -> bool:
@@ -486,7 +559,7 @@ def _strict_int(value: str, field: str) -> int:
     ``parse_gtfs_time``, and the same reasoning: a corrupt structural
     value that silently parses is worse than a failed build.
     """
-    if (parsed := _ascii_int(value.strip())) is None:
+    if (parsed := _ascii_int(_trim(value))) is None:
         raise FeedParseError(f"Invalid GTFS {field}: {value!r}")
     return parsed
 
@@ -513,7 +586,7 @@ def parse_gtfs_time(value: str) -> int | None:
     is, so an 18-digit hour converts and then overflows at INSERT. The
     total is checked here instead.
     """
-    value = value.strip()
+    value = _trim(value)
     if not value:
         return None
     parts = value.split(":")
@@ -552,7 +625,7 @@ def _lenient_int(value: str | None) -> int | None:
     """
     if value is None:
         return None
-    return _ascii_int(value.strip())
+    return _ascii_int(_trim(value))
 
 
 _GTFS_DATE_LENGTH = 8  # YYYYMMDD
@@ -568,7 +641,7 @@ def _lenient_date(value: str | None) -> date | None:
     """
     if value is None:
         return None
-    value = value.strip()
+    value = _trim(value)
     if len(value) != _GTFS_DATE_LENGTH or not _ascii_digits(value):
         return None
     try:
@@ -622,7 +695,7 @@ def _stored_timepoint(value: str | None) -> int | None:
     the column must mean "unknown", not "absent" -- the absent-means-exact
     default would otherwise be indistinguishable from a bad value.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return 1
     parsed = _lenient_int(value)
     return parsed if parsed in (0, 1) else None
@@ -638,14 +711,14 @@ def _defaulted_int(value: str | None, default: int) -> int | None:
     blank cell is ``default``, not unknown. Anything else parses as
     :func:`_lenient_int` does: garbage stays NULL, surfacing as None.
     """
-    if value is None or not value.strip():
+    if value is None or not _trim(value):
         return default
     return _lenient_int(value)
 
 
 def _defaulted_text(value: str | None, default: str) -> str:
     """Return a text cell, or GTFS's default when omitted or empty (colours)."""
-    return value if value is not None and value.strip() else default
+    return value if value is not None and _trim(value) else default
 
 
 # What a corrupt archive can raise while it, or one of its members, is
@@ -696,9 +769,65 @@ _READ_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+class _TrimmedCells:
+    """A csv reader whose every cell, the header's too, is read trimmed.
+
+    GTFS: "Extra spaces between fields or field names should be removed.
+    Many parsers consider the spaces to be part of the value, which may
+    cause errors." Spaces around a cell are not part of its value, nor of
+    a field name: `` stop_id`` names the stop_id column, and a cell of
+    spaces is an empty one (as MobilityData's validator reads them, see
+    :func:`_trim`: every character at or below U+0020, no other Unicode
+    whitespace). One rule for every file and every cell, so no loader
+    trims, or forgets to, on its own. Whitespace inside a value is the
+    value's.
+    """
+
+    def __init__(self, reader: Iterator[list[str]], line_num: Callable[[], int]):
+        self._reader = reader
+        self._line_num = line_num
+
+    def __next__(self) -> list[str]:
+        return [_trim(cell) for cell in next(self._reader)]
+
+    @property
+    def line_num(self) -> int:
+        """The source line reached, as csv's own reader counts it."""
+        return self._line_num()
+
+
+class _DuplicatedColumnsRow(dict[str, str]):
+    """A row of a file whose header names some columns more than once.
+
+    Which cell is such a column's? csv keeps the last; MobilityData's
+    validator calls the header an error (duplicated_column). Reading one
+    of them -- any column the library reads -- is refused, naming it; the
+    duplicates of a column the library never reads are never noticed.
+    """
+
+    def __init__(self, row: dict[str, str], duplicated: frozenset[str]) -> None:
+        super().__init__(row)
+        self._duplicated = duplicated
+
+    def _refuse(self, column: str) -> None:
+        if column in self._duplicated:
+            raise _RefusedError(f"the header names {column!r} more than once")
+
+    def __getitem__(self, column: str) -> str:
+        self._refuse(column)
+        return super().__getitem__(column)
+
+    def get(self, column: str, default: Any = None) -> Any:
+        self._refuse(column)
+        return super().get(column, default)
+
+
 class _FullRowReader(csv.DictReader[str]):
     """A DictReader that refuses a row whose cells don't fit the header.
 
+    Its cells and field names are read trimmed (see :class:`_TrimmedCells`);
+    a column the header names more than once can't be read (see
+    :class:`_DuplicatedColumnsRow`).
     RFC 4180 has each record carry the header's field count (maintainer's
     choices, in every file):
 
@@ -711,6 +840,12 @@ class _FullRowReader(csv.DictReader[str]):
       Extra cells that are all blank (``a,b,c,,``) are harmless and dropped.
     """
 
+    def __init__(self, f: Iterable[str]) -> None:
+        super().__init__(f)
+        raw = self.reader
+        self.reader = _TrimmedCells(raw, lambda: raw.line_num)  # type: ignore[assignment]
+        self._duplicated: frozenset[str] | None = None
+
     def __next__(self) -> dict[str, str]:
         row = super().__next__()
         if None in row.values():
@@ -719,9 +854,14 @@ class _FullRowReader(csv.DictReader[str]):
             )
         # DictReader keeps a long row's extra cells as a list under restkey.
         extras: list[str] = row.pop(self.restkey, [])  # type: ignore[assignment]
-        if any(cell.strip() for cell in extras):
+        if any(extras):
             raise _RefusedError(f"line {self.line_num} has more fields than the header")
-        return row
+        if self._duplicated is None:
+            counts = Counter(self.fieldnames or ())
+            self._duplicated = frozenset(
+                name for name, count in counts.items() if count > 1
+            )
+        return _DuplicatedColumnsRow(row, self._duplicated) if self._duplicated else row
 
 
 def _reason(err: BaseException) -> str:
@@ -748,11 +888,16 @@ def _read_csv[T](
     error being handled would become the new one's ``__context__``, and
     contextlib's frame, kept on the traceback, would still hold it as a
     local (a codec error carries the file's bytes).
+
+    The text is read with ``newline=""``, as the csv module requires: line
+    endings reach csv untranslated, so a quoted field keeps a CR or CRLF it
+    holds (RFC 4180) instead of reading back as LF.
     """
     fp = _open_member(archive, filename)
     with fp:
         try:
-            return read(fp, _FullRowReader(io.TextIOWrapper(fp, encoding="utf-8-sig")))
+            text = io.TextIOWrapper(fp, encoding="utf-8-sig", newline="")
+            return read(fp, _FullRowReader(text))
         except _READ_ERRORS as err:
             reason = _reason(err)
     raise FeedParseError(f"Malformed {filename}: {reason}")
@@ -787,7 +932,7 @@ def _json_member(archive: zipfile.ZipFile, filename: str) -> object:
     would fail the whole file over one Feature's value (it is out of
     range, and the Feature is skipped) -- except one whose double lands
     exactly on a WGS84 limit, kept as the exact Decimal it spells: its
-    range is the value as written (see :func:`_past_limit`). RecursionError
+    range is the value as written (see :func:`._numbers.past_limit`). RecursionError
     too: json raises it for arrays nested deeper than the interpreter's
     stack, which a hostile file can do in a few kilobytes.
     """
@@ -819,7 +964,7 @@ def _json_number(text: str) -> float | Decimal:
 _RING_MIN_POSITIONS = 4
 _MAX_LATITUDE = 90
 _MAX_LONGITUDE = 180
-# The doubles a coordinate can round onto a limit at (see _past_limit).
+# The doubles a coordinate can round onto a limit at (see _numbers.past_limit).
 _LIMITS = frozenset({float(_MAX_LATITUDE), float(_MAX_LONGITUDE)})
 
 type _Ring = list[list[float]]
@@ -895,12 +1040,15 @@ def _polygons(geometry: object) -> list[list[_Ring]] | None:
 
 
 def _geojson_text(value: object) -> str | None:
-    """Read a GeoJSON property as text, like a CSV cell: else None.
+    """Read a GeoJSON id or property as text, as a CSV cell is read: else None.
 
-    A JSON string may escape a lone surrogate (U+D800 with no pair), which
-    is no character and cannot be stored: that is not text either.
+    A string trimmed (see :func:`_trim`), so a padded zone id is the one a
+    ``stop_times.location_id`` cell names; one blank once trimmed is
+    absent. A JSON string may escape a lone surrogate (U+D800 with no
+    pair), which is no character and cannot be stored: that is not text
+    either.
     """
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not (value := _trim(value)):
         return None
     try:
         value.encode("utf-8")
@@ -921,7 +1069,7 @@ def _location_row(feature: object) -> tuple[str, str | None, str | None, str] | 
     if not isinstance(feature, dict) or feature.get("type") != "Feature":
         return None
     location_id = _geojson_text(feature.get("id"))
-    if location_id is None or not location_id.strip():
+    if location_id is None:
         return None
     polygons = _polygons(feature.get("geometry"))
     if polygons is None:
@@ -1050,37 +1198,82 @@ def _stored_polygons(value: object) -> tuple[FlexPolygon, ...]:
 type _StopRow = tuple[Any, ...]
 
 
-def _ancestor(
-    by_id: Mapping[str, _StopRow],
-    row: _StopRow,
-    climb: Callable[[_StopRow], bool],
-) -> _StopRow:
-    """Walk ``parent_station`` up from ``row`` while ``climb(row)`` holds.
+def _chain_tops(by_id: Mapping[str, _StopRow]) -> dict[str, str]:
+    """Map each stop to the top of its ``parent_station`` chain.
 
-    Stops at the first row with no (known) parent, or before revisiting a
-    stop: a ``parent_station`` cycle ends the chain instead of looping.
+    The stop a walk up from it ends at: the first with no (known) parent,
+    or -- the walk stopping before it revisits a stop -- on a cycle, the
+    cycle member just before where the walk entered it. Each chain is
+    followed once, iteratively, and its answer kept for every stop on it,
+    so the work is linear in the stops however long their chains (a walk
+    per stop was quadratic).
     """
-    seen = {row[0]}
-    while climb(row) and (parent := by_id.get(row[4])) is not None:
-        if parent[0] in seen:
-            break
-        seen.add(parent[0])
-        row = parent
-    return row
+    tops: dict[str, str] = {}
+    for first in by_id:
+        path: list[str] = []
+        on_path: dict[str, int] = {}
+        stop_id = first
+        while stop_id not in tops:
+            on_path[stop_id] = len(path)
+            path.append(stop_id)
+            parent = by_id[stop_id][4]
+            if parent not in by_id:
+                top = stop_id  # no (known) parent: the chain's top
+                break
+            if parent in on_path:
+                # A cycle path[entry:]: a walk from any member goes round
+                # and stops at the member before it; one from below stops
+                # at the member before the entry, the cycle's last.
+                entry = on_path[parent]
+                cycle = path[entry:]
+                for index, member in enumerate(cycle):
+                    tops[member] = cycle[index - 1]
+                top = cycle[-1]
+                path = path[:entry]
+                break
+            stop_id = parent
+        else:
+            top = tops[stop_id]
+        for stop_id in path:
+            tops[stop_id] = top
+    return tops
 
 
-def _resolved_boarding(by_id: Mapping[str, _StopRow], row: _StopRow) -> int | None:
-    """Resolve a stop's wheelchair_boarding through GTFS's parent inheritance.
+def _resolved_boardings(by_id: Mapping[str, _StopRow]) -> dict[str, int | None]:
+    """Resolve each stop's wheelchair_boarding through GTFS's parent inheritance.
 
     0 or empty (stored 0) "will inherit ... from the parent station, if
     specified in the parent": the nearest ancestor saying 1 or 2 decides;
-    none doing so (a 0, an unusable cell, a cycle) leaves 0.
+    none doing so (a 0, an unusable cell, a cycle) leaves 0. Another value
+    is the stop's own. Each chain is followed once, as in
+    :func:`_chain_tops`: a cycle reached through 0s alone is all 0s, so it
+    resolves to 0.
     """
-    own: int | None = row[8]
-    if own != 0:
-        return own
-    source: int | None = _ancestor(by_id, row, lambda r: r[8] == 0)[8]
-    return source if source in (1, 2) else 0
+    resolved: dict[str, int | None] = {}
+    for first, row in by_id.items():
+        if row[8] != 0:
+            resolved[first] = row[8]
+            continue
+        path: list[str] = []
+        on_path: set[str] = set()
+        stop_id = first
+        while True:
+            path.append(stop_id)
+            on_path.add(stop_id)
+            parent = by_id.get(by_id[stop_id][4])
+            if parent is None or parent[0] in on_path:
+                value: int | None = 0  # no parent, or a cycle of 0s
+                break
+            if parent[8] != 0:
+                value = parent[8] if parent[8] in (1, 2) else 0
+                break
+            if parent[0] in resolved:
+                value = resolved[parent[0]]
+                break
+            stop_id = parent[0]
+        for stop_id in path:
+            resolved[stop_id] = value
+    return resolved
 
 
 def _valid_zone(name: str) -> bool:
@@ -1117,7 +1310,7 @@ def _later(when: datetime | None, shift: timedelta) -> datetime | None:
 def _cell(row: dict[str, str], column: str) -> str | None:
     """Return a row's cell, or None when absent or blank."""
     value = row.get(column) or ""
-    return value if value.strip() else None
+    return value if _trim(value) else None
 
 
 _FLEX_INSERT_SQL = "INSERT INTO flex_stop_times VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -1145,21 +1338,23 @@ def _require_storable_repetitions(
     trip_id: str,
     template: Sequence[Sequence[Any]],
     flex_template: Sequence[Sequence[Any]],
-    starts: Iterable[int],
+    last_start: int | None,
     anchor: int,
 ) -> None:
     """Refuse a frequency trip whose repetitions shift a time past storage.
 
-    Every time was storable as read, but a repetition adds its shift: one
-    past what SQLite stores fails the build here, in words, as an
-    unstorable cell does -- not as an OverflowError at INSERT.
+    Every time was storable as read, but a repetition, made at query time,
+    adds its shift: one whose times would pass what a stored time can be
+    (an SQLite INTEGER) fails the build here, in words, as an unstorable
+    cell does -- so every time a query reads or makes keeps that bound.
+    Checked against the last repetition's start (see
+    :meth:`_Repetitions.latest_by`).
     """
     times = [
         *(secs for row in template for secs in row[1:3]),
         *(secs for flex in flex_template for secs in flex[5:7]),
     ]
     latest = max((secs for secs in times if secs is not None), default=None)
-    last_start = max(starts, default=None)
     if latest is None or last_start is None:
         return
     if latest + last_start - anchor > _SQLITE_INT_MAX:
@@ -1167,6 +1362,635 @@ def _require_storable_repetitions(
             f"frequency trip {trip_id!r}'s repetition starting at "
             f"{last_start}s has times past what can be stored"
         )
+
+
+class _FrequencyRow(NamedTuple):
+    """One frequencies.txt row: repetitions ``start + n * headway`` < ``end``.
+
+    ``exact_times`` is 0 for an absent or blank cell ("0 or empty"), 0/1
+    as written, and None when unparseable or outside that vocabulary.
+    """
+
+    start: int
+    end: int
+    headway: int
+    exact_times: int | None
+
+    def holds(self, secs: int) -> bool:
+        """Whether the row repeats its trip at ``secs``."""
+        return self.start <= secs < self.end and (secs - self.start) % self.headway == 0
+
+    def latest_by(self, secs: int | None) -> int | None:
+        """Return the row's last start at or before ``secs`` (None: any)."""
+        last = self.end - 1 if secs is None else min(secs, self.end - 1)
+        if last < self.start:
+            return None
+        return self.start + (last - self.start) // self.headway * self.headway
+
+    def earliest_from(self, secs: int) -> int | None:
+        """Return the row's first start at or after ``secs``."""
+        steps = max(0, -((self.start - secs) // self.headway))
+        first = self.start + steps * self.headway
+        return first if first < self.end else None
+
+
+class _RowIndex:
+    """A trip's frequencies.txt rows, indexed by the spans they cover.
+
+    Each question finds the rows it needs by bisection and a tree of the
+    latest end among rows sorted by start, never by reading every row: its
+    work grows with the rows whose spans reach the instant or range asked
+    about (one, when the rows overlap nowhere, as GTFS asks), plus their
+    log.
+    """
+
+    def __init__(self, rows: Sequence[_FrequencyRow]) -> None:
+        self._rows = rows
+        self._by_start = sorted(range(len(rows)), key=lambda n: rows[n].start)
+        self._starts = [rows[n].start for n in self._by_start]
+        size = 1
+        while size < len(rows):
+            size *= 2
+        self._size = size
+        # A max tree over the rows by start: node k holds the latest end
+        # of its leaves, so a walk skips every subtree ending too soon.
+        self._tree = [-1] * (2 * size)
+        for leaf, n in enumerate(self._by_start):
+            self._tree[size + leaf] = rows[n].end
+        for node in range(size - 1, 0, -1):
+            self._tree[node] = max(self._tree[2 * node], self._tree[2 * node + 1])
+        # Each row's last start, by end: the latest start of the rows over
+        # by an instant is a prefix's maximum.
+        lasts = sorted(
+            (row.end, last) for row in rows if (last := row.latest_by(None)) is not None
+        )
+        self._ends = [end for end, _ in lasts]
+        self._last_by_end = list(itertools.accumulate((last for _, last in lasts), max))
+
+    def reaching(self, lo: int, hi: int | None) -> list[int]:
+        """Return the rows whose span reaches ``[lo, hi]``, in file order.
+
+        Those starting at or before ``hi`` (None: any) and ending after
+        ``lo``.
+        """
+        count = (
+            len(self._starts) if hi is None else bisect.bisect_right(self._starts, hi)
+        )
+        found: list[int] = []
+        stack = [(1, 0, self._size)]
+        while stack:
+            node, first, past = stack.pop()
+            if first >= count or self._tree[node] <= lo:
+                continue
+            if node >= self._size:
+                found.append(self._by_start[node - self._size])
+                continue
+            middle = (first + past) // 2
+            stack.append((2 * node, first, middle))
+            stack.append((2 * node + 1, middle, past))
+        found.sort()
+        return found
+
+    def first_after(self, secs: int) -> int | None:
+        """Return the least row start after ``secs``."""
+        at = bisect.bisect_right(self._starts, secs)
+        return self._starts[at] if at < len(self._starts) else None
+
+    def last_over_by(self, secs: int | None) -> int | None:
+        """Return the latest last start of rows ending by ``secs``.
+
+        The rows ending at or before ``secs``; None: every row.
+        """
+        count = (
+            len(self._ends) if secs is None else bisect.bisect_right(self._ends, secs)
+        )
+        return self._last_by_end[count - 1] if count else None
+
+
+@dataclass(frozen=True)
+class _Repetitions:
+    """A frequency trip: its calls repeat at each start its rows hold.
+
+    The rows' starts together, in ascending order, a start two rows share
+    made once, by the row listed first: that row's ``exact_times`` and
+    headway are the repetition's. ``anchor`` is the template time a start
+    stands for: each repetition is the template's calls moved by ``start
+    - anchor``. Nothing is ever listed whole unless asked for: each
+    question is arithmetic on the rows reaching it (see :class:`_RowIndex`),
+    or a walk over the starts in the range asked about.
+
+    ``exact_times`` is the one every row states, None when they differ:
+    the call's own exactness (see :meth:`StaticIndex.on_demand_rows`).
+    Both it and the index are made once, with the trip's cached rows (see
+    :meth:`StaticIndex._frequency_trips_of`), and every query reuses them.
+    """
+
+    trip_id: str
+    anchor: int
+    rows: tuple[_FrequencyRow, ...]
+    _index: _RowIndex = dataclass_field(init=False, repr=False, compare=False)
+    exact_times: int | None = dataclass_field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_index", _RowIndex(self.rows))
+        exact = {row.exact_times for row in self.rows}
+        object.__setattr__(
+            self, "exact_times", exact.pop() if len(exact) == 1 else None
+        )
+
+    def row_of(self, secs: int) -> _FrequencyRow | None:
+        """Return the row making the repetition at ``secs``; None if none."""
+        return next(
+            (
+                row
+                for n in self._index.reaching(secs, secs)
+                if (row := self.rows[n]).holds(secs)
+            ),
+            None,
+        )
+
+    def starts(
+        self, lo: int | None = None, hi: int | None = None
+    ) -> list[tuple[int, _FrequencyRow]]:
+        """Return each start in ``[lo, hi]`` (None: unbounded) with its row.
+
+        Only the rows reaching the range are read, in file order, so a
+        start made by an earlier row is already taken when a later one
+        makes it again.
+        """
+        found: dict[int, _FrequencyRow] = {}
+        for n in self._index.reaching(-1 if lo is None else lo, hi):
+            row = self.rows[n]
+            first = row.start if lo is None else row.earliest_from(lo)
+            last = row.latest_by(hi)
+            if first is None or last is None:
+                continue
+            for secs in range(first, last + 1, row.headway):
+                found.setdefault(secs, row)
+        return sorted(found.items(), key=lambda start: start[0])
+
+    def latest_by(self, secs: int | None) -> int | None:
+        """Return the last start at or before ``secs`` (None: the last)."""
+        over = self._index.last_over_by(secs)
+        if secs is None:
+            return over
+        lasts = [
+            last
+            for n in self._index.reaching(secs, secs)
+            if (last := self.rows[n].latest_by(secs)) is not None
+        ]
+        if over is not None:
+            lasts.append(over)
+        return max(lasts, default=None)
+
+    def earliest_from(self, secs: int) -> int | None:
+        """Return the first start at or after ``secs``."""
+        running = [
+            first
+            for n in self._index.reaching(secs, secs)
+            if (first := self.rows[n].earliest_from(secs)) is not None
+        ]
+        later = self._index.first_after(secs)
+        return min([*running, later] if later is not None else running, default=None)
+
+    def slot_end(self, start: int) -> int:
+        """Return where the starts naming the repetition at ``start`` end.
+
+        A realtime start names an exact_times=0 repetition anywhere in its
+        headway slot -- from its start for one headway, never past the
+        trip's next repetition (see :meth:`StaticIndex.slot_runs`) -- and
+        any other repetition only at its own start. Excluded.
+        """
+        row = self.row_of(start)
+        assert row is not None
+        if row.exact_times != 0:
+            return start + 1
+        following = self.earliest_from(start + 1)
+        end = start + row.headway
+        return end if following is None else min(end, following)
+
+    def slot_of(self, secs: int) -> int | None:
+        """Return the repetition a realtime start ``secs`` names, if any.
+
+        The one rule every TripDescriptor's start follows -- a
+        TripUpdate's, a detour's start_times, a vehicle's, an alert's:
+        an exact_times=0 trip's start "may be arbitrary", and names the
+        repetition whose headway slot holds it (:meth:`slot_end`); any
+        other repetition is named only by its own start.
+        """
+        start = self.latest_by(secs)
+        return None if start is None or secs >= self.slot_end(start) else start
+
+    def named_by(
+        self, starts: Sequence[int], lo: int | None = None, hi: int | None = None
+    ) -> Iterator[int]:
+        """Yield each repetition one of ``starts`` (ascending) names, ascending.
+
+        Only those starting in ``[lo, hi]`` (None: unbounded). Searched,
+        never walked: each step finds the next listed start by bisection
+        and either names the repetition whose slot holds it
+        (:meth:`slot_end`) or moves on to the next repetition, so the work
+        is O(log S) per repetition visited, however many starts lie
+        between. A repetition from ``lo`` on is named only by starts from
+        ``lo`` on (its slot begins at its start), so the search begins
+        there.
+        """
+        n = 0 if lo is None else bisect.bisect_left(starts, lo)
+        while n < len(starts):
+            secs = starts[n]
+            start = self.slot_of(secs)
+            if start is not None:
+                if hi is not None and start > hi:
+                    return
+                if lo is None or start >= lo:
+                    yield start
+                n = bisect.bisect_left(starts, self.slot_end(start), n)
+                continue
+            following = self.earliest_from(secs + 1)
+            if following is None or (hi is not None and following > hi):
+                return
+            n = bisect.bisect_left(starts, following, n)
+
+
+# The day a trip's calls are read on to learn what a detour does to every
+# run of it (see StaticIndex.reference_calls): any day far from both ends
+# of datetime reads the same offsets -- and a detour moves a time at most
+# an int32 of seconds (68 years). A trip whose times reach past 9999-12-31
+# from it is read on the earliest day whose start every time zone places,
+# the most room any day has: run that far, it can only reach forward.
+_REFERENCE_DAY = date(2000, 1, 3)
+_EARLIEST_REFERENCE_DAY = date(1, 1, 3)
+
+# The most digits a stored start can have: SQLite's largest integer has 19.
+_START_DIGITS = 19
+
+
+def _repetition_of(trip_id: str) -> tuple[str, int] | None:
+    """Split a repetition's id into its trip's and its start; None if none.
+
+    ``{trip_id}#{start_secs}`` (see :func:`repetition_trip_id`): the start
+    is the digits after the LAST ``#`` -- a trip id may hold ``#`` itself
+    -- written as Python writes an int, so ``F1#060`` names no repetition.
+    No start reaches 20 digits: none is past what SQLite stores.
+    """
+    template, mark, digits = trip_id.rpartition("#")
+    if not mark or not _ascii_digits(digits) or len(digits) > _START_DIGITS:
+        return None
+    if digits != "0" and digits.startswith("0"):
+        return None
+    return template, int(digits)
+
+
+type _TimePiece = tuple[int, int | None, int]
+
+
+def _time_pieces(time_secs: int, other_secs: int, anchor: int) -> list[_TimePiece]:
+    """Return where a template time lands on each repetition.
+
+    As ``(lo, hi, offset)`` pieces: on a repetition starting in ``[lo,
+    hi]`` (``hi`` None: unbounded) the time is ``start + offset``. A
+    repetition moves the time by ``start - anchor``, and one that would
+    fall before its day starts is not stored, the call's other time
+    standing in for it (see :func:`_repeated_times`) -- so the time is
+    ``time_secs`` moved while that is not negative, else ``other_secs``
+    moved while that is not, else none. Only a timed call is placed: the
+    loader lets a lone arrival or departure stand for both, so a call has
+    both times or neither.
+    """
+    pieces: list[_TimePiece] = [(anchor - time_secs, None, time_secs - anchor)]
+    if other_secs > time_secs:
+        pieces.append(
+            (anchor - other_secs, anchor - time_secs - 1, other_secs - anchor)
+        )
+    return pieces
+
+
+def _starts_landing(
+    repetitions: _Repetitions,
+    pieces: Sequence[_TimePiece],
+    lo: float | None = None,
+    hi: float | None = None,
+    floor: int | None = None,
+    *,
+    skip: Sequence[tuple[int, int]] = (),
+) -> list[tuple[int, _FrequencyRow]]:
+    """Return the starts whose repetition puts a time in ``[lo, hi]``.
+
+    ``pieces`` place the time (see :func:`_time_pieces`); ``floor`` is a
+    least start; ``skip`` are ranges of starts (inclusive) left out. Each
+    piece's range of starts is solved for, less the skipped ranges, so the
+    walk covers only the starts whose time lands in the window and that
+    are not skipped -- however many the skipped ranges hold.
+    """
+    found: list[tuple[int, _FrequencyRow]] = []
+    for least, most, offset in pieces:
+        first, last = least, most
+        if floor is not None:
+            first = max(first, floor)
+        if lo is not None:
+            first = max(first, math.ceil(lo) - offset)
+        if hi is not None:
+            top = math.floor(hi) - offset
+            last = top if last is None else min(last, top)
+        for part_first, part_last in _less(first, last, skip):
+            found.extend(repetitions.starts(part_first, part_last))
+    return found
+
+
+def _less(
+    first: int, last: int | None, skip: Sequence[tuple[int, int]]
+) -> list[tuple[int, int | None]]:
+    """Return ``[first, last]`` (``last`` None: unbounded) less ``skip``.
+
+    The parts left, ascending and apart; ``skip`` holds inclusive ranges,
+    in any order, overlapping or not, one whose start is past its end
+    holding nothing.
+    """
+    parts: list[tuple[int, int | None]] = []
+    for skip_lo, skip_hi in sorted(part for part in skip if part[0] <= part[1]):
+        if last is not None and first > last:
+            break
+        if skip_hi < first:
+            continue
+        if last is not None and skip_lo > last:
+            break
+        if skip_lo > first:
+            parts.append((first, skip_lo - 1))
+        first = max(first, skip_hi + 1)
+    if last is None or first <= last:
+        parts.append((first, last))
+    return parts
+
+
+def _skips_by_day(
+    skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+) -> dict[date, dict[str, Sequence[tuple[int, int]]]]:
+    """Return the skipped start ranges by service day, then by trip."""
+    days: dict[date, dict[str, Sequence[tuple[int, int]]]] = {}
+    for (trip_id, day), ranges in (skip or {}).items():
+        days.setdefault(day, {})[trip_id] = ranges
+    return days
+
+
+# A call a scan of a stop's calls passes over in the index (one of a
+# service the read doesn't keep) costs about as much as this many index
+# seeks: a read scans a stop's calls when they are no more than its seeks
+# by service would be over this (see StaticIndex._seeks_by_service). The
+# calls it keeps cost the same by either plan.
+_SEEKS_PER_CALL = 1
+
+# A service with up to this many calls (on average) at a stop pair's
+# origin has its first and last journey there found among all its journeys
+# read; one with more, by seeking its first and last in time order (see
+# StaticIndex._seek_extremes).
+_CALLS_PER_SOUGHT_SERVICE = 2
+
+# A day running up to this many services has each sought for its first
+# and last journey at a stop pair, and remembered for the pair; a day
+# running more has its first and last read in time order instead, never
+# remembered (see StaticIndex._first_and_last_of).
+_SERVICES_SOUGHT = 64
+
+# The services an index remembers, over all stop pairs, the first and last
+# journey of, or that they have none though calling at both stops (see
+# StaticIndex._first_and_last_of): a handle's journey boards, many times
+# over. The pair least recently asked about is let go past it.
+_PAIR_SERVICES_REMEMBERED = 8192
+
+# A journey candidate in the order first/last are taken by: the origin's
+# departure (seconds from the day's start), trip id, origin stop_sequence.
+type _PairCandidate = tuple[int, str, int]
+# A service's first and last journey of a stop pair (see
+# StaticIndex._first_and_last_of).
+type _PairExtremes = tuple[_PairCandidate, _PairCandidate]
+
+
+@dataclass(slots=True)
+class _PairJourneys:
+    """What an index remembers of one stop pair's journeys, by service.
+
+    ``extremes`` holds each service sought that has a journey at the pair,
+    its first and last; ``without`` each one sought that calls at both of
+    its stops and has none. A service in neither was never sought, or
+    calls at one of the stops at most.
+    """
+
+    extremes: dict[str, _PairExtremes] = dataclass_field(default_factory=dict)
+    without: set[str] = dataclass_field(default_factory=set)
+
+    def size(self) -> int:
+        """Return the services remembered (see _PAIR_SERVICES_REMEMBERED)."""
+        return len(self.extremes) + len(self.without)
+
+
+class _BoardDay(NamedTuple):
+    """One service day a board reads (see StaticIndex._service_day_windows).
+
+    ``lo`` and ``hi`` are the board's window in seconds from the day's
+    start, both ends inclusive; ``active`` the services running that day.
+    """
+
+    service_date: date
+    day_start: datetime
+    active: set[str]
+    lo: float
+    hi: float
+
+
+def _window_runs(days: Sequence[_BoardDay]) -> list[tuple[float, float, list[int]]]:
+    """Return the days whose windows meet, together: ``(lo, hi, positions)``.
+
+    A run's window is the union of its days' (each in seconds from its own
+    day's start), and the runs' windows are apart, so a stored time falls
+    in at most one: a call read once per run is read once. A long window's
+    days overlap one another and make one run; a short one's lie apart.
+    """
+    runs: list[tuple[float, float, list[int]]] = []
+    for n in sorted(range(len(days)), key=lambda n: days[n].lo):
+        day = days[n]
+        if runs and day.lo <= runs[-1][1]:
+            lo, hi, members = runs[-1]
+            members.append(n)
+            runs[-1] = (lo, max(hi, day.hi), members)
+        else:
+            runs.append((day.lo, day.hi, [n]))
+    return runs
+
+
+def _days_running(days: Sequence[_BoardDay]) -> Callable[[str], list[int]]:
+    """Return a map of a service to the positions of the days it runs.
+
+    Each service's found once, when first asked for: so the work grows with
+    the services a read returns, not with every service the days run.
+    """
+    found: dict[str, list[int]] = {}
+
+    def running(service_id: str) -> list[int]:
+        positions = found.get(service_id)
+        if positions is None:
+            positions = found[service_id] = [
+                n for n, day in enumerate(days) if service_id in day.active
+            ]
+        return positions
+
+    return running
+
+
+def _running_on(days: Sequence[_BoardDay], positions: Sequence[int]) -> set[str]:
+    """Return the services running on any of the days at ``positions``."""
+    return set().union(*(days[n].active for n in positions))
+
+
+def _first_and_last(
+    extremes: Mapping[str, _PairExtremes], active: set[str]
+) -> tuple[tuple[str, int], tuple[str, int]]:
+    """Return a day's first and last journey identities (trip, origin sequence).
+
+    The least first and the greatest last of the day's services that have
+    a journey (``extremes``: every one there; see
+    :meth:`StaticIndex._first_and_last_of`), found from whichever of the
+    two is smaller.
+    """
+    if len(extremes) <= len(active):
+        held = [found for service_id, found in extremes.items() if service_id in active]
+    else:
+        held = [
+            found
+            for service_id in active
+            if (found := extremes.get(service_id)) is not None
+        ]
+    _secs, first_trip, first_sequence = min(first for first, _ in held)
+    _secs, last_trip, last_sequence = max(last for _, last in held)
+    return (first_trip, first_sequence), (last_trip, last_sequence)
+
+
+def _repeated_departure(
+    row: Sequence[Any], repetitions: _Repetitions, secs: int, frequency: _FrequencyRow
+) -> tuple[Any, ...] | None:
+    """Return a template call on the repetition at ``secs``, as a stored row.
+
+    None when the call is untimed on that repetition.
+    """
+    arrival, departure = _repeated_times(row[6], row[7], secs - repetitions.anchor)
+    if departure is None:
+        return None
+    return (
+        repetition_trip_id(row[0], secs),
+        *row[1:6],
+        arrival,
+        departure,
+        row[8],
+        secs,
+        *row[10:15],
+        _repeated_timepoint(row[15], frequency.exact_times),
+        *row[16:],
+    )
+
+
+def _scheduled_departures(
+    day: _BoardDay, rows: Iterable[Sequence[Any]]
+) -> list[ScheduledDeparture]:
+    """Return board rows on their service day, none past the end of datetime."""
+    found: list[ScheduledDeparture] = []
+    for (
+        trip_id,
+        route_id,
+        service_id,
+        headsign,
+        stop_id,
+        stop_sequence,
+        arr_secs,
+        dep_secs,
+        source_trip_id,
+        start_secs,
+        wheelchair,
+        bikes,
+        direction_id,
+        pickup_type,
+        drop_off_type,
+        timepoint,
+        stop_headsign,
+        trip_short_name,
+        block_id,
+    ) in rows:
+        try:
+            departure = day.day_start + timedelta(seconds=dep_secs)
+            arrival = (
+                day.day_start + timedelta(seconds=arr_secs)
+                if arr_secs is not None
+                else None
+            )
+        except OverflowError:
+            continue  # past the end of datetime: no instant to show
+        found.append(
+            ScheduledDeparture(
+                trip_id=trip_id,
+                route_id=route_id,
+                service_id=service_id,
+                headsign=headsign,
+                stop_id=stop_id,
+                stop_sequence=stop_sequence,
+                arrival=arrival,
+                departure=departure,
+                source_trip_id=source_trip_id,
+                start_secs=start_secs,
+                service_date=day.service_date,
+                wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
+                bikes_allowed=_enum_or_none(BikesAllowed, bikes),
+                direction_id=direction_id,
+                pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
+                drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
+                timepoint_exact=_timepoint_exact(timepoint),
+                stop_headsign=stop_headsign,
+                trip_short_name=trip_short_name,
+                block_id=block_id,
+            )
+        )
+    return found
+
+
+def _landing_extremes(
+    repetitions: _Repetitions, pieces: Sequence[_TimePiece], floor: int | None
+) -> list[tuple[int, int]]:
+    """Return each piece's (time, start) at its first and last start.
+
+    A piece's time grows with the start, so its earliest and latest times
+    are at its first and last starts at or after ``floor``.
+    """
+    found: list[tuple[int, int]] = []
+    for least, last, offset in pieces:
+        first = least if floor is None else max(least, floor)
+        earliest = repetitions.earliest_from(first)
+        latest = repetitions.latest_by(last)
+        if earliest is not None and latest is not None and earliest <= latest:
+            found.extend(((earliest + offset, earliest), (latest + offset, latest)))
+    return found
+
+
+def _repeated_times(
+    arrival: int | None, departure: int | None, shift: int
+) -> tuple[int | None, int | None]:
+    """Return a template call's (arrival, departure) on a repetition.
+
+    Each moved by ``shift``; one falling before its day starts is not
+    stored, the other standing in for it, as at load.
+    """
+    arrives = _shifted(arrival, shift)
+    departs = _shifted(departure, shift)
+    return (
+        arrives if arrives is not None else departs,
+        departs if departs is not None else arrives,
+    )
+
+
+def _repeated_timepoint(timepoint: int | None, exact_times: int | None) -> int | None:
+    """Return a template call's timepoint on a repetition.
+
+    exact_times=0 is service that "does not follow a fixed schedule": its
+    times are approximate (0) whatever the template says; an unparseable
+    exact_times leaves the call's exactness unknown.
+    """
+    return timepoint if exact_times == 1 else exact_times
 
 
 def _shifted(secs: int | None, shift: int) -> int | None:
@@ -1290,6 +2114,19 @@ class OnDemandRow(NamedTuple):
     drop_off_booking_rule_id: str | None
     wheelchair_accessible: WheelchairAccess | None
     exact_times: bool | None
+    # A frequency trip's call: its trip's repetitions, the index's own
+    # (see _Repetitions); the windows are the template's.
+    repetitions: _Repetitions | None = None
+
+    @property
+    def frequencies(self) -> tuple[_FrequencyRow, ...]:
+        """Return a frequency trip's rows, in file order; () on any other."""
+        return () if self.repetitions is None else self.repetitions.rows
+
+    @property
+    def template_departure_secs(self) -> int | None:
+        """Return the template time a start stands for; None if none repeats."""
+        return None if self.repetitions is None else self.repetitions.anchor
 
 
 class _ServicePattern(NamedTuple):
@@ -1301,17 +2138,37 @@ class _ServicePattern(NamedTuple):
 
 
 class DatableCall(NamedTuple):
-    """One on-demand call to date: its service, window and booking rules."""
+    """One on-demand call to date: its service, window and booking rules.
 
+    ``trip_id`` and ``stop_sequence`` order windows starting together. A
+    frequency trip's call carries its trip's ``repetitions`` (see
+    :class:`OnDemandRow`): its windows are the template's, dated on each
+    repetition.
+    """
+
+    trip_id: str
+    stop_sequence: int
     service_id: str
     start_window_secs: int
     end_window_secs: int
     pickup_booking_rule: BookingRule | None
     drop_off_booking_rule: BookingRule | None
+    repetitions: _Repetitions | None = None
+
+
+# A window queued by on_demand_windows: (window_start, trip id,
+# stop_sequence, call, service day, window_end, repetition start or None,
+# chained). A repetition's entry is ``chained`` when it is its day's first
+# and the next day waits on it.
+type _DatingEntry = tuple[datetime, str, int, int, date, datetime, int | None, bool]
 
 
 class DatedCall(NamedTuple):
-    """One call's window on one service date (see on_demand_windows)."""
+    """One call's window on one service date (see on_demand_windows).
+
+    ``start_secs`` is the repetition's start on a frequency trip's call,
+    else None.
+    """
 
     call: int
     service_date: date
@@ -1319,6 +2176,7 @@ class DatedCall(NamedTuple):
     window_end: datetime
     pickup_booking: BookingWindow | None
     drop_off_booking: BookingWindow | None
+    start_secs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1363,11 +2221,32 @@ class SlotRun(NamedTuple):
 
     ``run`` is the trip at the run's own start: its slot repetition's calls
     moved there, under the run's own synthetic id. ``slot_start`` is that
-    repetition's start, the scheduled run it stands in for.
+    repetition's start, the scheduled run it stands in for, and
+    ``slot_end`` where the starts naming it end (excluded; see
+    :meth:`_Repetitions.slot_end`).
     """
 
     slot_start: int
     run: TripInstanceCalls
+    slot_end: int
+
+
+class FrequencyTemplate(NamedTuple):
+    """A frequency trip as arithmetic: its starts and its template's times.
+
+    ``repetitions`` answers for the starts in a range (``starts``), and the
+    first or last one (``earliest_from``, ``latest_by``), without listing
+    the rest; its ``anchor`` is the template time a start stands for, each
+    repetition being the template moved by ``start - anchor``. ``times``
+    are the template's call times, ascending: a repetition leaves untimed
+    a time it would move before its day starts (see
+    :func:`_repeated_times`), so which ``anchor - time`` a start reaches
+    decides which of its calls are timed -- and nothing else about its
+    calls changes from one start to the next.
+    """
+
+    repetitions: _Repetitions
+    times: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -1375,7 +2254,7 @@ class ScheduledDeparture:
     """A scheduled stop event resolved to tz-aware datetimes.
 
     ``source_trip_id``/``start_secs`` form the RT-matching identity: for a
-    plain trip they are ``(trip_id, None)``; for a frequency-materialized
+    plain trip they are ``(trip_id, None)``; for a frequencies.txt
     repetition (synthetic ``{trip_id}#{start_secs}`` id) they are the
     template trip id and the repetition start in GTFS seconds -- the pair a
     GTFS-RT ``TripDescriptor`` (trip_id + start_time) addresses.
@@ -1466,13 +2345,82 @@ class ScheduledTrip:
     block_id: str | None
 
 
-def _days(first: date, last: date, *, backward: bool = False) -> Iterator[date]:
-    """Yield the dates from ``first`` through ``last``, lazily; or last to first."""
-    for offset in range(max((last - first).days + 1, 0)):
-        yield (
-            last - timedelta(days=offset)
-            if backward
-            else first + timedelta(days=offset)
+class _Reach(NamedTuple):
+    """How far departures reach past their service day (see _reach_profile).
+
+    ``normal`` is the latest departure short of ``_LONG_REACH``; ``long``
+    each later one a stored call has; ``long_runs`` the later ones
+    repetitions make, as ``(first, last, step)`` progressions -- none
+    listed, however many there are.
+    """
+
+    normal: int
+    long: tuple[int, ...]
+    long_runs: tuple[tuple[int, int, int], ...]
+
+
+class _TemplateJourney(NamedTuple):
+    """One origin call of a frequency trip's template, toward a destination.
+
+    ``trip`` is the trip's (route_id, headsign, wheelchair_accessible,
+    bikes_allowed, direction_id, short_name, block_id); ``origin`` and each
+    of ``destinations`` (by stop_sequence) a call's (stop_sequence,
+    arrival, departure, pickup_type, drop_off_type, timepoint,
+    stop_headsign). ``departures`` places the origin's departure on each
+    repetition (see :func:`_time_pieces`), and ``floor`` is the least start
+    at which some destination is timed: a journey needs both ends timed.
+    """
+
+    repetitions: _Repetitions
+    service_id: str
+    trip: tuple[Any, ...]
+    origin: tuple[Any, ...]
+    destinations: tuple[tuple[Any, ...], ...]
+    departures: list[_TimePiece]
+    floor: int
+
+    def ride(self, secs: int, row: _FrequencyRow) -> tuple[Any, ...] | None:
+        """Return the journey on the repetition at ``secs``, as _trips_on reads it.
+
+        The destination call first reached -- the earliest timed arrival,
+        the first by stop_sequence on a tie -- as the stored journeys' MIN
+        picks it. None when an end is untimed on that repetition.
+        """
+        shift = secs - self.repetitions.anchor
+        _, departure = _repeated_times(self.origin[1], self.origin[2], shift)
+        best: tuple[int, tuple[Any, ...]] | None = None
+        for call in self.destinations:
+            arrival, _ = _repeated_times(call[1], call[2], shift)
+            if arrival is not None and (best is None or arrival < best[0]):
+                best = (arrival, call)
+        if departure is None or best is None:
+            return None
+        arrival, destination = best
+        route_id, headsign, wheelchair, bikes, direction_id, short, block = self.trip
+        return (
+            repetition_trip_id(self.repetitions.trip_id, secs),
+            route_id,
+            self.service_id,
+            headsign,
+            departure,
+            arrival,
+            self.repetitions.trip_id,
+            secs,
+            wheelchair,
+            bikes,
+            direction_id,
+            self.origin[3],
+            self.origin[4],
+            _repeated_timepoint(self.origin[5], row.exact_times),
+            self.origin[6],
+            destination[3],
+            destination[4],
+            _repeated_timepoint(destination[5], row.exact_times),
+            destination[6],
+            self.origin[0],
+            destination[0],
+            short,
+            block,
         )
 
 
@@ -1514,6 +2462,264 @@ def _scratch_path(db_target: str) -> str:
     return path
 
 
+# Seeks of a service's exceptions not answering a search (see
+# RunDayIndex) before they are read on the days searched instead.
+_RUN_DAY_SEEKS = 4
+
+
+@dataclass(eq=False)
+class _ReadExceptions:
+    """A service's exceptions read on some of a :class:`RunDayIndex`'s days.
+
+    The ranges of positions read, ascending, disjoint and never touching
+    (``starts``, ``stops``); of those, its ADDED days an exception doesn't
+    remove, ascending, and its REMOVED ones; and whether it has had more
+    rows between a range's first day and its last than days there.
+    """
+
+    starts: list[int] = dataclass_field(default_factory=list)
+    stops: list[int] = dataclass_field(default_factory=list)
+    added: list[int] = dataclass_field(default_factory=list)
+    removed: set[int] = dataclass_field(default_factory=set)
+    dense: bool = False
+
+
+@dataclass(eq=False)
+class RunDayIndex:
+    """Ascending days, indexed to find the first a service runs on.
+
+    Built by :meth:`StaticIndex.run_day_index`. A day as
+    :meth:`StaticIndex.run_days` reads it: one whose start can be dated,
+    on which :meth:`StaticIndex.active_service_ids` holds the service --
+    its calendar row's weekday within its range, or an ADDED exception, a
+    REMOVED one winning. Its calendar days are found by arithmetic: for
+    each weekday its row runs on, a bisection to the first such day in
+    range. Its exceptions on the days are found from where asked, by
+    leapfrogging -- each seek on (service_id, date) to its next exception
+    from a day on, each bisection to the next day from that exception on
+    (see :meth:`_next_exception`) -- so a service with an exception on
+    the day found, or none before it, costs a seek, whatever the days
+    after. A seek not answering the search -- landing between two days,
+    or on one the service doesn't run on -- passes over a day; after
+    ``_RUN_DAY_SEEKS`` of those the service's exceptions are read on the
+    days each search covers instead (:meth:`_cover`), each day once and
+    never one no search reaches: its rows between the first day not
+    read yet and the last, up to one more than those days -- or, past
+    that, those days each looked up, as then too for each later read.
+    Then each search is a bisection to its first
+    ADDED day and the calendar's first day it doesn't remove, passing
+    over only the days an exception removes or whose start can't be
+    dated. A service's
+    calendar row is read the first time it is asked about, by its id:
+    never another service's.
+    """
+
+    index: StaticIndex
+    texts: list[str]  # the days as GTFS writes them, ascending
+    # Each weekday's days: their positions, and their dates as GTFS writes them.
+    weekdays: list[tuple[list[int], list[str]]]
+    undated: frozenset[int]  # the days whose start can't be dated
+    calendars: dict[str, list[tuple[Any, ...]]] = dataclass_field(default_factory=dict)
+    # Each service's seeks not answering a search, until its exceptions are read.
+    passed: dict[str, int] = dataclass_field(default_factory=dict)
+    # Each service's exceptions read on the days, once it has passed over
+    # _RUN_DAY_SEEKS.
+    exceptions: dict[str, _ReadExceptions] = dataclass_field(default_factory=dict)
+
+    def _calendar(self, service_id: str) -> list[tuple[Any, ...]]:
+        """Return the service's calendar rows, read once."""
+        if service_id not in self.calendars:
+            self.calendars[service_id] = self.index._query(
+                "SELECT monday, tuesday, wednesday, thursday, friday, saturday, "
+                "sunday, start_date, end_date FROM calendar WHERE service_id = ?",
+                (service_id,),
+            )
+        return self.calendars[service_id]
+
+    def _cover(self, service_id: str, start: int, end: int) -> _ReadExceptions:
+        """Return the service's exceptions read, ``[start, end)`` among them.
+
+        Only the days there not read before are read, a range at a time.
+        """
+        read = self.exceptions.setdefault(service_id, _ReadExceptions())
+        first = bisect.bisect_left(read.stops, start)  # touching ranges merge
+        last = bisect.bisect_right(read.starts, end)
+        low = start
+        for n in range(first, last):
+            if read.starts[n] > low:
+                self._read_range(service_id, read, low, read.starts[n])
+            low = max(low, read.stops[n])
+        if low < end:
+            self._read_range(service_id, read, low, end)
+        if first < last:
+            start, end = min(start, read.starts[first]), max(end, read.stops[last - 1])
+        read.starts[first:last] = [start]
+        read.stops[first:last] = [end]
+        return read
+
+    def _read_range(
+        self, service_id: str, read: _ReadExceptions, start: int, end: int
+    ) -> None:
+        """Add the service's exceptions on the days ``[start, end)`` to ``read``."""
+        texts = self.texts[start:end]
+        rows: list[tuple[Any, ...]] = []
+        if not read.dense:
+            rows = self.index._query(
+                "SELECT date, exception_type FROM calendar_dates "
+                "WHERE service_id = ? AND date BETWEEN ? AND ? LIMIT ?",
+                (service_id, texts[0], texts[-1], len(texts) + 1),
+            )
+            read.dense = len(rows) > len(texts)
+        if read.dense:  # more rows between than days: each day looked up
+            rows = self.index._select(
+                "SELECT date, exception_type FROM calendar_dates "
+                f"WHERE service_id = ? AND date IN {_IDS}",
+                (service_id, _Ids(tuple(texts))),
+            )
+        kinds: dict[int, set[int]] = {}
+        for raw, kind in rows:
+            position = bisect.bisect_left(self.texts, raw, start, end)
+            if position < end and self.texts[position] == raw:
+                kinds.setdefault(position, set()).add(kind)
+        at = bisect.bisect_left(read.added, start)
+        read.added[at:at] = sorted(
+            position
+            for position, found in kinds.items()
+            if _EXCEPTION_SERVICE_ADDED in found
+            and _EXCEPTION_SERVICE_REMOVED not in found
+        )
+        read.removed.update(
+            position
+            for position, found in kinds.items()
+            if _EXCEPTION_SERVICE_REMOVED in found
+        )
+
+    def _next_calendar_day(
+        self,
+        rows: list[tuple[Any, ...]],
+        start: int,
+        end: int,
+        removed: set[int] | frozenset[int] = frozenset(),
+    ) -> int | None:
+        """Return the first day in ``[start, end)`` a calendar row runs on.
+
+        Its weekday, in its range, its start dated, and not ``removed``.
+        """
+        best: int | None = None
+        for row in rows:
+            first, last = row[7], row[8]
+            if first is None or last is None:
+                continue
+            for weekday, (positions, dates) in enumerate(self.weekdays):
+                if row[weekday] != 1:
+                    continue
+                n = max(
+                    bisect.bisect_left(positions, start),
+                    bisect.bisect_left(dates, first),
+                )
+                while (
+                    n < len(positions)
+                    and dates[n] <= last
+                    and positions[n] < (end if best is None else best)
+                ):
+                    if positions[n] not in removed and positions[n] not in self.undated:
+                        best = positions[n]
+                        break
+                    n += 1
+        return best
+
+    def _next_exception(
+        self, service_id: str, start: int, end: int
+    ) -> tuple[int, set[int]] | Literal[False] | None:
+        """Return the first day in ``[start, end)`` the service has exceptions on.
+
+        Its position and their kinds; None if none. Leapfrogged: a seek on
+        (service_id, date) to the service's first exception date from a
+        day on, then a bisection to the first day from that date on, until
+        the two meet -- so never an exception or a day between two met.
+        Each seek landing between two days passes one over: False once
+        the service has passed over ``_RUN_DAY_SEEKS``, its search not done.
+        """
+        at = start
+        while at < end:
+            if self.passed.get(service_id, 0) >= _RUN_DAY_SEEKS:
+                return False
+            rows = self.index._query(
+                "SELECT date, exception_type FROM calendar_dates "
+                "WHERE service_id = ? AND date = (SELECT date FROM calendar_dates "
+                "WHERE service_id = ? AND date >= ? ORDER BY date LIMIT 1)",
+                (service_id, service_id, self.texts[at]),
+            )
+            if not rows:
+                return None
+            raw = rows[0][0]
+            at = bisect.bisect_left(self.texts, raw, at, end)
+            if at < end and self.texts[at] == raw:
+                return at, {kind for _, kind in rows}
+            self.passed[service_id] = self.passed.get(service_id, 0) + 1
+        return None
+
+    def first(
+        self, service_id: str, start: int = 0, stop: int | None = None
+    ) -> int | None:
+        """Return the position of the first day in ``[start, stop)`` it runs on.
+
+        None if none (``stop`` None: to the last day).
+        """
+        rows = self._calendar(service_id)
+        end = len(self.texts) if stop is None else min(stop, len(self.texts))
+        at = start
+        while at < end:
+            if service_id in self.exceptions:
+                return self._first_read(service_id, rows, at, end)
+            running = self._next_calendar_day(rows, at, end)
+            found = self._next_exception(
+                service_id, at, end if running is None else running + 1
+            )
+            if found is False:
+                return self._first_read(service_id, rows, at, end)
+            if found is None:
+                return running
+            position, kinds = found
+            if _EXCEPTION_SERVICE_REMOVED not in kinds and (
+                position == running
+                or (_EXCEPTION_SERVICE_ADDED in kinds and position not in self.undated)
+            ):
+                return position
+            self.passed[service_id] = self.passed.get(service_id, 0) + 1
+            at = position + 1
+        return None
+
+    def runs(self, service_id: str, places: Sequence[tuple[int, int]]) -> list[int]:
+        """Return the days at ``places`` (ranges, ascending) the service runs on.
+
+        Each found by :meth:`first` from the one before: so the days it
+        runs on, and those it passes over finding them.
+        """
+        found: list[int] = []
+        for start, stop in places:
+            at = start
+            while (position := self.first(service_id, at, stop)) is not None:
+                found.append(position)
+                at = position + 1
+        return found
+
+    def _first_read(
+        self, service_id: str, rows: list[tuple[Any, ...]], start: int, end: int
+    ) -> int | None:
+        """Return :meth:`first`'s answer from the service's exceptions, read."""
+        read = self._cover(service_id, start, end)
+        added, removed = read.added, read.removed
+        n = bisect.bisect_left(added, start)
+        while n < len(added) and added[n] < end and added[n] in self.undated:
+            n += 1
+        best = added[n] if n < len(added) and added[n] < end else None
+        running = self._next_calendar_day(
+            rows, start, end if best is None else best, removed
+        )
+        return best if running is None else running
+
+
 class StaticIndex:
     """Read interface over the built SQLite database."""
 
@@ -1537,7 +2743,19 @@ class StaticIndex:
         self._patterns: dict[str, _ServicePattern | None] = {}
         self._first_date: date | None = None
         self._first_date_known = False
-        self._reach: tuple[int, tuple[int, ...]] | None = None
+        self._reach: _Reach | None = None
+        # The feed's repeating trips, read once; each one's rows, once asked.
+        self._frequency_trip_ids: frozenset[str] | None = None
+        self._frequency_trips: dict[str, _Repetitions] = {}
+        # Each service's key, and those of the services with templates (see
+        # _service_keys): read once.
+        self._service_key_of: dict[str, int] | None = None
+        self._template_services: frozenset[str] = frozenset()
+        # Some stop pairs' journeys' first and last per service (see
+        # _first_and_last_of), least recently asked about first, and the
+        # services they remember, together.
+        self._pair_journeys: dict[tuple[str, str], _PairJourneys] = {}
+        self._pair_services = 0
 
     # -- construction ------------------------------------------------------
 
@@ -1570,7 +2788,8 @@ class StaticIndex:
         Stop times are "in the time zone specified by
         ``agency.agency_timezone``", so agency.txt's zone wins; the
         catalog's ``timezone_name`` is used only when agency.txt names no
-        valid zone (absent file, blank cell, unknown name).
+        valid zone in any row (absent file, blank cells, unknown names): the
+        first row's unknown name doesn't hide a later row's valid one.
         """
         _stop_if_cancelled(cancelled)
         step = _checkpointed(progress, cancelled)
@@ -1640,13 +2859,11 @@ class StaticIndex:
                 f"{_file_uri(db_target)}?mode=rw", uri=True, check_same_thread=False
             )
             problem = "is not a built static index"
-            meta = dict(reopened.execute("SELECT key, value FROM meta").fetchall())
-            if (
-                isinstance(meta.get("dataset_id"), str)
-                and isinstance(meta.get("timezone"), str)
-                and meta.get("schema_version") == str(SCHEMA_VERSION)
-            ):
-                return cls(reopened, meta["dataset_id"], meta["timezone"])
+            # The rule open_cached serves by: a usable meta over anything
+            # less than a whole, intact index (a meta table alone, a damaged
+            # page) is no index.
+            if (index := cls._adopted(reopened, None)) is not None:
+                return index
         except _REOPEN_ERRORS:
             pass
         except BaseException:
@@ -1688,27 +2905,41 @@ class StaticIndex:
         except _CACHE_DAMAGE:
             return None
         try:
-            meta = dict(conn.execute("SELECT key, value FROM meta"))
-        except _CACHE_DAMAGE:
-            conn.close()
-            return None
-        if (
-            meta.get("dataset_id") != dataset_id
-            or meta.get("schema_version") != str(SCHEMA_VERSION)
-            or "timezone" not in meta
-            or not cls._intact(conn)  # last: it reads the whole file
-        ):
-            conn.close()
-            return None
-        try:
-            return cls(conn, dataset_id, meta["timezone"])
-        except (ZoneInfoNotFoundError, TypeError, ValueError, OSError):
+            index = cls._adopted(conn, dataset_id)
+        except _CACHE_MISSES:
             # Unusable cached timezone metadata (unknown key, empty, or a
             # non-string the column's TEXT affinity left as a blob) is a
             # cache miss like any other corruption: ZoneInfo raises in
-            # __init__, one layer below the guards above.
+            # __init__, one layer below _adopted's checks.
+            index = None
+        if index is None:
             conn.close()
+        return index
+
+    @classmethod
+    def _adopted(
+        cls, conn: sqlite3.Connection, dataset_id: str | None
+    ) -> StaticIndex | None:
+        """Return the index ``conn``'s file holds, if it is one to serve.
+
+        The one rule both :meth:`open_cached` and a build's reopen take a
+        file by: its meta names a dataset (``dataset_id``'s, when given), a
+        zone and this schema version, and the file is a whole, intact index
+        (:meth:`_intact`, checked last: it reads every page). None when it
+        is not; what reading the file or its zone raises propagates, for
+        each caller to judge.
+        """
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        stored = meta.get("dataset_id")
+        if (
+            not isinstance(stored, str)
+            or (dataset_id is not None and stored != dataset_id)
+            or meta.get("schema_version") != str(SCHEMA_VERSION)
+            or "timezone" not in meta
+            or not cls._intact(conn)
+        ):
             return None
+        return cls(conn, stored, meta["timezone"])
 
     @staticmethod
     def stored_dataset(db_path: Path) -> str | None:
@@ -1758,18 +2989,22 @@ class StaticIndex:
 
     @staticmethod
     def _timezone_from_agency(archive: zipfile.ZipFile, names: set[str]) -> str | None:
-        """Return the first non-blank agency_timezone in agency.txt, if any.
+        """Return the first valid agency_timezone in agency.txt, if any.
 
-        Read before the loaders run, so an unreadable file (not UTF-8, a
-        ragged row) fails here as the loaders would: FeedParseError.
+        GTFS requires every agency to name the same zone, so the first one
+        that is a zone at all is the feed's: a blank cell or an unknown name
+        on an earlier row is passed over, not taken as agency.txt naming
+        none. Read before the loaders run, so an unreadable file (not
+        UTF-8, a ragged row) fails here as the loaders would:
+        FeedParseError.
         """
         if "agency.txt" not in names:
             return None
 
         def first_zone(_fp: IO[bytes], reader: csv.DictReader[str]) -> str | None:
             for row in reader:
-                tz_name = (row.get("agency_timezone") or "").strip()
-                if tz_name:
+                tz_name = row.get("agency_timezone") or ""
+                if tz_name and _valid_zone(tz_name):
                     return tz_name
             return None
 
@@ -1788,9 +3023,11 @@ class StaticIndex:
             ("stops.txt", cls._load_stops),
             ("routes.txt", cls._load_routes),
             ("trips.txt", cls._load_trips),
+            # stop_times.txt MUST follow trips.txt: each call stores its
+            # trip's service.
             ("stop_times.txt", cls._load_stop_times),
             # frequencies.txt MUST follow trips.txt and stop_times.txt: its
-            # loader reads both tables to materialize repetitions.
+            # loader reads both tables to set its trips' templates apart.
             ("frequencies.txt", cls._load_frequencies),
             ("calendar.txt", cls._load_calendar),
             ("calendar_dates.txt", cls._load_calendar_dates),
@@ -1834,8 +3071,10 @@ class StaticIndex:
         of its first TIMED call by stop_sequence (the loader already lets a
         lone arrival or departure stand for both; sequences never repeat
         within a trip); a trip of one call starts at its arrival. Matches
-        :meth:`_trip_spans`. Runs once all stop_times, frequency
-        repetitions included, are loaded.
+        :meth:`_trip_spans`. Runs once all stop_times are loaded, a
+        frequency trip's calls moved to the template tables: no repetition
+        is stored, nor its first departure (its start, made at query time),
+        and the trip itself, left without calls, has none.
         """
         # Separate statements, not executescript: that commits first, and the
         # build must stay one transaction (see build).
@@ -1915,13 +3154,18 @@ class StaticIndex:
         rows: list[tuple[object, ...]] = []
         sql = "INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
         for row in reader:
+            latitude = _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE)
+            longitude = _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE)
+            if latitude is None or longitude is None:
+                # Half a pair is no position: neither, as an absent pair.
+                latitude = longitude = None
             rows.append(
                 (
                     row["stop_id"],
                     row.get("stop_name") or None,
-                    _coordinate(row.get("stop_lat", ""), "stop_lat", _MAX_LATITUDE),
-                    _coordinate(row.get("stop_lon", ""), "stop_lon", _MAX_LONGITUDE),
-                    row.get("parent_station") or None,
+                    latitude,
+                    longitude,
+                    _cell(row, "parent_station"),  # blank is none
                     _defaulted_int(row.get("location_type"), 0),
                     row.get("stop_code") or None,
                     row.get("platform_code") or None,
@@ -1980,7 +3224,7 @@ class StaticIndex:
         report: Callable[[], None] | None = None,
     ) -> None:
         rows: list[tuple[object, ...]] = []
-        sql = "INSERT OR REPLACE INTO trips VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,1)"
+        sql = "INSERT OR REPLACE INTO trips VALUES (?,?,?,?,?,?,?,?,?,NULL,1)"
         for row in reader:
             rows.append(
                 (
@@ -1988,8 +3232,6 @@ class StaticIndex:
                     row["route_id"],
                     row["service_id"],
                     row.get("trip_headsign") or None,
-                    row["trip_id"],  # source_trip_id: a plain trip is its own source
-                    None,  # start_secs: only frequency repetitions carry one
                     _defaulted_int(row.get("wheelchair_accessible"), 0),
                     _defaulted_int(row.get("bikes_allowed"), 0),
                     _lenient_int(row.get("direction_id")),
@@ -2002,6 +3244,12 @@ class StaticIndex:
                 if report is not None:
                     report()
         cls._batched_insert(conn, sql, rows)
+        # Keyed once every trip is read: a trip_id listed twice keeps its
+        # last row, and its service with it.
+        conn.execute(
+            "INSERT INTO services (service_id) "
+            "SELECT DISTINCT service_id FROM trips ORDER BY service_id"
+        )
         if report is not None:
             report()
 
@@ -2023,10 +3271,30 @@ class StaticIndex:
         stop_sequence values "MUST increase along the trip": a trip
         repeating one among its calls, fixed or Flex, fails the build (see
         :meth:`_refuse_repeated_sequences`).
+
+        A call names its place by ``stop_id``, ``location_id`` or
+        ``location_group_id`` (stop_id is required where neither of the
+        others is defined): a header with none of these columns -- field
+        names are case-sensitive -- states no call's place and fails the
+        build, rather than every row being skipped into an empty schedule.
         """
+        if reader.fieldnames is not None and not {
+            "stop_id",
+            *_FLEX_PLACE_COLUMNS,
+        } & set(reader.fieldnames):
+            raise _RefusedError(
+                "no stop_id, location_id or location_group_id column names a "
+                "call's place"
+            )
         rows: list[tuple[object, ...]] = []
         flex_rows: list[tuple[object, ...]] = []
-        sql = "INSERT INTO stop_times VALUES (?,?,?,?,?,?,?,?,?)"
+        # Each call takes its trip's service key: trips.txt is read first
+        # (see _load_all).
+        sql = (
+            "INSERT INTO stop_times VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,"
+            "(SELECT s.service_key FROM trips t JOIN services s "
+            "ON s.service_id = t.service_id WHERE t.id = ?1))"
+        )
         for row in reader:
             stop_id = _cell(row, "stop_id")
             if any(_cell(row, column) for column in _FLEX_COLUMNS):
@@ -2102,84 +3370,67 @@ class StaticIndex:
         reader: csv.DictReader[str],
         report: Callable[[], None] | None = None,
     ) -> None:
-        """Materialize frequencies.txt repetitions into concrete trips.
+        """Store frequencies.txt as written, its trips' calls as templates.
 
         frequencies.txt defines a trip's stop_times rows as a TEMPLATE plus
         repetition rules; the template alone is not a real trip. Each
-        repetition becomes a full copy of the template under a synthetic
-        trip id ``{trip_id}#{start_secs}`` (e.g. ``CITY1#21600``), shifted
-        so the first stop's DEPARTURE lands on the repetition start --
+        repetition is the template's calls under a synthetic trip id
+        ``{trip_id}#{start_secs}`` (e.g. ``CITY1#21600``), moved so the
+        first stop's DEPARTURE lands on the repetition start --
         ``start_time`` is the "time at which the first vehicle departs from
-        the first stop" -- while every other call keeps its offset from it;
-        the original template rows are then deleted. A shifted time that
-        would fall before its service day starts (an origin dwell on a
-        repetition starting at 00:00:00, or a template timed backwards) is
-        not representable and is stored blank, the call's other time
-        standing in for it as at load. Repetition starts are ``start_time
-        + n * headway_secs`` for n = 0.. while STRICTLY less than
-        ``end_time`` (a repetition landing exactly on end_time does not
-        run), and identical start seconds produced by overlapping rows for
-        the same trip are deduplicated (the first row wins) so synthetic
-        ids stay unique. Both exact_times values are materialized at the
-        stated headway, the standard journey-planner interpretation; but
-        exact_times=0 (or empty) is service that "does not follow a fixed
-        schedule", so its repetitions' times are stored as approximate
-        (timepoint 0) whatever the template says, and an unparseable
-        exact_times leaves timepoint unknown. A template's GTFS-Flex calls
-        are copied into each repetition with their windows shifted alike;
-        the anchor is then the first fixed call that is timed when Flex
-        calls come before it (the trip's first stop is a window, with no
-        departure to measure from), and a template with no timed call --
-        Flex calls alone, or untimed stops with windows before and after
-        them, so that none is the first or last stop whose time the spec
-        requires -- has no anchor and is kept as one unrepeated trip, its
-        exactness unknown. An exact_times=0 repetition
-        also keeps its headway as ``slot_secs``: GTFS-RT names such a run by
-        a start_time that "may be arbitrary", and :meth:`slot_runs` finds
-        the repetition whose slot it starts in.
+        the first stop" -- while every other call keeps its offset from it.
+        A moved time that would fall before its service day starts (an
+        origin dwell on a repetition starting at 00:00:00, or a template
+        timed backwards) is not representable and is blank, the call's
+        other time standing in for it as at load. Repetition starts are
+        ``start_time + n * headway_secs`` for n = 0.. while STRICTLY less
+        than ``end_time`` (a repetition landing exactly on end_time does
+        not run); a start overlapping rows for the same trip share is made
+        once, by the row listed first, so synthetic ids stay unique. Both
+        exact_times values repeat at the stated headway, the standard
+        journey-planner interpretation; but exact_times=0 (or empty) is
+        service that "does not follow a fixed schedule", so its
+        repetitions' times are approximate (timepoint 0) whatever the
+        template says, and an unparseable exact_times leaves timepoint
+        unknown. A template's GTFS-Flex calls repeat with it, their windows
+        moved alike; the anchor is then the first fixed call that is timed
+        when Flex calls come before it (the trip's first stop is a window,
+        with no departure to measure from), and a template with no timed
+        call -- Flex calls alone, or untimed stops with windows before and
+        after them, so that none is the first or last stop whose time the
+        spec requires -- has no anchor and is kept as one unrepeated trip,
+        its exactness unknown. An exact_times=0 repetition's headway is its
+        slot: GTFS-RT names such a run by a start_time that "may be
+        arbitrary", and :meth:`slot_runs` finds the repetition whose slot
+        it starts in.
 
-        A trips row is duplicated per repetition under the synthetic id
-        (INSERT..SELECT from the original row, a no-op for orphan trips)
-        so every downstream join on trips.id -- departure boards, trip
-        queries, route/headsign pickers -- works unchanged; the ORIGINAL
-        trip row is kept so RT lookups keyed by the bare template trip id
-        (e.g. vehicle positions) still resolve a route. Each duplicated
-        row carries ``(source_trip_id, start_secs)`` = (template trip id,
-        repetition start), the identity a GTFS-RT TripDescriptor
-        (trip_id + start_time) addresses, so realtime matching reads real
-        columns instead of string-parsing the synthetic id (which would be
-        ambiguous if a real trip id contained ``#``). Materialized times
-        may exceed 24:00:00 and flow through the normal service-day
-        handling. A row referencing a trip with no stop_times template is
-        skipped, matching the loaders' no-referential-checks policy. A
-        real trip id that equals a synthetic one (a literal ``#<secs>``
-        suffix) fails the build: the two trips' calls would share one id.
-        Malformed rows (unparseable or missing times, non-positive headway)
-        raise, mirroring stop_times.
+        Nothing is repeated here: a repeated trip's calls move to the
+        template tables, its frequencies.txt rows to ``frequencies`` with
+        their anchor, and every query makes the repetitions it reads from
+        them (see :class:`_Repetitions`) -- so a row repeating its trip
+        every second for years builds as fast as one repeating it twice,
+        and stores no more. The trip's own trips row stays, with no calls
+        and no first departure, so realtime lookups keyed by the bare
+        template id (e.g. vehicle positions) still resolve a route; each
+        repetition reads its trip's row, its id naming the trip and its
+        start (see :func:`_repetition_of`) -- the identity a GTFS-RT
+        TripDescriptor (trip_id + start_time) addresses, which a query's
+        answer carries as ``source_trip_id`` and ``start_secs``. A trip
+        whose rows hold no start has no repetition, and no calls. A row
+        referencing a trip with no stop_times template is skipped,
+        matching the loaders' no-referential-checks policy. A trip id the
+        feed uses -- in trips.txt, or on fixed or Flex calls trips.txt
+        doesn't list -- that equals a synthetic one (a literal ``#<secs>``
+        suffix) fails the build: the two trips would share one id.
+        Malformed rows (unparseable or missing times, non-positive
+        headway) raise, mirroring stop_times.
         """
         spans = cls._parse_frequency_spans(reader)
-        # The INSERT..SELECT and the template copy below must carry EVERY
-        # descriptive trip/stop_time column, or repetitions would silently
-        # drop wheelchair/bikes/direction and pickup/drop-off/timepoint/
-        # headsign metadata their template declared.
-        trips_sql = (
-            "INSERT OR REPLACE INTO trips "
-            "(id, route_id, service_id, headsign, source_trip_id, start_secs, "
-            "wheelchair_accessible, bikes_allowed, direction_id, "
-            "short_name, block_id, slot_secs, exact_times) "
-            "SELECT ?, route_id, service_id, headsign, ?, ?, "
-            "wheelchair_accessible, bikes_allowed, direction_id, "
-            "short_name, block_id, ?, ? "
-            "FROM trips WHERE id = ?"
-        )
-        stop_times_sql = "INSERT INTO stop_times VALUES (?,?,?,?,?,?,?,?,?)"
-        trip_rows: list[tuple[object, ...]] = []
-        stop_time_rows: list[tuple[object, ...]] = []
-        flex_rows: list[tuple[object, ...]] = []
-        for trip_id, trip_spans in spans.items():
+        cls._take_feed_trip_ids(conn)
+        stored: list[tuple[object, ...]] = []
+        for trip_id, rows in spans.items():
             template = conn.execute(
-                "SELECT stop_id, arrival_secs, departure_secs, stop_sequence, "
-                "pickup_type, drop_off_type, timepoint, stop_headsign "
+                "SELECT stop_id, arrival_secs, departure_secs, stop_sequence "
                 "FROM stop_times WHERE trip_id = ? ORDER BY stop_sequence",
                 (trip_id,),
             ).fetchall()
@@ -2223,98 +3474,92 @@ class StaticIndex:
                     f"frequency trip {trip_id!r} has an untimed first or last "
                     "stop, and no time to anchor repetition offsets"
                 )
+            repetitions = _Repetitions(
+                trip_id, anchor, tuple(row for row in rows if row.start < row.end)
+            )
+            _require_storable_repetitions(
+                trip_id, template, flex_template, repetitions.latest_by(None), anchor
+            )
+            cls._refuse_a_taken_id(conn, repetitions)
+            if repetitions.rows:
+                conn.execute(
+                    "INSERT INTO template_stop_times "
+                    "SELECT * FROM stop_times WHERE trip_id = ?",
+                    (trip_id,),
+                )
+                conn.execute(
+                    "INSERT INTO template_flex_stop_times "
+                    "SELECT * FROM flex_stop_times WHERE trip_id = ?",
+                    (trip_id,),
+                )
             conn.execute("DELETE FROM stop_times WHERE trip_id = ?", (trip_id,))
             conn.execute("DELETE FROM flex_stop_times WHERE trip_id = ?", (trip_id,))
-            starts: dict[int, tuple[int | None, int]] = {}
-            for start_secs, end_secs, headway_secs, exact_times in trip_spans:
-                rep_start = start_secs
-                while rep_start < end_secs:
-                    starts.setdefault(rep_start, (exact_times, headway_secs))
-                    rep_start += headway_secs
-            _require_storable_repetitions(
-                trip_id, template, flex_template, starts, anchor
+            stored.extend(
+                (trip_id, order, *row, anchor)
+                for order, row in enumerate(repetitions.rows)
             )
-            for rep_start, (exact_times, headway_secs) in sorted(starts.items()):
-                synthetic_id = repetition_trip_id(trip_id, rep_start)
-                if conn.execute(
-                    "SELECT 1 FROM trips WHERE id = ? AND source_trip_id = id",
-                    (synthetic_id,),
-                ).fetchone():
-                    raise _RefusedError(
-                        f"trip {synthetic_id!r} has the id of a repetition of "
-                        f"frequency trip {trip_id!r} (starting at {rep_start}s)"
-                    )
-                shift = rep_start - anchor
-                trip_rows.append(
-                    (
-                        synthetic_id,
-                        trip_id,
-                        rep_start,
-                        headway_secs if exact_times == 0 else None,
-                        exact_times,
-                        trip_id,
-                    )
-                )
-                for (
-                    stop_id,
-                    arrival_secs,
-                    departure_secs,
-                    stop_sequence,
-                    pickup_type,
-                    drop_off_type,
-                    timepoint,
-                    stop_headsign,
-                ) in template:
-                    arrival = _shifted(arrival_secs, shift)
-                    departure = _shifted(departure_secs, shift)
-                    stop_time_rows.append(
-                        (
-                            synthetic_id,
-                            stop_id,
-                            arrival if arrival is not None else departure,
-                            departure if departure is not None else arrival,
-                            stop_sequence,
-                            pickup_type,
-                            drop_off_type,
-                            timepoint if exact_times == 1 else exact_times,
-                            stop_headsign,
-                        )
-                    )
-                flex_rows.extend(
-                    (
-                        synthetic_id,
-                        *flex[1:5],
-                        _shifted(flex[5], shift),
-                        _shifted(flex[6], shift),
-                        *flex[7:],
-                    )
-                    for flex in flex_template
-                )
-                if len(stop_time_rows) >= _BATCH_SIZE:
-                    cls._batched_insert(conn, trips_sql, trip_rows)
-                    cls._batched_insert(conn, stop_times_sql, stop_time_rows)
-                    cls._batched_insert(conn, _FLEX_INSERT_SQL, flex_rows)
-                    if report is not None:
-                        report()
-        cls._batched_insert(conn, trips_sql, trip_rows)
-        cls._batched_insert(conn, stop_times_sql, stop_time_rows)
-        cls._batched_insert(conn, _FLEX_INSERT_SQL, flex_rows)
+        conn.executemany("INSERT INTO frequencies VALUES (?,?,?,?,?,?,?)", stored)
+        conn.execute("DROP TABLE feed_trip_ids")
         if report is not None:
             report()
 
     @staticmethod
+    def _take_feed_trip_ids(conn: sqlite3.Connection) -> None:
+        """Note every trip id the feed itself uses.
+
+        trips.txt's, and those of calls trips.txt doesn't list (kept, as
+        every loader keeps them): a repetition's id must be none of them
+        (see :meth:`_refuse_a_taken_id`). Separate statements, not
+        executescript: that commits first, and the build must stay one
+        transaction (see build). Dropped once frequencies.txt is stored.
+        """
+        conn.execute("CREATE TEMP TABLE feed_trip_ids (id TEXT PRIMARY KEY)")
+        conn.execute(
+            "INSERT INTO feed_trip_ids SELECT id FROM trips "
+            "UNION SELECT trip_id FROM stop_times "
+            "UNION SELECT trip_id FROM flex_stop_times"
+        )
+
+    @staticmethod
+    def _refuse_a_taken_id(conn: sqlite3.Connection, repetitions: _Repetitions) -> None:
+        """Refuse a repetition whose id the feed already uses for a trip.
+
+        The two trips would share one id: one run read for the other, or
+        the two merged. Only ids starting ``{trip_id}#`` can be one -- a
+        range of the id index -- and each is a repetition's when its rows
+        hold the start it names; the earliest such start is reported.
+        """
+        prefix = f"{repetitions.trip_id}#"
+        taken = [
+            secs
+            for (trip_id,) in conn.execute(
+                "SELECT id FROM feed_trip_ids WHERE id > ? AND id < ?",
+                # Every id starting with the prefix sorts between it and
+                # the prefix with its "#" made the next character, "$".
+                (prefix, f"{repetitions.trip_id}$"),
+            )
+            if (named := _repetition_of(trip_id)) is not None
+            and named[0] == repetitions.trip_id
+            and repetitions.row_of(secs := named[1]) is not None
+        ]
+        if taken:
+            rep_start = min(taken)
+            raise _RefusedError(
+                f"trip {repetition_trip_id(repetitions.trip_id, rep_start)!r} has "
+                "the id of a repetition of frequency trip "
+                f"{repetitions.trip_id!r} (starting at {rep_start}s)"
+            )
+
+    @staticmethod
     def _parse_frequency_spans(
         reader: csv.DictReader[str],
-    ) -> dict[str, list[tuple[int, int, int, int | None]]]:
-        """Parse frequencies rows into per-trip spans.
+    ) -> dict[str, list[_FrequencyRow]]:
+        """Parse frequencies rows into per-trip rows, in file order.
 
-        Each span is (start, end, headway, exact_times): exact_times is 0
-        for an absent or blank cell ("0 or empty"), 0/1 as written, and
-        None when unparseable or outside that vocabulary. Raises (via the
-        ``_load_all`` wrapping into FeedParseError) on rows missing a
-        start/end time or carrying a non-positive headway.
+        Raises (via the ``_load_all`` wrapping into FeedParseError) on rows
+        missing a start/end time or carrying a non-positive headway.
         """
-        spans: dict[str, list[tuple[int, int, int, int | None]]] = {}
+        spans: dict[str, list[_FrequencyRow]] = {}
         for row in reader:
             trip_id = row["trip_id"]
             start_secs = parse_gtfs_time(row.get("start_time", ""))
@@ -2330,7 +3575,7 @@ class StaticIndex:
                 )
             exact_times = _defaulted_int(row.get("exact_times"), 0)
             spans.setdefault(trip_id, []).append(
-                (
+                _FrequencyRow(
                     start_secs,
                     end_secs,
                     headway_secs,
@@ -2346,16 +3591,23 @@ class StaticIndex:
         reader: csv.DictReader[str],
         report: Callable[[], None] | None = None,
     ) -> None:
+        """Load calendar.txt, which GTFS requires every weekday column of.
+
+        A missing column states nothing about its weekday, so it fails the
+        build rather than reading as no service that day; an empty cell
+        in a present column does read as no service.
+        """
+        if reader.fieldnames is not None and (
+            missing := [day for day in _WEEKDAY_COLUMNS if day not in reader.fieldnames]
+        ):
+            raise _RefusedError(f"calendar.txt has no {', '.join(missing)} column")
         rows: list[tuple[object, ...]] = []
         sql = "INSERT OR REPLACE INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)"
         for row in reader:
             rows.append(
                 (
                     row["service_id"],
-                    *(
-                        _strict_int(row.get(day) or "0", day)
-                        for day in _WEEKDAY_COLUMNS
-                    ),
+                    *(_strict_int(row[day] or "0", day) for day in _WEEKDAY_COLUMNS),
                     _canonical_date(row.get("start_date")),
                     _canonical_date(row.get("end_date")),
                 )
@@ -2441,9 +3693,10 @@ class StaticIndex:
         A file that is not one says nothing about any zone, so it fails the
         build as malformed JSON does. Within it, a Feature that cannot name
         a zone is skipped (see :func:`_location_row`). Ids "must be unique";
-        where they are not, the last Feature with the id wins, as the last
-        row does in stops.txt -- even one that names no valid zone, which
-        then leaves none: the earlier Feature may be the one it replaced.
+        where they are not -- once trimmed, as a CSV id is -- the last
+        Feature with the id wins, as the last row does in stops.txt -- even
+        one that names no valid zone, which then leaves none: the earlier
+        Feature may be the one it replaced. A blank id is no id.
         """
         features = document.get("features") if isinstance(document, dict) else None
         if (
@@ -2538,7 +3791,7 @@ class StaticIndex:
                 if parse is _lenient_time and gtfs_time_offset(value) is None:
                     value = None  # past timedelta's range: not a usable time
                 notice[field] = value
-                if value is None and cell is not None and cell.strip():
+                if value is None and cell is not None and _trim(cell):
                     unreadable.append(field)
             rows.append(
                 (
@@ -2648,23 +3901,52 @@ class StaticIndex:
         would return comes back exactly once -- for a statement whose rows
         are each decided by the row alone, or by a group no slice splits.
         An aggregate or LIMIT reaching across slices is combined by the
-        caller. A list with no ids matches nothing, as ``IN ()`` does.
+        caller (a count by :meth:`_at_least`). A list with no ids matches
+        nothing, as ``IN ()`` does.
+        """
+        rows: list[tuple[Any, ...]] = []
+        for text, bound in self._runs(sql, params):
+            rows.extend(self._query(text, bound))
+        return rows
+
+    def _at_least(self, sql: str, params: Sequence[object], rows: int) -> bool:
+        """Whether ``sql`` returns at least ``rows`` rows, over all its slices.
+
+        Bound as :meth:`_select` binds it, and counted in SQLite: each
+        slice's statement is asked for the last of the rows still wanted
+        (OFFSET), which answers once one has it; one short of them, and
+        not the last, has its rows counted (to those wanted at most), and
+        the next is asked for the rest. So the count is the whole
+        statement's, never one slice's. A slice short of the rows is read
+        twice (probed, then counted), so all the slices read about twice
+        ``rows`` at most; a statement bound whole reads them once.
+        """
+        wanted = rows
+        runs = list(self._runs(sql, [*params, wanted]))
+        for at, (text, bound) in enumerate(runs):
+            bound[-1] = wanted - 1
+            if self._query(f"{text} LIMIT 1 OFFSET ?", bound):
+                return True
+            if at < len(runs) - 1:
+                bound[-1] = wanted
+                [(counted,)] = self._query(
+                    f"SELECT count(*) AS counted FROM ({text} LIMIT ?)", bound
+                )
+                wanted -= counted
+        return False
+
+    def _runs(
+        self, sql: str, params: Sequence[object]
+    ) -> Iterator[tuple[str, list[object]]]:
+        """Yield the statements :meth:`_select` runs ``sql`` as, with their params.
+
+        One per combination of the lists' slices; none when a list is empty.
         """
         lists = [param for param in params if isinstance(param, _Ids)]
         assert sql.count(_IDS) == len(lists)
         if any(not ids.values for ids in lists):
-            return []
-        budget = self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - (
-            len(params) - len(lists)
-        )
-        widths: dict[int, int] = {}
-        for left, at in enumerate(
-            sorted(range(len(lists)), key=lambda at: len(lists[at].values)), 1
-        ):
-            share = max(1, budget // (len(lists) - left + 1))
-            widths[at] = min(len(lists[at].values), share)
-            budget -= widths[at]
-        rows: list[tuple[Any, ...]] = []
+            return
+        widths = self._slice_widths(params)
         for combination in itertools.product(
             *(
                 [
@@ -2684,8 +3966,29 @@ class StaticIndex:
                     bound.extend(next(slices))
                 else:
                     bound.append(param)
-            rows.extend(self._query(text, bound))
-        return rows
+            yield text, bound
+
+    def _slice_widths(self, params: Sequence[object]) -> list[int]:
+        """Return the width :meth:`_select` binds each :class:`_Ids` of ``params`` in.
+
+        In ``params`` order; a list no wider than its width is bound whole.
+        The connection's variable budget, less the scalars, is shared out
+        shortest list first, each taking what it needs up to an even share
+        of what is left, so a short list is never sliced to make room for a
+        long one.
+        """
+        lists = [param for param in params if isinstance(param, _Ids)]
+        budget = self._conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - (
+            len(params) - len(lists)
+        )
+        widths = [0] * len(lists)
+        for left, at in enumerate(
+            sorted(range(len(lists)), key=lambda at: len(lists[at].values)), 1
+        ):
+            share = max(1, budget // (len(lists) - left + 1))
+            widths[at] = min(len(lists[at].values), share)
+            budget -= widths[at]
+        return widths
 
     def stops(self) -> list[Stop]:
         """All stops (for pickers), by name then id, with parent inheritance.
@@ -2697,6 +4000,9 @@ class StaticIndex:
         resolve through the parent's own resolved value, so a boarding area
         under a platform under a station reads the station's. A parent id
         naming no stop, or a ``parent_station`` cycle, ends the chain there.
+        Every chain is resolved once, its answers kept for the stops below
+        (see :func:`_chain_tops`): linear in the stops, however long their
+        chains.
         """
         rows = self._query(
             "SELECT id, name, lat, lon, parent_station, location_type, "
@@ -2705,6 +4011,8 @@ class StaticIndex:
             "FROM stops ORDER BY name, id"
         )
         by_id = {row[0]: row for row in rows}
+        tops = _chain_tops(by_id)
+        boardings = _resolved_boardings(by_id)
         return [
             Stop(
                 id=row[0],
@@ -2715,14 +4023,11 @@ class StaticIndex:
                 location_type=_enum_or_none(StopLocationType, row[5]),
                 stop_code=row[6],
                 platform_code=row[7],
-                wheelchair_boarding=_enum_or_none(
-                    WheelchairAccess, _resolved_boarding(by_id, row)
-                ),
+                wheelchair_boarding=_enum_or_none(WheelchairAccess, boardings[row[0]]),
                 description=row[9],
                 url=row[10],
                 zone_id=row[11],
-                timezone=_ancestor(by_id, row, lambda _: True)[12]
-                or self.timezone_name,
+                timezone=by_id[tops[row[0]]][12] or self.timezone_name,
             )
             for row in rows
         ]
@@ -2878,37 +4183,115 @@ class StaticIndex:
         """Map of stop_id to the full Stop record."""
         return {stop.id: stop for stop in self.stops()}
 
+    def _frequency_trips_of(self, trip_ids: Iterable[str]) -> dict[str, _Repetitions]:
+        """Return each of these trips that repeats, its rows read once.
+
+        Only the feed's repeating trips are kept: any other id -- a realtime
+        trip's, say -- is looked up in their set, never remembered.
+        """
+        if self._frequency_trip_ids is None:
+            repeating = self._query("SELECT DISTINCT trip_id FROM frequencies")
+            self._frequency_trip_ids = frozenset(trip_id for (trip_id,) in repeating)
+        wanted = self._frequency_trip_ids.intersection(trip_ids)
+        missing = _ids(wanted - self._frequency_trips.keys())
+        if missing.values:
+            rows: dict[str, list[tuple[int, _FrequencyRow, int]]] = {}
+            for trip_id, order, start, end, headway, exact, anchor in self._select(
+                "SELECT trip_id, row_order, start_secs, end_secs, headway_secs, "
+                f"exact_times, anchor_secs FROM frequencies WHERE trip_id IN {_IDS}",
+                [missing],
+            ):
+                rows.setdefault(trip_id, []).append(
+                    (order, _FrequencyRow(start, end, headway, exact), anchor)
+                )
+            for trip_id, held in rows.items():
+                held.sort(key=lambda row: row[0])
+                self._frequency_trips[trip_id] = _Repetitions(
+                    trip_id, held[0][2], tuple(row for _, row, _ in held)
+                )
+        return {trip_id: self._frequency_trips[trip_id] for trip_id in wanted}
+
+    def _named_repetitions(
+        self, trip_ids: Iterable[str]
+    ) -> dict[str, tuple[_Repetitions, int, _FrequencyRow]]:
+        """Resolve the repetition ids among ``trip_ids``: trip, start, row.
+
+        An id names a repetition when its trip repeats at the start it
+        names (see :func:`_repetition_of`); the build refuses a feed trip
+        id equal to one, so no stored trip shares it.
+        """
+        named = {
+            trip_id: parts
+            for trip_id in trip_ids
+            if (parts := _repetition_of(trip_id)) is not None
+        }
+        trips = self._frequency_trips_of(template for template, _ in named.values())
+        found: dict[str, tuple[_Repetitions, int, _FrequencyRow]] = {}
+        for trip_id, (template, secs) in named.items():
+            repetitions = trips.get(template)
+            if repetitions is not None and (row := repetitions.row_of(secs)):
+                found[trip_id] = (repetitions, secs, row)
+        return found
+
+    def _per_trip[V](
+        self, trip_ids: Sequence[str], read: Callable[[Iterable[str]], dict[str, V]]
+    ) -> dict[str, V]:
+        """Return ``read`` of each trip, a repetition answering as its trip does.
+
+        ``read`` maps the stored trips among the ids it is given; a
+        repetition reads its trip's row.
+        """
+        found = read(trip_ids)
+        named = self._named_repetitions(trip_ids)
+        if named:
+            rows = read({repetitions.trip_id for repetitions, _, _ in named.values()})
+            found.update(
+                {
+                    trip_id: rows[repetitions.trip_id]
+                    for trip_id, (repetitions, _, _) in named.items()
+                    if repetitions.trip_id in rows
+                }
+            )
+        return found
+
     def routes_for_trips(self, trip_ids: list[str]) -> dict[str, str]:
         """Map trip_id -> route_id for the given trips."""
-        return dict(
-            self._select(
-                f"SELECT id, route_id FROM trips WHERE id IN {_IDS}", [_ids(trip_ids)]
-            )
+        return self._per_trip(
+            trip_ids,
+            lambda ids: dict(
+                self._select(
+                    f"SELECT id, route_id FROM trips WHERE id IN {_IDS}", [_ids(ids)]
+                )
+            ),
         )
 
     def trip_summaries(self, trip_ids: Sequence[str]) -> dict[str, TripSummary]:
         """Map each trip to its :class:`TripSummary`."""
-        found: dict[str, TripSummary] = {}
-        for (
-            trip_id,
-            route_id,
-            headsign,
-            direction_id,
-            short,
-            wheelchair,
-        ) in self._select(
-            "SELECT id, route_id, headsign, direction_id, short_name, "
-            f"wheelchair_accessible FROM trips WHERE id IN {_IDS}",
-            [_ids(trip_ids)],
-        ):
-            found[trip_id] = TripSummary(
-                route_id,
-                headsign,
-                direction_id,
-                short,
-                _enum_or_none(WheelchairAccess, wheelchair),
-            )
-        return found
+
+        def read(ids: Iterable[str]) -> dict[str, TripSummary]:
+            return {
+                trip_id: TripSummary(
+                    route_id,
+                    headsign,
+                    direction_id,
+                    short,
+                    _enum_or_none(WheelchairAccess, wheelchair),
+                )
+                for (
+                    trip_id,
+                    route_id,
+                    headsign,
+                    direction_id,
+                    short,
+                    wheelchair,
+                ) in self._select(
+                    "SELECT id, route_id, headsign, direction_id, short_name, "
+                    f"wheelchair_accessible FROM trips WHERE id IN {_IDS}",
+                    [_ids(ids)],
+                )
+            }
+
+        return self._per_trip(trip_ids, read)
 
     def copied_run(
         self,
@@ -2929,25 +4312,10 @@ class StaticIndex:
         for a trip naming no run, one with no timed call, or an
         exact_times=0 repetition: such trips "cannot be duplicated".
         """
-        rows = self._query(
-            "SELECT id, service_id, start_secs, first_secs FROM trips "
-            "WHERE source_trip_id = ? AND first_secs IS NOT NULL "
-            "AND slot_secs IS NULL",
-            (source_trip_id,),
-        )
-        named = [
-            (trip_id, service_id, first)
-            for trip_id, service_id, repetition, first in rows
-            if (repetition is not None and repetition == start_secs)
-            or (
-                repetition is None
-                and trip_id == source_trip_id
-                and start_secs in (None, first)
-            )
-        ]
-        if len(named) != 1:
+        named = self._original_run(source_trip_id, start_secs)
+        if named is None:
             return None
-        [(trip_id, service_id, first)] = named
+        trip_id, service_id, first = named
         try:
             day_start = self._service_day_start(service_date) + timedelta(
                 seconds=copy_start_secs - first
@@ -2965,6 +4333,63 @@ class StaticIndex:
             else None
         )
 
+    def _original_run(
+        self, source_trip_id: str, start_secs: int | None
+    ) -> tuple[str, str, int] | None:
+        """Return the run :meth:`copied_run` copies: (trip, service, first).
+
+        A frequency trip names only its repetitions -- its own row has no
+        calls -- and none of exact_times 0.
+        """
+        repetitions = self._frequency_trips_of([source_trip_id]).get(source_trip_id)
+        if repetitions is None:
+            trip_id = source_trip_id
+            rows = self._query(
+                "SELECT service_id, first_secs FROM trips WHERE id = ? "
+                "AND first_secs IS NOT NULL",
+                (source_trip_id,),
+            )
+            named = [
+                (service_id, first)
+                for service_id, first in rows
+                if start_secs in (None, first)
+            ]
+        else:
+            if start_secs is None:
+                return None
+            row = repetitions.row_of(start_secs)
+            if row is None or row.exact_times == 0:
+                return None
+            trip_id = repetition_trip_id(source_trip_id, start_secs)
+            first = self._repetition_first(repetitions, start_secs)
+            named = [
+                (service_id, first)
+                for (service_id,) in self._query(
+                    "SELECT service_id FROM trips WHERE id = ?", (source_trip_id,)
+                )
+            ]
+        if not named:
+            return None
+        [(service_id, first)] = named
+        return trip_id, service_id, first
+
+    def _repetition_first(self, repetitions: _Repetitions, secs: int) -> int:
+        """Return a repetition's first departure (see _store_first_departures)."""
+        shift = secs - repetitions.anchor
+        timed: list[tuple[int, int]] = []
+        for arrival, departure in self._query(
+            "SELECT arrival_secs, departure_secs FROM template_stop_times "
+            "WHERE trip_id = ? ORDER BY stop_sequence",
+            (repetitions.trip_id,),
+        ):
+            # A moved call keeps both times or neither (see _repeated_times).
+            moved_arrival, moved_departure = _repeated_times(arrival, departure, shift)
+            if moved_arrival is not None and moved_departure is not None:
+                timed.append((moved_arrival, moved_departure))
+        # The anchor call departs at the start itself, never before the day.
+        assert timed
+        return timed[0][0] if len(timed) == 1 else timed[0][1]
+
     def slot_runs[K: tuple[str, date | None, int | None]](
         self, keys: Iterable[K]
     ) -> dict[K, SlotRun]:
@@ -2979,43 +4404,34 @@ class StaticIndex:
         past the trip's next repetition ("New headways may start at the
         exact time the previous headway ends", and an exact_times=1 one is
         a run of its own) -- and is that repetition's calls moved to its
-        start (a call materialization left untimed stays so). A key naming
+        start (a call the repetition leaves untimed stays so). A key naming
         no such slot, or a day the trip's service does not run, names
         nothing here.
         """
         keys = [key for key in keys if key[1] is not None and key[2] is not None]
-        # Every repetition, in order: a slot ends at the next one.
-        repetitions: dict[str, list[tuple[int, int | None, str]]] = {}
-        for trip_id, source, start, width in self._select(
-            "SELECT id, source_trip_id, start_secs, slot_secs FROM trips "
-            f"WHERE source_trip_id IN {_IDS} AND start_secs IS NOT NULL",
-            [_ids(source for source, _day, _secs in keys)],
-        ):
-            repetitions.setdefault(source, []).append((start, width, trip_id))
-        for runs_of in repetitions.values():
-            runs_of.sort()  # start_secs are unique per template (see loader)
-        taken: dict[K, tuple[int, str, date]] = {}
+        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        taken: dict[K, tuple[int, int, str, date]] = {}
         for key in keys:
             source, day, secs = key
             assert day is not None and secs is not None
-            runs_of = repetitions.get(source, [])
-            for n, (start, width, trip_id) in enumerate(runs_of):
-                if width is None:
-                    continue  # exact times: a run of its own, no slot
-                end = start + width
-                if n + 1 < len(runs_of):
-                    end = min(end, runs_of[n + 1][0])
-                if start <= secs < end:
-                    taken[key] = (start, trip_id, day)
-                    break
+            repetitions = trips.get(source)
+            start = None if repetitions is None else repetitions.slot_of(secs)
+            if repetitions is None or start is None:
+                continue
+            row = repetitions.row_of(start)
+            assert row is not None
+            # Exact times: a run of its own, no slot.
+            if row.exact_times == 0:
+                end = repetitions.slot_end(start)
+                taken[key] = (start, end, repetition_trip_id(source, start), day)
         runs = {
             (run.trip_id, run.service_date): run
             for run in self.instance_trip_calls(
-                {(trip_id, day) for _start, trip_id, day in taken.values()}
+                {(trip_id, day) for _start, _end, trip_id, day in taken.values()}
             )
         }
         found: dict[K, SlotRun] = {}
-        for key, (start, trip_id, day) in taken.items():
+        for key, (start, end, trip_id, day) in taken.items():
             source, _day, secs = key
             assert secs is not None
             run = runs.get((trip_id, day))
@@ -3037,7 +4453,32 @@ class StaticIndex:
                         for call in run.calls
                     ],
                 ),
+                end,
             )
+        return found
+
+    def slot_starts[K: tuple[str, date | None, int | None]](
+        self, keys: Iterable[K]
+    ) -> dict[K, int]:
+        """Return the repetition each realtime reference to a repeating trip names.
+
+        Each key is ``(trip id, start_date, start_secs)``; one naming a
+        repetition of a frequency trip maps to that repetition's start
+        (:meth:`_Repetitions.slot_of`), as every descriptor names it. Keys
+        naming no repetition, or another trip's, are left out.
+        """
+        keys = [key for key in keys if key[2] is not None]
+        trips = self._frequency_trips_of(source for source, _day, _secs in keys)
+        found: dict[K, int] = {}
+        for key in keys:
+            source, _day, secs = key
+            assert secs is not None
+            repetitions = trips.get(source)
+            if (
+                repetitions is not None
+                and (start := repetitions.slot_of(secs)) is not None
+            ):
+                found[key] = start
         return found
 
     def instance_trip_calls(
@@ -3072,17 +4513,46 @@ class StaticIndex:
                 )
         return found
 
+    def reference_calls(self, trip_ids: Iterable[str]) -> list[TripInstanceCalls]:
+        """Each of these (concrete) trips' runs on one ordinary day, run or not.
+
+        A trip's times are offsets from its day's start ("noon minus 12h"),
+        so any day's calls are another's moved by the difference in day
+        start: what a detour does to every run of a trip can be read from
+        these once. The day's service is not asked about. A trip whose
+        times reach past 9999-12-31 from that day is read on the earliest
+        day instead; one they reach past it from there too has no run on
+        any day, and yields none.
+        """
+        ids = sorted(set(trip_ids))
+        found: list[TripInstanceCalls] = []
+        for day in (_REFERENCE_DAY, _EARLIEST_REFERENCE_DAY):
+            if not ids:
+                break
+            found.extend(
+                self._instance_calls_on(day, self._service_day_start(day), ids, None)
+            )
+            read = {instance.trip_id for instance in found}
+            ids = [trip_id for trip_id in ids if trip_id not in read]
+        return found
+
     def trips_serving(
         self, source_trip_ids: Sequence[str], stop_ids: Sequence[str]
     ) -> set[str]:
-        """Return the producer-facing trips (of those given) calling at a stop."""
-        rows = self._select(
-            "SELECT DISTINCT t.source_trip_id FROM trips t "
-            "JOIN stop_times st ON st.trip_id = t.id "
-            f"WHERE t.source_trip_id IN {_IDS} AND st.stop_id IN {_IDS}",
-            [_ids(source_trip_ids), _ids(stop_ids)],
-        )
-        return {source for (source,) in rows}
+        """Return the producer-facing trips (of those given) calling at a stop.
+
+        A frequency trip calls where its repetitions do: where its
+        template does.
+        """
+        return {
+            source
+            for calls in ("stop_times", "template_stop_times")
+            for (source,) in self._select(
+                f"SELECT DISTINCT t.id FROM trips t JOIN {calls} st "
+                f"ON st.trip_id = t.id WHERE t.id IN {_IDS} AND st.stop_id IN {_IDS}",
+                [_ids(source_trip_ids), _ids(stop_ids)],
+            )
+        }
 
     def run_days(
         self, instances: Iterable[tuple[str, date]]
@@ -3099,11 +4569,13 @@ class StaticIndex:
         trip_ids = sorted({trip for trips in by_day.values() for trip in trips})
         if not trip_ids:
             return []
-        service_of = dict(
-            self._select(
-                f"SELECT id, service_id FROM trips WHERE id IN {_IDS}",
-                [_ids(trip_ids)],
-            )
+        service_of: dict[str, str] = self._per_trip(
+            trip_ids,
+            lambda ids: dict(
+                self._select(
+                    f"SELECT id, service_id FROM trips WHERE id IN {_IDS}", [_ids(ids)]
+                )
+            ),
         )
         found: list[tuple[str, date, datetime]] = []
         for service_date in sorted(by_day):
@@ -3119,25 +4591,78 @@ class StaticIndex:
             )
         return found
 
+    def run_day_index(self, days: Sequence[date]) -> RunDayIndex:
+        """Return ``days`` (ascending) indexed to find where services run.
+
+        Read once: the days by weekday, and which days' starts can be
+        dated; each service's calendar and exceptions are read as it is
+        asked about. See :class:`RunDayIndex`.
+        """
+        if any(later <= day for day, later in itertools.pairwise(days)):
+            raise ValueError("run_day_index: days must ascend")
+        texts = [_gtfs_date(day) for day in days]
+        weekdays: list[tuple[list[int], list[str]]] = [([], []) for _ in range(7)]
+        undated: set[int] = set()
+        for position, day in enumerate(days):
+            positions, on = weekdays[day.weekday()]
+            positions.append(position)
+            on.append(texts[position])
+            try:
+                self._service_day_start(day)
+            except OverflowError:
+                undated.add(position)  # a day whose start can't be dated has no runs
+        return RunDayIndex(self, texts, weekdays, frozenset(undated))
+
     def _instance_calls_on(
         self,
         service_date: date,
         day_start_utc: datetime,
         trip_ids: list[str],
-        active: set[str],
+        active: set[str] | None,
     ) -> list[TripInstanceCalls]:
+        """Return these trips' runs on one day: of ``active`` services (None: any)."""
         instances: list[TripInstanceCalls] = []
-        rows = self._select(
-            "SELECT t.id, t.source_trip_id, t.start_secs, t.route_id, "
+        sql = (
+            "SELECT t.id, t.id, NULL AS start_secs, t.route_id, "
             "t.service_id, t.headsign, t.wheelchair_accessible, "
             "t.bikes_allowed, t.direction_id, t.short_name, t.block_id, "
             "st.stop_sequence, st.stop_id, st.arrival_secs, "
             "st.departure_secs, st.pickup_type, st.drop_off_type, "
             "st.timepoint, st.stop_headsign "
-            "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
-            f"WHERE t.id IN {_IDS} AND t.service_id IN {_IDS}",
-            [_ids(trip_ids), _ids(active)],
+            "FROM {calls} st JOIN trips t ON t.id = st.trip_id "
+            f"WHERE t.id IN {_IDS}"
         )
+        serving: list[Any] = []
+        if active is not None:
+            sql += f" AND t.service_id IN {_IDS}"
+            serving.append(_ids(active))
+        rows = self._select(sql.format(calls="stop_times"), [_ids(trip_ids), *serving])
+        named = self._named_repetitions(trip_ids)
+        templates: dict[str, list[Any]] = {}
+        for row in self._select(
+            sql.format(calls="template_stop_times"),
+            [
+                _ids(repetitions.trip_id for repetitions, _, _ in named.values()),
+                *serving,
+            ],
+        ):
+            templates.setdefault(row[0], []).append(row)
+        for trip_id, (repetitions, secs, frequency) in named.items():
+            shift = secs - repetitions.anchor
+            rows.extend(
+                (
+                    trip_id,
+                    row[1],
+                    secs,
+                    *row[3:13],
+                    *_repeated_times(row[13], row[14], shift),
+                    row[15],
+                    row[16],
+                    _repeated_timepoint(row[17], frequency.exact_times),
+                    row[18],
+                )
+                for row in templates.get(repetitions.trip_id, ())
+            )
         # By trip, then stop_sequence (unique within a trip): Python orders
         # str as SQLite's BINARY collation does.
         rows.sort(key=lambda row: (row[0], row[11]))
@@ -3200,13 +4725,24 @@ class StaticIndex:
     def _on_demand_calls(self, trip_ids: list[str]) -> dict[str, list[TripCall]]:
         """Return each trip's GTFS-Flex calls, untimed, by stop_sequence."""
         found: dict[str, list[TripCall]] = {}
-        rows = self._select(
+        sql = (
             "SELECT trip_id, stop_sequence, "
             "COALESCE(stop_id, location_id, location_group_id) AS stop_id, "
-            "pickup_type, drop_off_type, stop_headsign FROM flex_stop_times "
-            f"WHERE trip_id IN {_IDS}",
-            [_ids(trip_ids)],
+            "pickup_type, drop_off_type, stop_headsign FROM {calls} "
+            f"WHERE trip_id IN {_IDS}"
         )
+        rows = self._select(sql.format(calls="flex_stop_times"), [_ids(trip_ids)])
+        named = self._named_repetitions(trip_ids)
+        templates: dict[str, list[Any]] = {}
+        for row in self._select(
+            sql.format(calls="template_flex_stop_times"),
+            [_ids(repetitions.trip_id for repetitions, _, _ in named.values())],
+        ):
+            templates.setdefault(row[0], []).append(row)
+        for trip_id, (repetitions, _secs, _row) in named.items():
+            rows.extend(
+                (trip_id, *row[1:]) for row in templates.get(repetitions.trip_id, ())
+            )
         for row in sorted(rows, key=lambda row: (row[0], row[1])):
             found.setdefault(row[0], []).append(
                 TripCall(
@@ -3233,70 +4769,90 @@ class StaticIndex:
 
         A zone by ``location_id``, a stop group by ``location_group_id``, a
         stop's window by ``stop_id``; each row once, even one naming two of
-        them (which the spec forbids, and the row keeps as stated).
+        them (which the spec forbids, and the row keeps as stated). A
+        frequency trip's call is one row too, its windows the template's,
+        carrying its trip's repetitions -- the index's own, read once and
+        reused by every query (see :meth:`_frequency_trips_of`): the rows
+        read are the feed's, never one per repetition.
         """
-        found: dict[int, OnDemandRow] = {}
+        found: dict[tuple[str, int], OnDemandRow] = {}
+        sql = (
+            "SELECT f.rowid, f.trip_id, t.route_id, t.service_id, "
+            "t.headsign, f.stop_headsign, f.stop_sequence, "
+            "f.start_window_secs, f.end_window_secs, f.location_id, "
+            "f.location_group_id, f.stop_id, f.pickup_type, "
+            "f.drop_off_type, f.pickup_booking_rule_id, "
+            "f.drop_off_booking_rule_id, t.wheelchair_accessible, "
+            "t.exact_times "
+            "FROM {calls} f JOIN trips t ON t.id = f.trip_id "
+            "WHERE f.{column} IN " + _IDS
+        )
         for column, ids in (
             ("location_id", location_ids),
             ("location_group_id", location_group_ids),
             ("stop_id", stop_ids),
         ):
-            for (
-                rowid,
-                trip_id,
-                route_id,
-                service_id,
-                headsign,
-                stop_headsign,
-                stop_sequence,
-                start_window,
-                end_window,
-                location_id,
-                location_group_id,
-                stop_id,
-                pickup_type,
-                drop_off_type,
-                pickup_rule,
-                drop_off_rule,
-                wheelchair,
-                exact_times,
-                start_secs,
-            ) in self._select(
-                "SELECT f.rowid, f.trip_id, t.route_id, t.service_id, "
-                "t.headsign, f.stop_headsign, f.stop_sequence, "
-                "f.start_window_secs, f.end_window_secs, f.location_id, "
-                "f.location_group_id, f.stop_id, f.pickup_type, "
-                "f.drop_off_type, f.pickup_booking_rule_id, "
-                "f.drop_off_booking_rule_id, t.wheelchair_accessible, "
-                "t.exact_times, t.start_secs "
-                "FROM flex_stop_times f JOIN trips t ON t.id = f.trip_id "
-                f"WHERE f.{column} IN {_IDS}",
-                [_ids(ids)],
+            for rowid, *row, exact_times in self._select(
+                sql.format(calls="flex_stop_times", column=column), [_ids(ids)]
             ):
                 # A frequencies.txt trip the loader could not repeat
-                # (exactness unknown on a trip that is no repetition):
-                # its windows are the template's, no run's.
-                unrepeated = exact_times is None and start_secs is None
-                found[rowid] = OnDemandRow(
-                    trip_id=trip_id,
-                    route_id=route_id,
-                    service_id=service_id,
-                    headsign=headsign,
-                    stop_headsign=stop_headsign,
-                    stop_sequence=stop_sequence,
-                    start_window_secs=None if unrepeated else start_window,
-                    end_window_secs=None if unrepeated else end_window,
-                    location_id=location_id,
-                    location_group_id=location_group_id,
-                    stop_id=stop_id,
-                    pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
-                    drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
-                    pickup_booking_rule_id=pickup_rule,
-                    drop_off_booking_rule_id=drop_off_rule,
-                    wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
-                    exact_times={0: False, 1: True}.get(exact_times),
-                )
+                # (exactness unknown): its windows are the template's, no
+                # run's.
+                if exact_times is None:
+                    row[6:8] = None, None
+                found["flex_stop_times", rowid] = self._on_demand_row(row, exact_times)
+            templates = self._select(
+                sql.format(calls="template_flex_stop_times", column=column),
+                [_ids(ids)],
+            )
+            trips = self._frequency_trips_of(row[1] for row in templates)
+            for rowid, trip_id, *row, _exact_times in templates:
+                repetitions = trips[trip_id]
+                found["template_flex_stop_times", rowid] = self._on_demand_row(
+                    [trip_id, *row], repetitions.exact_times
+                )._replace(repetitions=repetitions)
         return list(found.values())
+
+    @staticmethod
+    def _on_demand_row(row: Sequence[Any], exact_times: int | None) -> OnDemandRow:
+        """Return one Flex call as an OnDemandRow (see on_demand_rows)."""
+        (
+            trip_id,
+            route_id,
+            service_id,
+            headsign,
+            stop_headsign,
+            stop_sequence,
+            start_window,
+            end_window,
+            location_id,
+            location_group_id,
+            stop_id,
+            pickup_type,
+            drop_off_type,
+            pickup_rule,
+            drop_off_rule,
+            wheelchair,
+        ) = row
+        return OnDemandRow(
+            trip_id=trip_id,
+            route_id=route_id,
+            service_id=service_id,
+            headsign=headsign,
+            stop_headsign=stop_headsign,
+            stop_sequence=stop_sequence,
+            start_window_secs=start_window,
+            end_window_secs=end_window,
+            location_id=location_id,
+            location_group_id=location_group_id,
+            stop_id=stop_id,
+            pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
+            drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
+            pickup_booking_rule_id=pickup_rule,
+            drop_off_booking_rule_id=drop_off_rule,
+            wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
+            exact_times=None if exact_times is None else exact_times == 1,
+        )
 
     def on_demand_windows(
         self,
@@ -3312,106 +4868,23 @@ class StaticIndex:
         hours). It is kept when the call's service runs on D and the window
         overlaps ``[start, end]``, both ends inclusive (``end`` None: no
         upper bound) -- the same bounds a departure board keeps. Returned in
-        ``(window_start, call index)`` order, cut to ``limit``.
+        ``(window_start, trip id, stop_sequence)`` order, cut to ``limit``.
+
+        A frequency trip's call is dated on each repetition (see
+        :class:`_Repetitions`): its windows move with the repetition's
+        start, and one moved before its day starts is never dated.
 
         Each call walks its days forward, from the first whose window can
         reach ``start`` to the last its service can run, and the walks are
         merged by window start, so an open-ended query stops at its
-        ``limit``-th window. Each kept window carries its booking rules
-        placed on it (see :func:`._booking.booking_window`). A window
-        whose start or end lies beyond ``datetime`` (garbage times) is
-        never dated.
+        ``limit``-th window (see :class:`_OnDemandDating`). Each kept window
+        carries its booking rules placed on it (see
+        :func:`._booking.booking_window`). A window whose start or end lies
+        beyond ``datetime`` (garbage times) is never dated.
         """
         if limit == 0:
             return []
-        first_dates = self._service_first_dates()
-        last_dates = self._service_last_dates()
-        # Only the days some call's service can run on are read, and of
-        # each only the services this query asks about: the calls' own and
-        # the ones their booking rules count days on.
-        wanted = {call.service_id for call in calls} | {
-            rule.prior_notice_service_id
-            for call in calls
-            for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
-            if rule is not None and rule.prior_notice_service_id is not None
-        }
-        active: dict[date, set[str]] = {}
-        self._load_patterns(call.service_id for call in calls)
-
-        def runs(service_id: str, day: date) -> bool:
-            if day not in active:
-                active[day] = self.active_service_ids(day) & wanted
-            return service_id in active[day]
-
-        heap: list[tuple[datetime, int, date, datetime]] = []
-
-        def push(index: int, day: date) -> None:
-            """Queue the call's window on ``day``, or the next datable day.
-
-            Nothing is queued once the window starts after ``end``.
-            """
-            call = calls[index]
-            last = last_dates[call.service_id]
-            candidate = self._next_service_day(call.service_id, day)
-            while candidate is not None and candidate <= last:
-                try:
-                    day_start = self._service_day_start(candidate)
-                    window_start = day_start + timedelta(seconds=call.start_window_secs)
-                    window_end = day_start + timedelta(seconds=call.end_window_secs)
-                except OverflowError:
-                    if candidate.year == 1:
-                        # A year-1 day east of UTC starts before datetime
-                        # does; a later one may not.
-                        candidate = self._next_service_day(
-                            call.service_id, candidate + timedelta(days=1)
-                        )
-                        continue
-                    return  # past the end of datetime: nothing later dates
-                if window_end < start:
-                    # Before start: only near the dated range's start, where
-                    # _first_day_reaching can't place the first reaching day.
-                    candidate = self._next_service_day(
-                        call.service_id, candidate + timedelta(days=1)
-                    )
-                    continue
-                # Like every scan here, never past _LATEST_INSTANT.
-                if window_start <= min(end or _LATEST_INSTANT, _LATEST_INSTANT):
-                    heapq.heappush(heap, (window_start, index, candidate, window_end))
-                return
-
-        for index, call in enumerate(calls):
-            first = first_dates.get(call.service_id)
-            if first is None or call.service_id not in last_dates:
-                continue  # its service never runs
-            reaching = self._first_day_reaching(start, call.end_window_secs)
-            push(index, first if reaching is None else max(first, reaching))
-
-        dated: list[DatedCall] = []
-        while heap:
-            window_start, index, day, window_end = heapq.heappop(heap)
-            call = calls[index]
-            if runs(call.service_id, day):
-                pickup, drop_off = (
-                    None
-                    if rule is None
-                    else booking_window(
-                        rule,
-                        day,
-                        window_start,
-                        window_end,
-                        day_start=self._service_day_start,
-                        runs=runs,
-                    )
-                    for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
-                )
-                dated.append(
-                    DatedCall(index, day, window_start, window_end, pickup, drop_off)
-                )
-                if limit is not None and len(dated) >= limit:
-                    break
-            if day < date.max:
-                push(index, day + timedelta(days=1))
-        return dated
+        return _OnDemandDating(self, calls, start, end).dated(limit)
 
     def _load_patterns(self, service_ids: Iterable[str]) -> None:
         """Read the calendar of each service not read yet (see _patterns).
@@ -3459,43 +4932,66 @@ class StaticIndex:
                     pattern.added.sort()
             self._patterns.update(patterns)
 
-    def _next_service_day(self, service_id: str, day: date) -> date | None:
-        """Return the first day on or after ``day`` the service can run.
+    def _next_service_day(
+        self, service_id: str, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the first day on or after ``day`` the service runs; or before.
 
         The nearer of its calendar.txt weekdays within range (a week at
         most to look through) and its next ADDED date, skipping REMOVED
-        dates; None if neither is left.
+        dates; None if neither is left. ``backward``: the last day on or
+        before ``day``. Either way a gap between runs is jumped, never
+        walked day by day: the work is a week of weekdays plus one step
+        per REMOVED date the feed lists.
         """
         self._load_patterns([service_id])
         pattern = self._patterns[service_id]
         if pattern is None:
             return None
-        candidate = self._next_possible_day(pattern, day)
+        step = timedelta(days=-1 if backward else 1)
+        end = date.min if backward else date.max
+        candidate = self._next_possible_day(pattern, day, backward=backward)
         while candidate is not None and candidate in pattern.removed:
-            if candidate == date.max:
+            if candidate == end:
                 return None
-            candidate = self._next_possible_day(pattern, candidate + timedelta(days=1))
+            candidate = self._next_possible_day(
+                pattern, candidate + step, backward=backward
+            )
         return candidate
 
     @staticmethod
-    def _next_possible_day(pattern: _ServicePattern, day: date) -> date | None:
-        """Return the nearer of the next weekday in range and next ADDED date."""
+    def _next_possible_day(
+        pattern: _ServicePattern, day: date, *, backward: bool = False
+    ) -> date | None:
+        """Return the nearer of the next weekday in range and next ADDED date.
+
+        ``backward``: the nearer of the previous ones, on or before ``day``.
+        """
         best: date | None = None
         if pattern.weekly is not None:
             weekdays, lo, hi = pattern.weekly
-            candidate = max(day, lo)
+            step = timedelta(days=-1 if backward else 1)
+            end = date.min if backward else date.max
+            candidate = min(day, hi) if backward else max(day, lo)
             for _ in range(7):
-                if candidate > hi:
+                if not lo <= candidate <= hi:
                     break
                 if weekdays[candidate.weekday()]:
                     best = candidate
                     break
-                if candidate == date.max:
+                if candidate == end:
                     break
-                candidate += timedelta(days=1)
-        index = bisect.bisect_left(pattern.added, day)
-        if index < len(pattern.added) and (best is None or pattern.added[index] < best):
-            best = pattern.added[index]
+                candidate += step
+        if backward:
+            index = bisect.bisect_right(pattern.added, day) - 1
+            if index >= 0 and (best is None or pattern.added[index] > best):
+                best = pattern.added[index]
+        else:
+            index = bisect.bisect_left(pattern.added, day)
+            if index < len(pattern.added) and (
+                best is None or pattern.added[index] < best
+            ):
+                best = pattern.added[index]
         return best
 
     def _first_day_reaching(self, at: datetime, secs: int) -> date | None:
@@ -3505,7 +5001,9 @@ class StaticIndex:
         can be placed by arithmetic: the caller starts at the service's
         first day and skips windows ending before ``at``. Day starts only
         increase, so it is the day after the one ``at - secs`` falls in,
-        unless that day starts exactly then.
+        unless that day starts exactly then. Past the range's last instant
+        the day is placed from that instant instead: an earlier day, whose
+        windows ending before ``at`` the caller skips alike.
         """
         try:
             point = at - timedelta(seconds=secs)
@@ -3513,43 +5011,64 @@ class StaticIndex:
             return None
         if point < _EARLIEST_INSTANT:
             return None
+        point = min(point, _LATEST_INSTANT - timedelta(microseconds=1))
         day = self._service_day_of(point)
         if self._service_day_start(day) == point:
             return day
         return day + timedelta(days=1)
 
-    def concrete_trip_ids(self, source_trip_ids: list[str]) -> dict[str, list[str]]:
-        """Map each PRODUCER-facing trip id to its concrete instances.
+    def frequency_templates(
+        self, trip_ids: Iterable[str]
+    ) -> dict[str, FrequencyTemplate]:
+        """Return each of these trips that repeats, as arithmetic.
 
-        A plain trip is its own only instance; a frequency template fans
-        out to every materialized repetition. TripModifications name the
-        producer's id, so applying one means finding the repetitions it
-        covers.
+        Nothing is listed: a caller resolving every repetition of a trip
+        (a detour naming no start, say) asks one range at a time.
         """
-        found: dict[str, list[str]] = {}
-        for source_trip_id, trip_id in sorted(
-            self._select(
-                f"SELECT source_trip_id, id FROM trips WHERE source_trip_id IN {_IDS}",
-                [_ids(source_trip_ids)],
-            )
+        trips = self._frequency_trips_of(trip_ids)
+        if not trips:
+            return {}
+        times: dict[str, set[int]] = {trip_id: set() for trip_id in trips}
+        for trip_id, arrival, departure in self._select(
+            "SELECT trip_id, arrival_secs, departure_secs FROM template_stop_times "
+            f"WHERE trip_id IN {_IDS}",
+            [_ids(trips)],
         ):
-            found.setdefault(source_trip_id, []).append(trip_id)
-        return found
+            times[trip_id].update(t for t in (arrival, departure) if t is not None)
+        return {
+            trip_id: FrequencyTemplate(repetitions, tuple(sorted(times[trip_id])))
+            for trip_id, repetitions in trips.items()
+        }
+
+    def _call_rows(self, sql: str, params: Sequence[object]) -> set[tuple[Any, ...]]:
+        """Return a query's distinct rows over stored and template calls.
+
+        ``sql`` reads ``{calls}`` at stops, by ``{index}`` (see _AT_STOPS):
+        every repetition makes each of its template's calls, so where a
+        frequency trip calls -- not when -- is where its template does.
+        """
+        return {
+            row
+            for calls in ("stop_times", "template_stop_times")
+            for row in self._select(
+                sql.format(calls=calls, index=self._AT_STOPS[calls]), params
+            )
+        }
 
     def routes_serving(self, stop_id: str) -> list[Route]:
         """Routes with at least one scheduled stop_time at the stop."""
+        rows = self._call_rows(
+            "SELECT DISTINCT r.id, r.short_name, r.long_name, r.type, "
+            "r.agency_id, r.color, r.text_color, r.url, "
+            "r.description, r.sort_order "
+            "FROM {calls} st INDEXED BY {index} "
+            "JOIN trips t ON t.id = st.trip_id "
+            "JOIN routes r ON r.id = t.route_id "
+            "WHERE st.stop_id = ?",
+            (stop_id,),
+        )
         return [
-            self._route_from_row(row)
-            for row in self._query(
-                "SELECT DISTINCT r.id, r.short_name, r.long_name, r.type, "
-                "r.agency_id, r.color, r.text_color, r.url, "
-                "r.description, r.sort_order "
-                "FROM stop_times st "
-                "JOIN trips t ON t.id = st.trip_id "
-                "JOIN routes r ON r.id = t.route_id "
-                "WHERE st.stop_id = ? ORDER BY r.id",
-                (stop_id,),
-            )
+            self._route_from_row(row) for row in sorted(rows, key=lambda row: row[0])
         ]
 
     def route_ids_serving_stops(self, stop_ids: Sequence[str]) -> list[str]:
@@ -3557,15 +5076,14 @@ class StaticIndex:
 
         Ids only: the handle takes the routes from its snapshot.
         """
-        rows = self._select(
-            "SELECT DISTINCT r.id FROM stop_times st "
+        rows = self._call_rows(
+            "SELECT DISTINCT r.id FROM {calls} st INDEXED BY {index} "
             "JOIN trips t ON t.id = st.trip_id "
             "JOIN routes r ON r.id = t.route_id "
             f"WHERE st.stop_id IN {_IDS}",
             [_ids(stop_ids)],
         )
-        # Slices of a long id list each answer DISTINCT on their own.
-        return sorted({route_id for (route_id,) in rows})
+        return sorted(route_id for (route_id,) in rows)
 
     def route_calls(
         self,
@@ -3583,33 +5101,24 @@ class StaticIndex:
         """
         if stop_ids is None:
             assert route_ids is not None
-            rows = [
+            return {
                 (None, route_id, direction_id)
                 for route_id, direction_id in self._select(
                     "SELECT DISTINCT route_id, direction_id FROM trips "
                     f"WHERE route_id IN {_IDS}",
                     [_ids(route_ids)],
                 )
-            ]
-        elif route_ids is None:
-            rows = self._select(
-                "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
-                "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
-                f"WHERE st.stop_id IN {_IDS}",
-                [_ids(stop_ids)],
-            )
-        else:
-            rows = self._select(
-                "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
-                "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
-                f"WHERE st.stop_id IN {_IDS} AND t.route_id IN {_IDS}",
-                [_ids(stop_ids), _ids(route_ids)],
-            )
-        # Slices of a long id list each answer DISTINCT on their own.
-        return {
-            (stop_id, route_id, direction_id)
-            for stop_id, route_id, direction_id in rows
-        }
+            }
+        sql = (
+            "SELECT DISTINCT st.stop_id, t.route_id, t.direction_id "
+            "FROM {calls} st INDEXED BY {index} JOIN trips t ON t.id = st.trip_id "
+            f"WHERE st.stop_id IN {_IDS}"
+        )
+        params = [_ids(stop_ids)]
+        if route_ids is not None:
+            sql += f" AND t.route_id IN {_IDS}"
+            params.append(_ids(route_ids))
+        return self._call_rows(sql, params)
 
     def headsigns_serving(self, stop_id: str, route_id: str | None = None) -> list[str]:
         """Distinct headsigns shown at a stop, optionally narrowed to one route.
@@ -3619,17 +5128,9 @@ class StaticIndex:
         trip's headsign otherwise: the same value the headsign filters
         match, so picker options and filterable values always agree.
         """
-        sql = (
-            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign FROM stop_times st "
-            "JOIN trips t ON t.id = st.trip_id "
-            f"WHERE st.stop_id = ? AND {_HEADSIGN_SQL} IS NOT NULL"
+        return self.headsigns_serving_stops(
+            [stop_id], None if route_id is None else [route_id]
         )
-        params: list[str] = [stop_id]
-        if route_id is not None:
-            sql += " AND t.route_id = ?"
-            params.append(route_id)
-        sql += " ORDER BY 1"
-        return [row[0] for row in self._query(sql, params)]
 
     def headsigns_serving_stops(
         self, stop_ids: Sequence[str], route_ids: Sequence[str] | None = None
@@ -3641,7 +5142,8 @@ class StaticIndex:
         ``route_ids`` when given.
         """
         sql = (
-            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign FROM stop_times st "
+            f"SELECT DISTINCT {_HEADSIGN_SQL} AS headsign "
+            "FROM {calls} st INDEXED BY {index} "
             "JOIN trips t ON t.id = st.trip_id "
             f"WHERE st.stop_id IN {_IDS} AND {_HEADSIGN_SQL} IS NOT NULL"
         )
@@ -3649,38 +5151,98 @@ class StaticIndex:
         if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
-        rows = self._select(sql, params)
-        # Slices of a long id list each answer DISTINCT on their own.
-        return sorted({headsign for (headsign,) in rows})
+        return sorted(headsign for (headsign,) in self._call_rows(sql, params))
 
     def active_service_ids(self, service_date: date) -> set[str]:
         """Service IDs active on the given local service date."""
-        datestr = _gtfs_date(service_date)
-        weekday_col = _WEEKDAY_COLUMNS[service_date.weekday()]
-        active = {
-            row[0]
-            for row in self._query(
-                f"SELECT service_id FROM calendar WHERE {weekday_col} = 1 "
-                "AND start_date <= ? AND end_date >= ?",
-                (datestr, datestr),
-            )
-        }
-        exceptions = self._query(
-            "SELECT service_id, exception_type FROM calendar_dates WHERE date = ?",
-            (datestr,),
+        [active] = self._active_on([service_date])
+        return active
+
+    def _active_on(self, days: Sequence[date]) -> list[set[str]]:
+        """Return the services active on each of ``days`` (ascending, distinct).
+
+        A calendar row's service runs on the days of its weekdays within
+        its range; an ADDED exception adds a day, a REMOVED one takes it
+        away. The calendar rows in force on the days are read in two
+        statements, not one a day: those in force from the first day to
+        the last, each added to every day of its weekdays whole, then the
+        others, each placed on its days by bisection; the exceptions on the
+        days in one. So the days cost about the calendar's rows plus the
+        days, never the one times the other.
+        """
+        active: list[set[str]] = [set() for _ in days]
+        if not days:
+            return active
+        texts = [_gtfs_date(day) for day in days]
+        weekdays: list[tuple[list[int], list[str]]] = [([], []) for _ in range(7)]
+        for position, day in enumerate(days):
+            positions, on = weekdays[day.weekday()]
+            positions.append(position)
+            on.append(texts[position])
+        # Only the weekdays the days fall on are read.
+        present = [weekday for weekday in range(7) if weekdays[weekday][0]]
+        flags = ", ".join(_WEEKDAY_COLUMNS[weekday] for weekday in present)
+        running = " OR ".join(f"{_WEEKDAY_COLUMNS[weekday]} = 1" for weekday in present)
+        first, last = texts[0], texts[-1]
+        # Most rows are in force from the first day to the last: each added
+        # to every day of its weekdays whole.
+        rows = self._query(
+            f"SELECT service_id, {flags} FROM calendar WHERE ({running}) "
+            "AND start_date <= ? AND end_date >= ?",
+            (first, last),
         )
-        # Two passes -- all additions, then all removals -- so a service
-        # with BOTH exception types for the same date resolves the same way
-        # regardless of which row the source CSV happened to list first.
-        # GTFS doesn't define a tiebreak for this producer error, so
-        # "removed wins" is the conservative choice (never show a trip that
-        # might not run).
-        for service_id, exception_type in exceptions:
-            if exception_type == _EXCEPTION_SERVICE_ADDED:
-                active.add(service_id)
-        for service_id, exception_type in exceptions:
-            if exception_type == _EXCEPTION_SERVICE_REMOVED:
-                active.discard(service_id)
+        for at, weekday in enumerate(present, 1):
+            whole = [row[0] for row in rows if row[at] == 1]
+            for position in weekdays[weekday][0]:
+                active[position].update(whole)
+        # The others, each placed on its weekdays' days in its range: none
+        # when there is one day.
+        if len(days) > 1:
+            for service_id, start, end, *runs in self._query(
+                f"SELECT service_id, start_date, end_date, {flags} FROM calendar "
+                f"WHERE ({running}) AND start_date <= ? AND end_date >= ? "
+                "AND (start_date > ? OR end_date < ?)",
+                (last, first, first, last),
+            ):
+                for weekday, flag in zip(present, runs, strict=True):
+                    if flag == 1:
+                        positions, on = weekdays[weekday]
+                        for at in range(
+                            bisect.bisect_left(on, start), bisect.bisect_right(on, end)
+                        ):
+                            active[positions[at]].add(service_id)
+        return self._with_exceptions(active, texts)
+
+    def _with_exceptions(
+        self, active: list[set[str]], texts: list[str]
+    ) -> list[set[str]]:
+        """Return ``active`` (each day's calendar services) with its exceptions.
+
+        The days are ``texts`` (as GTFS writes them), their exceptions read
+        at once.
+        """
+        # Each date's additions and removals, gathered a date and type at
+        # a time, not a row at a time.
+        rows = self._select(
+            "SELECT date, service_id, exception_type FROM calendar_dates "
+            f"WHERE date IN {_IDS}",
+            [_Ids(tuple(texts))],
+        )
+        by_change = operator.itemgetter(0, 2)
+        rows.sort(key=by_change)
+        changes = {
+            change: set(map(operator.itemgetter(1), group))
+            for change, group in itertools.groupby(rows, by_change)
+        }
+        for position, text in enumerate(texts):
+            # All additions, then all removals, so a service with BOTH
+            # exception types for the same date resolves the same way
+            # regardless of which row the source CSV happened to list
+            # first. GTFS doesn't define a tiebreak for this producer error,
+            # so "removed wins" is the conservative choice (never show a
+            # trip that might not run).
+            active[position] |= changes.get((text, _EXCEPTION_SERVICE_ADDED), set())
+            active[position] -= changes.get((text, _EXCEPTION_SERVICE_REMOVED), set())
         return active
 
     def _first_service_date(self) -> date | None:
@@ -3704,8 +5266,8 @@ class StaticIndex:
             self._first_date_known = True
         return self._first_date
 
-    def _reach_profile(self) -> tuple[int, tuple[int, ...]]:
-        """Return (normal reach, long reaches): how far departures reach past their day.
+    def _reach_profile(self) -> _Reach:
+        """Return how far departures reach past their day (see _Reach).
 
         The window scans select rows by departure time, so departures alone
         decide which days they read -- an arrival, however late, never puts
@@ -3713,7 +5275,8 @@ class StaticIndex:
         service day; those bound the day scan's look-back. Later ones
         (multi-week trips, or garbage like 30000000:00:00) would drag every
         scan back years, so they are listed separately and placed row by
-        row. Computed once.
+        row -- a repetition's as one of its row's progression, however
+        many it holds. Computed once.
         """
         if self._reach is None:
             [(normal,)] = self._query(
@@ -3721,12 +5284,44 @@ class StaticIndex:
                 "WHERE departure_secs < ?",
                 (_LONG_REACH,),
             )
+            normal = normal or 0
             long = self._query(
                 "SELECT DISTINCT departure_secs FROM stop_times "
                 "WHERE departure_secs >= ? ORDER BY departure_secs",
                 (_LONG_REACH,),
             )
-            self._reach = (normal or 0, tuple(row[0] for row in long))
+            runs: list[tuple[int, int, int]] = []
+            templates = self._query(
+                "SELECT trip_id, departure_secs, arrival_secs FROM template_stop_times "
+                "WHERE departure_secs IS NOT NULL"
+            )
+            trips = self._frequency_trips_of(row[0] for row in templates)
+            for trip_id, departure, arrival in templates:
+                repetitions = trips[trip_id]
+                # Each row's progression in each piece (see _time_pieces): a
+                # start two rows share counts twice, which bounds alike.
+                for first, last, offset in _time_pieces(
+                    departure, arrival, repetitions.anchor
+                ):
+                    for row in repetitions.rows:
+                        short = row.latest_by(
+                            _LONG_REACH - 1 - offset
+                            if last is None
+                            else min(last, _LONG_REACH - 1 - offset)
+                        )
+                        if short is not None and short >= first:
+                            normal = max(normal, short + offset)
+                        lowest = row.earliest_from(max(first, _LONG_REACH - offset))
+                        highest = row.latest_by(last)
+                        if (
+                            lowest is not None
+                            and highest is not None
+                            and lowest <= highest
+                        ):
+                            runs.append(
+                                (lowest + offset, highest + offset, row.headway)
+                            )
+            self._reach = _Reach(normal, tuple(row[0] for row in long), tuple(runs))
         return self._reach
 
     def _reaches(self, service_date: date, secs: int, at: datetime) -> bool:
@@ -3760,44 +5355,85 @@ class StaticIndex:
     def _long_reach_days(
         self, window_start: datetime, window_end: datetime, before: date
     ) -> set[date]:
-        """Days before ``before`` that a long-reaching stop time can put in the window.
+        """Days before ``before`` that a long-reaching departure can put in the window.
 
         A row ``secs`` past its day lands in the window exactly when its
         day starts within [window_start - secs, window_end - secs]: a
         handful of days per distinct value (the window filter itself stays
-        exact), never a scan of every day back.
+        exact), never a scan of every day back. A repetitions' progression
+        (see :meth:`_reach_profile`) a day apart or closer lands from one
+        range of days, its values' together; a sparser one value by value,
+        of those that can land from a day the feed runs before ``before``.
         """
         first = self._first_service_date()
         days: set[date] = set()
         if first is None:
             return days
-        for secs in self._reach_profile()[1]:
-            try:
-                span = timedelta(seconds=secs)
-            except OverflowError:
-                continue  # longer than datetime spans: lands in no window
-            try:
-                latest = (window_end - span).astimezone(self._tz).date()
-            except OverflowError:
-                continue  # its day would start before datetime: no such run
-            try:
-                earliest = (window_start - span).astimezone(self._tz).date()
-            except OverflowError:
-                earliest = first
-            # A day can start the evening before its date (spring-forward:
-            # 23:00 the previous local date), hours after its local midnight
-            # (fall-back: 01:00, 02:00 in Troll), or at the NEXT date's
-            # midnight (a skipped date, like Apia's 2011-12-30) -- hence a
-            # day of margin on both sides.
-            day = (
-                max(first, earliest - timedelta(days=1)) if earliest > first else first
+        spans = [(secs, secs) for secs in self._reach_profile().long]
+        last_day = max(self._service_last_dates().values(), default=first)
+        # The values that can land in the window from a day in [first,
+        # min(before, last_day)]: a day starts within a day of its date's
+        # UTC midnight, so two days of margin keep every one.
+        earliest_start = datetime.combine(first, time(), tzinfo=UTC)
+        latest_start = datetime.combine(min(before, last_day), time(), tzinfo=UTC)
+        margin = 2 * _ONE_DAY
+        lowest = (window_start - latest_start).total_seconds() - margin
+        highest = (window_end - earliest_start).total_seconds() + margin
+        for low, high, step in self._reach_profile().long_runs:
+            if step <= _ONE_DAY:
+                spans.append((low, high))
+                continue
+            skip = max(0, math.ceil((lowest - low) / step))
+            stop = min(high, math.floor(highest))
+            spans.extend(
+                (secs, secs) for secs in range(low + skip * step, stop + 1, step)
             )
-            last = latest + timedelta(days=1)
-            # ``day < before``, never ``before - 1``: before may be 0001-01-01.
-            while day < before and day <= last:
-                days.add(day)
-                day += timedelta(days=1)
+        # No day after the feed's last runs: the walk ends there however far
+        # past it the window lies.
+        until = before if before <= last_day else last_day + timedelta(days=1)
+        for low, high in spans:
+            self._add_landing_days(
+                days, (window_start, window_end), (low, high), first, until
+            )
         return days
+
+    def _add_landing_days(
+        self,
+        days: set[date],
+        window: tuple[datetime, datetime],
+        secs: tuple[int, int],
+        first: date,
+        before: date,
+    ) -> None:
+        """Add the days before ``before`` a departure in ``secs`` lands from.
+
+        A departure ``low``..``high`` seconds past its day lands in
+        ``window`` from a day starting in [window start - high, window end
+        - low].
+        """
+        window_start, window_end = window
+        low, high = secs
+        try:
+            latest = (window_end - timedelta(seconds=low)).astimezone(self._tz).date()
+        except OverflowError:
+            return  # its day would start before datetime: no such run
+        try:
+            earliest = (
+                (window_start - timedelta(seconds=high)).astimezone(self._tz).date()
+            )
+        except OverflowError:
+            earliest = first
+        # A day can start the evening before its date (spring-forward:
+        # 23:00 the previous local date), hours after its local midnight
+        # (fall-back: 01:00, 02:00 in Troll), or at the NEXT date's
+        # midnight (a skipped date, like Apia's 2011-12-30) -- hence a
+        # day of margin on both sides.
+        day = max(first, earliest - timedelta(days=1)) if earliest > first else first
+        last = latest + timedelta(days=1)
+        # ``day < before``, never ``before - 1``: before may be 0001-01-01.
+        while day < before and day <= last:
+            days.add(day)
+            day += timedelta(days=1)
 
     def _scan_start(self, window_start: datetime, local_today: date) -> date:
         """Return the earliest service day whose runs can reach ``window_start``.
@@ -3816,7 +5452,7 @@ class StaticIndex:
             return local_today
         if local_today <= first:
             return first  # no earlier day has a service to run
-        normal = self._reach_profile()[0]
+        normal = self._reach_profile().normal
         reaching = self._first_reaching_day(first, local_today, normal, window_start)
         return reaching or local_today
 
@@ -3858,6 +5494,18 @@ class StaticIndex:
                 last[service_id] = parsed
         self._last_dates = last
         return last
+
+    def last_service_dates(self, service_ids: Iterable[str]) -> dict[str, date]:
+        """Return the last date each of these services can run on, where any.
+
+        An upper bound, as :meth:`_service_last_dates` reads it.
+        """
+        last = self._service_last_dates()
+        return {
+            service_id: last[service_id]
+            for service_id in service_ids
+            if service_id in last
+        }
 
     def _ceiling_from(self, rows: Iterable[tuple[str, int]]) -> datetime | None:
         """Latest instant across (service id, latest stop-time secs) rows."""
@@ -3902,21 +5550,40 @@ class StaticIndex:
         service running to a far year with almost no active days, which
         scans day by day to its end -- rare enough to accept.
         """
-        sql = (
-            "SELECT t.service_id, MAX(st.departure_secs) AS departure_secs "
-            "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
-            f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
-        )
+        where = f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
         params: list[object] = [_ids(stop_ids)]
         if route_ids is not None:
-            sql += f" AND t.route_id IN {_IDS}"
+            where += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
         if headsigns is not None:
-            sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
+            where += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
-        sql += " GROUP BY t.service_id"
         # A service's group may span slices: _ceiling_from keeps the latest.
-        return self._ceiling_from(self._select(sql, params))
+        rows = self._select(
+            "SELECT t.service_id, MAX(st.departure_secs) AS departure_secs "
+            f"FROM stop_times st INDEXED BY {self._AT_STOPS['stop_times']} "
+            f"JOIN trips t ON t.id = st.trip_id {where} "
+            "GROUP BY t.service_id",
+            params,
+        )
+        # A template call's latest departure is its last repetition's that
+        # times it.
+        templates = self._select(
+            "SELECT t.service_id, st.trip_id, st.departure_secs, st.arrival_secs "
+            "FROM template_stop_times st "
+            f"INDEXED BY {self._AT_STOPS['template_stop_times']} "
+            f"JOIN trips t ON t.id = st.trip_id {where}",
+            params,
+        )
+        trips = self._frequency_trips_of(row[1] for row in templates)
+        for service_id, trip_id, departure, arrival in templates:
+            repetitions = trips[trip_id]
+            pieces = _time_pieces(departure, arrival, repetitions.anchor)
+            rows.extend(
+                (service_id, secs)
+                for secs, _ in _landing_extremes(repetitions, pieces, None)
+            )
+        return self._ceiling_from(rows)
 
     def journeys_ceiling(
         self, origin_stop_id: str, destination_stop_id: str
@@ -3929,15 +5596,19 @@ class StaticIndex:
         """
         rows = self._query(
             "SELECT t.service_id, MAX(o.departure_secs) AS departure_secs "
-            "FROM stop_times o "
-            "JOIN stop_times d ON d.trip_id = o.trip_id "
-            "JOIN trips t ON t.id = o.trip_id "
-            "WHERE o.stop_id = ? AND d.stop_id = ? "
-            "AND o.stop_sequence < d.stop_sequence "
-            f"{_USABLE_PAIR_SQL} "
+            f"{self._pair_candidates(self._AT_STOPS['stop_times'])} "
             "GROUP BY t.service_id",
             (origin_stop_id, destination_stop_id),
         )
+        for journey in self._template_journeys(
+            origin_stop_id, destination_stop_id, None
+        ):
+            rows.extend(
+                (journey.service_id, secs)
+                for secs, _ in _landing_extremes(
+                    journey.repetitions, journey.departures, journey.floor
+                )
+            )
         return self._ceiling_from(rows)
 
     def rt_instances[K: tuple[str, date | None, int | None]](
@@ -3956,28 +5627,44 @@ class StaticIndex:
         keys = [key for key in keys if key[1] is not None]
         if not keys:
             return []
-        # Only trips with calls: a frequency template keeps its trips row
-        # after its calls move to the materialized repetitions, and a run
-        # with no calls is not a run any row could come from.
-        trips = self._select(
-            "SELECT id, source_trip_id, start_secs, service_id FROM trips t "
-            f"WHERE source_trip_id IN {_IDS} "
-            "AND EXISTS (SELECT 1 FROM stop_times st WHERE st.trip_id = t.id)",
-            [_ids(source for source, _day, _secs in keys)],
+        sources = _ids(source for source, _day, _secs in keys)
+        # Only trips with calls: a frequency trip's own row has none (its
+        # calls are a template), and a run with no calls is not a run any
+        # row could come from.
+        service_of: dict[str, str] = dict(
+            self._select(
+                f"SELECT id, service_id FROM trips t WHERE id IN {_IDS} "
+                "AND EXISTS (SELECT 1 FROM stop_times st WHERE st.trip_id = t.id)",
+                [sources],
+            )
         )
-        by_identity = {(source, secs): trip_id for trip_id, source, secs, _ in trips}
-        service_of = {trip_id: service for trip_id, _, _, service in trips}
+        by_identity: dict[tuple[str, int | None], str] = {
+            (trip_id, None): trip_id for trip_id in service_of
+        }
+        trips = self._frequency_trips_of(sources.values)
+        for template, service_id in self._select(
+            f"SELECT id, service_id FROM trips WHERE id IN {_IDS}", [_ids(trips)]
+        ):
+            for source, _day, secs in keys:
+                if (
+                    source == template
+                    and secs is not None
+                    and trips[template].row_of(secs) is not None
+                ):
+                    trip_id = repetition_trip_id(template, secs)
+                    by_identity[template, secs] = trip_id
+                    service_of[trip_id] = service_id
         active: dict[date, set[str]] = {}
         found: list[tuple[tuple[str, date], K]] = []
         for key in keys:
             source, day, secs = key
-            trip_id = by_identity.get((source, secs))
-            if trip_id is None or day is None:
+            concrete = by_identity.get((source, secs))
+            if concrete is None or day is None:
                 continue
             if day not in active:
                 active[day] = self.active_service_ids(day)
-            if service_of[trip_id] in active[day]:
-                found.append(((trip_id, day), key))
+            if service_of[concrete] in active[day]:
+                found.append(((concrete, day), key))
         return found
 
     def alternative_trip_ids(
@@ -4001,10 +5688,10 @@ class StaticIndex:
         found: dict[tuple[str, int, date, int], str] = {}
         for ref in sorted(set(refs)):
             route_id, direction_id, day, secs = ref
+            # A frequency trip's own row has no first departure.
             candidates = self._query(
                 "SELECT id, service_id FROM trips WHERE route_id = ? "
-                "AND direction_id = ? AND first_secs = ? "
-                "AND start_secs IS NULL AND source_trip_id = id",
+                "AND direction_id = ? AND first_secs = ?",
                 (route_id, direction_id, secs),
             )
             if day not in active:
@@ -4052,21 +5739,24 @@ class StaticIndex:
         """
         if not trip_ids or not _EARLIEST_INSTANT <= now < _LATEST_INSTANT:
             return {}
-        trips = self._trip_spans(trip_ids)
+        # A frequency repetition needs its start_time: no run here.
+        named = self._named_repetitions(trip_ids)
+        trips = self._trip_spans(
+            [trip_id for trip_id in trip_ids if trip_id not in named]
+        )
         today = self._service_day_of(now)
         first_dates = self._service_first_dates()
         last_dates = self._service_last_dates()
-        active_by_day: dict[date, set[str]] = {}
         current: dict[str, date] = {}
-        for trip_id, service_id, repetition, start_secs, end_secs in trips:
-            if start_secs is None or end_secs is None or repetition is not None:
-                continue  # untimed, or a frequency repetition: start_time needed
+        for trip_id, service_id, start_secs, end_secs in trips:
+            if start_secs is None or end_secs is None:
+                continue  # untimed
             if end_secs - start_secs > _ONE_DAY:
                 continue  # longer than a day: start_date required
             if end_secs < start_secs:
                 continue  # arriving before it departs: times that name no run
-            # Only the days its own service can run: a walk never crosses
-            # years of a calendar the trip has no part in.
+            # Only the days its own service runs: the search jumps between
+            # them (see _nearest_run), never across a gap day by day.
             lower, upper = first_dates.get(service_id), last_dates.get(service_id)
             if lower is None or upper is None:
                 continue
@@ -4074,7 +5764,6 @@ class StaticIndex:
                 _RunQuery(service_id, start_secs, end_secs, now),
                 lower,
                 min(upper, today),
-                active_by_day,
             )
             if day is not None:
                 current[trip_id] = day
@@ -4087,13 +5776,13 @@ class StaticIndex:
         either be omitted or be equal to the value in the GTFS feed" -- its
         first departure (see :meth:`_trip_spans`). A realtime key naming
         that value addresses the trip exactly as one naming none. Frequency
-        templates (whose calls moved to their repetitions) and trips with
-        no timed call are left out.
+        trips (whose own rows have no first departure: their calls are a
+        template), their repetitions, and trips with no timed call are
+        left out.
         """
         return dict(
             self._select(
                 f"SELECT id, first_secs FROM trips WHERE id IN {_IDS} "
-                "AND start_secs IS NULL AND source_trip_id = id "
                 "AND first_secs IS NOT NULL",
                 [_ids(trip_ids)],
             )
@@ -4101,8 +5790,8 @@ class StaticIndex:
 
     def _trip_spans(
         self, trip_ids: Sequence[str]
-    ) -> list[tuple[str, str, int | None, int | None, int | None]]:
-        """Return (trip, service, repetition start, first, last) per trip.
+    ) -> list[tuple[str, str, int | None, int | None]]:
+        """Return (trip, service, first, last) per stored trip.
 
         A trip lasts from its first departure to its last arrival: the first
         and last TIMED calls by stop_sequence, a departure standing in for a
@@ -4112,7 +5801,7 @@ class StaticIndex:
         """
         ids = _ids(trip_ids)
         trips = self._select(
-            f"SELECT id, service_id, start_secs FROM trips WHERE id IN {_IDS}", [ids]
+            f"SELECT id, service_id FROM trips WHERE id IN {_IDS}", [ids]
         )
         calls: dict[str, list[tuple[int, int, int]]] = {}
         for trip_id, sequence, arrival, departure in self._select(
@@ -4124,11 +5813,11 @@ class StaticIndex:
             arrives = arrival if arrival is not None else departure
             departs = departure if departure is not None else arrival
             calls.setdefault(trip_id, []).append((sequence, arrives, departs))
-        spans: list[tuple[str, str, int | None, int | None, int | None]] = []
-        for trip_id, service_id, repetition in trips:
+        spans: list[tuple[str, str, int | None, int | None]] = []
+        for trip_id, service_id in trips:
             rows = calls.get(trip_id)
             if not rows:
-                spans.append((trip_id, service_id, repetition, None, None))
+                spans.append((trip_id, service_id, None, None))
                 continue
             # Sequences never repeat within a trip (the build refuses it).
             _, first_arrives, first_departs = min(rows)
@@ -4137,16 +5826,10 @@ class StaticIndex:
                 start, end = first_arrives, last_departs
             else:
                 start, end = first_departs, last_arrives
-            spans.append((trip_id, service_id, repetition, start, end))
+            spans.append((trip_id, service_id, start, end))
         return spans
 
-    def _nearest_run(
-        self,
-        query: _RunQuery,
-        lower: date,
-        upper: date,
-        active_by_day: dict[date, set[str]],
-    ) -> date | None:
+    def _nearest_run(self, query: _RunQuery, lower: date, upper: date) -> date | None:
         """Return the day of the run nearest ``query.now`` in [lower, upper].
 
         Under way is distance zero; otherwise the gap to a run's first
@@ -4155,16 +5838,25 @@ class StaticIndex:
         """
         service_id, start_secs, end_secs, now = query
 
-        def running(days: Iterable[date], most: int) -> list[date]:
+        def running(
+            first: date, last: date, most: int, *, backward: bool = False
+        ) -> list[date]:
+            """Up to ``most`` days in [first, last] the service runs on.
+
+            From ``first`` on, or from ``last`` back: jumping between the
+            service's own days (see :meth:`_next_service_day`), so a gap of
+            millennia between two runs costs nothing.
+            """
             found: list[date] = []
-            for day in days:
-                active = active_by_day.get(day)
-                if active is None:
-                    active = active_by_day[day] = self.active_service_ids(day)
-                if service_id in active:
-                    found.append(day)
-                    if len(found) == most:
-                        break
+            step = timedelta(days=-1 if backward else 1)
+            day = self._next_service_day(
+                service_id, last if backward else first, backward=backward
+            )
+            while day is not None and first <= day <= last and len(found) < most:
+                found.append(day)
+                if day == (first if backward else last):
+                    break  # the range's end; date.min or date.max too
+                day = self._next_service_day(service_id, day + step, backward=backward)
             return found
 
         if lower > upper:
@@ -4180,7 +5872,7 @@ class StaticIndex:
             last_started = upper if to_come is None else to_come - timedelta(days=1)
             # The latest started run is the nearest of those (later runs end
             # later).
-            started = running(_days(lower, last_started, backward=True), 1)
+            started = running(lower, last_started, 1, backward=True)
             latest = started[0] if started else None
             run = self._run_span(latest, start_secs, end_secs) if latest else None
             if latest is not None and run is not None and latest > lower:
@@ -4193,9 +5885,9 @@ class StaticIndex:
                     lower, before, end_secs, min(now, run[1])
                 )
                 if tie_from is not None:
-                    started += running(_days(tie_from, before, backward=True), 1)
+                    started += running(tie_from, before, 1, backward=True)
         # Two runs to come can tie too: two dates sharing one start.
-        coming = running(_days(to_come, upper), 2) if to_come is not None else []
+        coming = running(to_come, upper, 2) if to_come is not None else []
         distances: list[tuple[timedelta, date]] = []
         for day in started:
             if (span := self._run_span(day, start_secs, end_secs)) is not None:
@@ -4280,8 +5972,8 @@ class StaticIndex:
 
     def _service_day_windows(
         self, now_utc: datetime, lookahead: timedelta, grace: timedelta
-    ) -> Iterator[tuple[date, datetime, set[str], float, float]]:
-        """Yield ``(service_date, day_start_utc, active_ids, window_lo, window_hi)``.
+    ) -> Iterator[_BoardDay]:
+        """Yield each service day the window reads (see :class:`_BoardDay`).
 
         The window runs from ``now_utc - grace`` to ``now_utc + lookahead``.
         Shared by ``upcoming_departures`` and ``upcoming_trips`` so the
@@ -4291,10 +5983,12 @@ class StaticIndex:
         upcoming), plus the few earlier days a long-reaching stop time lands
         from (:meth:`_long_reach_days`), through one day AFTER the window's
         local end date (:meth:`_scan_end`) -- all within the feed's first
-        and last service days, however far the window reaches past them. Empty days
-        cost one cheap indexed query; silently narrower bounds cost dropped
-        departures (hypothesis-found bug, 2026-07-31: the old hardcoded
-        local_today +/- 1 day tuple ignored `lookahead` entirely).
+        and last service days, however far the window reaches past them.
+        The days are only placed here; the calls are read once for them
+        all (see :meth:`_departures_in`), so a spare day costs no read,
+        while silently narrower bounds cost dropped departures
+        (hypothesis-found bug, 2026-07-31: the old hardcoded local_today
+        +/- 1 day tuple ignored `lookahead` entirely).
         """
         # In UTC: two aware datetimes sharing a tzinfo (a caller's instant
         # in the feed's own zone, and the local day starts) would otherwise
@@ -4303,7 +5997,7 @@ class StaticIndex:
         window_start = now - grace
         # Clamped so a window reaching the end of datetime (an explicit far
         # end, or a calendar running "forever") never overflows date math.
-        window_end = min(now + lookahead, _LATEST_INSTANT)
+        window_end = now + min(lookahead, _LATEST_INSTANT - now)
         if self._first_service_date() is None:
             return  # no service can run on any day
         local_today = window_start.astimezone(self._tz).date()
@@ -4316,8 +6010,7 @@ class StaticIndex:
         ]
         # Plus the few earlier days a long-reaching stop time can land from.
         days[:0] = sorted(self._long_reach_days(window_start, window_end, scan_start))
-        for service_date in days:
-            active = self.active_service_ids(service_date)
+        for service_date, active in zip(days, self._active_on(days), strict=True):
             if not active:
                 continue
             try:
@@ -4329,7 +6022,7 @@ class StaticIndex:
             window_hi = (window_end - day_start_utc).total_seconds()
             if window_hi < 0:
                 continue
-            yield service_date, day_start_utc, active, window_lo, window_hi
+            yield _BoardDay(service_date, day_start_utc, active, window_lo, window_hi)
 
     def upcoming_departures(
         self,
@@ -4341,6 +6034,7 @@ class StaticIndex:
         *,
         grace: timedelta = timedelta(0),
         headsigns: list[str] | None = None,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledDeparture]:
         """Scheduled departures at the given stops within the query window.
 
@@ -4356,40 +6050,31 @@ class StaticIndex:
         given, truncated to that many rows per stop.
 
         Frequency-based trips (frequencies.txt) surface as one row per
-        materialized repetition, under synthetic ``{trip_id}#{start_secs}``
-        trip ids (see ``_load_frequencies``); the bare template trip id
-        never appears. ``route_ids``/``headsigns`` (the headsign at the stop)
-        narrow the rows in SQL; None means no narrowing, an empty list
-        matches nothing.
+        repetition, under synthetic ``{trip_id}#{start_secs}`` trip ids
+        (see ``_load_frequencies``), made for the window alone; the bare
+        template trip id never appears. ``route_ids``/``headsigns`` (the
+        headsign at the stop) narrow the rows; None means no narrowing, an empty list
+        matches nothing. ``skip`` leaves out, per (frequency trip, service
+        day), the repetitions starting in its ranges (seconds after the
+        day's start, inclusive) -- solved around, not read and dropped, so
+        a skipped range costs nothing however many repetitions it holds.
         """
-        results: list[ScheduledDeparture] = []
-        for (
-            service_date,
-            day_start_utc,
-            active,
-            window_lo,
-            window_hi,
-        ) in self._service_day_windows(now_utc, lookahead, grace):
-            results.extend(
-                self._departures_on(
-                    service_date,
-                    day_start_utc,
-                    active,
-                    stop_ids=stop_ids,
-                    route_ids=route_ids,
-                    headsigns=headsigns,
-                    window_sql="AND st.departure_secs >= ? AND st.departure_secs <= ?",
-                    window_params=[window_lo, window_hi],
-                )
-            )
+        results = self._departures_in(
+            list(self._service_day_windows(now_utc, lookahead, grace)),
+            stop_ids=stop_ids,
+            route_ids=route_ids,
+            headsigns=headsigns,
+            skip=skip,
+        )
         # Total sort key: departure alone ties frequently (same-minute
-        # departures across trips/stops); trip_id/stop_id break ties so
-        # repeated identical queries never flap between orderings, even if
-        # a future SQLite version/query-plan change stops preserving the
-        # scan order this happened to be stable under (verified empirically
-        # stable pre-fix across 500+ generated feeds, 2026-07-31 — but
-        # stability was never guaranteed by the SQL, so fix it anyway).
-        results.sort(key=lambda dep: (dep.departure, dep.trip_id, dep.stop_id))
+        # departures across trips/stops); trip_id/stop_id/stop_sequence
+        # break ties (a loop trip can call at a stop twice at one instant)
+        # so repeated identical queries never flap between orderings: the
+        # rows come in the order of whichever plan read them (see
+        # _seeks_by_service), which the SQL never fixes.
+        results.sort(
+            key=lambda dep: (dep.departure, dep.trip_id, dep.stop_id, dep.stop_sequence)
+        )
         if per_stop_limit is None:
             return results
         limited: list[ScheduledDeparture] = []
@@ -4401,94 +6086,291 @@ class StaticIndex:
                 per_stop_counts[dep.stop_id] = count + 1
         return limited
 
-    def _departures_on(
-        self,
-        service_date: date,
-        day_start_utc: datetime,
-        active: set[str],
-        *,
+    def _service_keys(
+        self, services: Iterable[str], *, templates: bool = False
+    ) -> _Ids[int]:
+        """Return the keys of ``services`` (see the services table), as a list.
+
+        Each call carries its trip's service by key, so a list of keys
+        finds the calls of those services. With ``templates``, only the
+        services some template call has: a frequency trip's, which a feed
+        may have none of. A service no trip has has no key, and no call.
+        The keys are read once.
+        """
+        if self._service_key_of is None:
+            self._service_key_of = dict(
+                self._query("SELECT service_id, service_key FROM services")
+            )
+            self._template_services = frozenset(
+                service_id
+                for (service_id,) in self._query(
+                    "SELECT service_id FROM services WHERE service_key IN "
+                    "(SELECT service_key FROM template_stop_times)"
+                )
+            )
+        if templates:
+            services = self._template_services.intersection(services)
+        keys: set[int | None] = set(map(self._service_key_of.get, services))
+        keys.discard(None)
+        return _Ids(tuple(sorted(cast("set[int]", keys))))
+
+    @staticmethod
+    def _departure_sql(
         stop_ids: Sequence[str],
         route_ids: Sequence[str] | None,
         headsigns: Sequence[str] | None,
-        window_sql: str,
-        window_params: Sequence[object],
-    ) -> list[ScheduledDeparture]:
-        """One service day's timed departures at ``stop_ids`` (see callers)."""
-        rows: list[ScheduledDeparture] = []
+        services: _Ids[int] | None,
+    ) -> tuple[str, list[object]]:
+        """Return a board's call query and its params.
+
+        ``{calls}`` is its table, ``{index}`` the index it reads them by,
+        and ``{service_key}`` its calls' service key column as the plan
+        reads by it (see :func:`_keyed`).
+
+        The timed calls at ``stop_ids`` of trips of ``services`` (their
+        keys: see :meth:`_service_keys`; None: any) passing the board's
+        filters; a caller adds what narrows them further.
+        """
         sql = (
             "SELECT st.trip_id, t.route_id, t.service_id, t.headsign, st.stop_id, "
             "st.stop_sequence, "
-            "st.arrival_secs, st.departure_secs, t.source_trip_id, t.start_secs, "
+            "st.arrival_secs, st.departure_secs, t.id, NULL AS start_secs, "
             "t.wheelchair_accessible, t.bikes_allowed, t.direction_id, "
             "st.pickup_type, st.drop_off_type, st.timepoint, st.stop_headsign, "
             "t.short_name, t.block_id "
-            "FROM stop_times st JOIN trips t ON t.id = st.trip_id "
-            f"WHERE st.stop_id IN {_IDS} AND t.service_id IN {_IDS} "
-            "AND st.departure_secs IS NOT NULL "
-            f"{window_sql}"
+            "FROM {calls} st INDEXED BY {index} JOIN trips t ON t.id = st.trip_id "
+            f"WHERE st.stop_id IN {_IDS} AND st.departure_secs IS NOT NULL"
         )
-        params: list[object] = [_ids(stop_ids), _ids(active), *window_params]
+        params: list[object] = [_ids(stop_ids)]
+        if services is not None:
+            sql += f" AND {{service_key}} IN {_IDS}"
+            params.append(services)
         if route_ids is not None:
             sql += f" AND t.route_id IN {_IDS}"
             params.append(_ids(route_ids))
         if headsigns is not None:
             sql += f" AND {_HEADSIGN_SQL} IN {_IDS}"
             params.append(_ids(headsigns))
-        for (
-            trip_id,
-            route_id,
-            service_id,
-            headsign,
-            stop_id,
-            stop_sequence,
-            arr_secs,
-            dep_secs,
-            source_trip_id,
-            start_secs,
-            wheelchair,
-            bikes,
-            direction_id,
-            pickup_type,
-            drop_off_type,
-            timepoint,
-            stop_headsign,
-            trip_short_name,
-            block_id,
-        ) in self._select(sql, params):
-            try:
-                departure = day_start_utc + timedelta(seconds=dep_secs)
-                arrival = (
-                    day_start_utc + timedelta(seconds=arr_secs)
-                    if arr_secs is not None
-                    else None
-                )
-            except OverflowError:
-                continue  # past the end of datetime: no instant to show
-            rows.append(
-                ScheduledDeparture(
-                    trip_id=trip_id,
-                    route_id=route_id,
-                    service_id=service_id,
-                    headsign=headsign,
-                    stop_id=stop_id,
-                    stop_sequence=stop_sequence,
-                    arrival=arrival,
-                    departure=departure,
-                    source_trip_id=source_trip_id,
-                    start_secs=start_secs,
-                    service_date=service_date,
-                    wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
-                    bikes_allowed=_enum_or_none(BikesAllowed, bikes),
-                    direction_id=direction_id,
-                    pickup_type=_enum_or_none(PickupDropOffType, pickup_type),
-                    drop_off_type=_enum_or_none(PickupDropOffType, drop_off_type),
-                    timepoint_exact=_timepoint_exact(timepoint),
-                    stop_headsign=stop_headsign,
-                    trip_short_name=trip_short_name,
-                    block_id=block_id,
-                )
+        return sql, params
+
+    # The index a read of the calls at stops seeks each service's by, the
+    # one it scans each stop's by (see _seeks_by_service), and the one a
+    # read of given trips' calls reads by: each read names its own, so no
+    # other index's column (a stop's departures) draws the planner away.
+    _BY_SERVICE: Mapping[str, str] = {
+        "stop_times": "ix_stop_times_stop_service",
+        "template_stop_times": "ix_template_stop_times_stop_service",
+    }
+    _BY_STOP: Mapping[str, str] = {
+        "stop_times": "ix_stop_times_stop_departure",
+        "template_stop_times": "ix_template_stop_times_stop_service",
+    }
+    _BY_TRIP: Mapping[str, str] = {
+        "stop_times": "ix_stop_times_trip_sequence",
+        "template_stop_times": "ix_template_stop_times_trip",
+    }
+    # The index a read of every call at stops, whatever its time, reads
+    # by, named so the planner never picks between them by the feed's
+    # shape. Neither wins on every feed: each row read fetches its trip from
+    # the table, so the faster index is the one whose order matches the
+    # file's. A feed listing one service per date has its rows in departure
+    # order, and the index by service there takes about twice as long; a
+    # feed with one service per trip gains about a third from it. The one
+    # by departure is kept, the planner's own pick before, as the first
+    # shape is common and the second is rare.
+    _AT_STOPS: Mapping[str, str] = _BY_STOP
+
+    def _seeks_by_service(
+        self,
+        calls: str,
+        stop_ids: _Ids[str],
+        keys: _Ids[int],
+        window: tuple[float, float] | None,
+        read: Sequence[object],
+    ) -> bool:
+        """Whether a read of ``keys``' calls at ``stop_ids`` seeks each service's.
+
+        The calls of the table ``calls``, in ``window`` when given, read by
+        a statement binding ``read`` (``keys`` among them). Two plans read
+        them, both keeping just ``keys``' calls: seeking each stop's calls
+        of each service, one seek a stop and key, then the calls found; or
+        scanning each stop's calls in the index, passing over the other
+        services' there (see :func:`_keyed`). A feed with a few services a
+        day seeks a few times, where a scan would pass over other days'
+        calls too; one with a service a trip would seek once a trip
+        running, where a scan passes over just the stop's other calls. So
+        the stops' calls are counted first, by the index alone, over all
+        the stops and no further than the seeks would cost (see
+        _SEEKS_PER_CALL and :meth:`_at_least`): scanned
+        when they are that few, sought otherwise. A scan is repeated once
+        per slice of the keys (see :meth:`_select`), where the seeks are
+        shared among the slices, so the calls are counted against the
+        seeks over the slices. Either way the read costs about what the
+        cheaper plan does, twice that at most.
+        """
+        sql = (
+            f"SELECT rowid FROM {calls} INDEXED BY {self._BY_STOP[calls]} "
+            f"WHERE stop_id IN {_IDS}"
+        )
+        params: list[object] = [stop_ids]
+        if window is not None:
+            sql += " AND departure_secs >= ? AND departure_secs <= ?"
+            params.extend(window)
+        lists = [param for param in read if isinstance(param, _Ids)]
+        width = self._slice_widths(read)[
+            next(at for at, ids in enumerate(lists) if ids is keys)
+        ]
+        scans = -(-len(keys.values) // width)
+        seeks = len(stop_ids.values) * len(keys.values)
+        return self._at_least(sql, params, seeks // (_SEEKS_PER_CALL * scans) + 1)
+
+    def _calls_at(
+        self,
+        calls: str,
+        window: tuple[float, float] | None,
+        services: Iterable[str],
+        *,
+        stop_ids: Sequence[str],
+        route_ids: Sequence[str] | None,
+        headsigns: Sequence[str] | None,
+    ) -> list[tuple[Any, ...]]:
+        """Return a board's calls of ``services`` at ``stop_ids``.
+
+        The timed calls of the table ``calls`` (in ``window``, when given)
+        passing the board's filters, by the cheaper plan (see
+        :meth:`_seeks_by_service`).
+        """
+        keys = self._service_keys(services, templates=calls == "template_stop_times")
+        if not keys.values:
+            return []
+        sql, params = self._departure_sql(stop_ids, route_ids, headsigns, keys)
+        if window is not None:
+            sql += " AND st.departure_secs >= ? AND st.departure_secs <= ?"
+            params.extend(window)
+        by_service = self._seeks_by_service(calls, _ids(stop_ids), keys, window, params)
+        sql = sql.format(
+            calls=calls,
+            index=(self._BY_SERVICE if by_service else self._BY_STOP)[calls],
+            service_key=_keyed("st.service_key", by_service=by_service),
+        )
+        return self._select(sql, params)
+
+    def _departures_in(
+        self,
+        days: Sequence[_BoardDay],
+        *,
+        stop_ids: Sequence[str],
+        route_ids: Sequence[str] | None,
+        headsigns: Sequence[str] | None,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+    ) -> list[ScheduledDeparture]:
+        """Return the board's timed departures on ``days``, each in its window.
+
+        Read once per window, never once per day: the stored calls by one
+        read per run of days whose windows meet (see :func:`_window_runs`;
+        each call read at most once), the templates by one, each row then
+        placed on every day whose service runs it and whose window holds
+        it. Each read seeks the calls at the stops by the services running
+        on its days, or scans the stops' calls in its window, whichever
+        costs less (see :meth:`_seeks_by_service`). So the reads grow with
+        the cheaper of those services' calls at the stops and the seeks,
+        or the stops' calls in the window -- never with either times the
+        days the window spans. A day's rows come as its stored calls, then
+        its repetitions. Never a repetition ``skip`` leaves out (see
+        :meth:`upcoming_departures`).
+        """
+        placed: list[list[tuple[Any, ...]]] = [[] for _ in days]
+        # The runs' windows are apart: a row in one run's lands on no day
+        # of another.
+        running = _days_running(days)
+
+        def calls_at(
+            calls: str, window: tuple[float, float] | None, services: Iterable[str]
+        ) -> list[tuple[Any, ...]]:
+            return self._calls_at(
+                calls,
+                window,
+                services,
+                stop_ids=stop_ids,
+                route_ids=route_ids,
+                headsigns=headsigns,
             )
-        return rows
+
+        for lo, hi, members in _window_runs(days):
+            for row in calls_at("stop_times", (lo, hi), _running_on(days, members)):
+                for n in running(row[2]):
+                    if days[n].lo <= row[7] <= days[n].hi:
+                        placed[n].append(row)
+        templates = [
+            row
+            for row in calls_at(
+                "template_stop_times", None, _running_on(days, range(len(days)))
+            )
+            if running(row[2])
+        ]
+        trips = self._frequency_trips_of(row[0] for row in templates)
+        skips = _skips_by_day(skip)
+        for row in templates:
+            repetitions = trips[row[0]]
+            pieces = _time_pieces(row[7], row[6], repetitions.anchor)
+            for n in running(row[2]):
+                day = days[n]
+                for secs, frequency in _starts_landing(
+                    repetitions,
+                    pieces,
+                    day.lo,
+                    day.hi,
+                    skip=skips.get(day.service_date, {}).get(row[0], ()),
+                ):
+                    repeated = _repeated_departure(row, repetitions, secs, frequency)
+                    if repeated is not None:
+                        placed[n].append(repeated)
+        return [
+            departure
+            for day, rows in zip(days, placed, strict=True)
+            for departure in _scheduled_departures(day, rows)
+        ]
+
+    def _departures_on(
+        self,
+        day: _BoardDay,
+        *,
+        stop_ids: Sequence[str],
+        route_ids: Sequence[str] | None,
+        headsigns: Sequence[str] | None,
+        trip_ids: Sequence[str],
+    ) -> list[ScheduledDeparture]:
+        """One service day's timed departures of ``trip_ids`` at ``stop_ids``.
+
+        Any time of day: the stored calls, then the repetitions'. Read by
+        the trips, of any service; those the day doesn't run left out.
+        """
+        sql, params = self._departure_sql(stop_ids, route_ids, headsigns, None)
+        sql += f" AND st.trip_id IN {_IDS}"
+        rows = [
+            row
+            for row in self._select(
+                sql.format(calls="stop_times", index=self._BY_TRIP["stop_times"]),
+                [*params, _ids(trip_ids)],
+            )
+            if row[2] in day.active
+        ]
+        named = self._named_repetitions(trip_ids)
+        for row in self._select(
+            sql.format(
+                calls="template_stop_times",
+                index=self._BY_TRIP["template_stop_times"],
+            ),
+            [*params, _ids(r.trip_id for r, _, _ in named.values())],
+        ):
+            if row[2] not in day.active:
+                continue
+            for repetitions, secs, frequency in named.values():
+                if repetitions.trip_id == row[0]:
+                    repeated = _repeated_departure(row, repetitions, secs, frequency)
+                    if repeated is not None:
+                        rows.append(repeated)
+        return _scheduled_departures(day, rows)
 
     def instance_departures(
         self,
@@ -4521,181 +6403,559 @@ class StaticIndex:
             trip_ids = sorted(by_day[service_date])
             rows.extend(
                 self._departures_on(
-                    service_date,
-                    day_start,
-                    active,
+                    _BoardDay(service_date, day_start, active, 0, 0),
                     stop_ids=stop_ids,
                     route_ids=route_ids,
                     headsigns=headsigns,
-                    window_sql=f"AND st.trip_id IN {_IDS}",
-                    window_params=[_ids(trip_ids)],
+                    trip_ids=trip_ids,
                 )
             )
-        rows.sort(key=lambda dep: (dep.departure, dep.trip_id, dep.stop_id))
+        rows.sort(
+            key=lambda dep: (dep.departure, dep.trip_id, dep.stop_id, dep.stop_sequence)
+        )
         return rows
 
-    # Shared origin->destination candidate predicate: right direction, both
-    # ends timed and usable (see _USABLE_PAIR_SQL), service active. Kept as
-    # one fragment so the row query and the first/last-of-day extremes
-    # query can NEVER drift apart (the flags are only correct if both
-    # queries agree on what a candidate is).
-    _PAIR_CANDIDATES_SQL = (
-        "FROM stop_times o "
-        "JOIN stop_times d ON d.trip_id = o.trip_id "
-        "JOIN trips t ON t.id = o.trip_id "
-        "WHERE o.stop_id = ? AND d.stop_id = ? "
-        "AND o.stop_sequence < d.stop_sequence "
-        f"{_USABLE_PAIR_SQL} "
-        f"AND t.service_id IN {_IDS}"
-    )
+    @staticmethod
+    def _pair_candidates(index: str) -> str:
+        """Return the origin->destination candidates' FROM and WHERE.
 
-    def _pair_day_extremes(
-        self,
-        origin_stop_id: str,
-        destination_stop_id: str,
-        active: set[str],
-    ) -> tuple[tuple[str, int], tuple[str, int]]:
-        """Return one service day's first/last departure identities for the pair.
-
-        The identities are (trip_id, origin stop_sequence) computed over the
-        WHOLE service day, not the query window: a journey is one origin
-        call, which its trip and sequence name (sequences never repeat
-        within a trip).
-
-        Ordered by (departure_secs, trip_id, stop_sequence), a total order
-        over these identities -- each one group of the journeys query -- so
-        exactly one journey is the first and exactly one is the last even
-        when departures tie. Callers
-        only invoke this for days that produced candidate rows, so both
-        LIMIT-1 queries always find a row. Each slice of the active services
-        gives its own extreme (see :meth:`_select`); the day's is the
-        extreme of those, under the same order.
+        Right direction, both ends timed and usable (see _USABLE_PAIR_SQL),
+        the origin's calls read by ``index``, each one's destination calls
+        by its trip. One fragment, so the row queries and the
+        first/last-of-day queries can NEVER drift apart (the flags are only
+        correct if they agree on what a candidate is); each narrows it to
+        the calls it reads.
         """
-        params = [origin_stop_id, destination_stop_id, _ids(active)]
-        extremes: list[tuple[str, int]] = []
-        for direction, pick in (("ASC", min), ("DESC", max)):
-            sql = (
-                "SELECT o.departure_secs, o.trip_id, o.stop_sequence "
-                f"{self._PAIR_CANDIDATES_SQL} "
-                f"ORDER BY o.departure_secs {direction}, o.trip_id {direction}, "
-                f"o.stop_sequence {direction} LIMIT 1"
-            )
-            _secs, trip_id, sequence = pick(self._select(sql, params))
-            extremes.append((trip_id, sequence))
-        return extremes[0], extremes[1]
+        return (
+            f"FROM stop_times o INDEXED BY {index} "
+            f"JOIN stop_times d INDEXED BY {StaticIndex._BY_TRIP['stop_times']} "
+            "ON d.trip_id = o.trip_id "
+            "JOIN trips t ON t.id = o.trip_id "
+            "WHERE o.stop_id = ? AND d.stop_id = ? "
+            "AND o.stop_sequence < d.stop_sequence "
+            f"{_USABLE_PAIR_SQL}"
+        )
 
-    def _trips_on(
+    def _first_and_last_of(
         self,
-        service_date: date,
-        day_start_utc: datetime,
-        active: set[str],
-        *,
         origin_stop_id: str,
         destination_stop_id: str,
-        window_sql: str,
-        window_params: Sequence[object],
-    ) -> list[ScheduledTrip]:
-        """One service day's origin->destination journeys (see callers)."""
-        found: list[ScheduledTrip] = []
-        # The IS NOT NULL clauses (in the shared candidate predicate)
-        # guarantee ScheduledTrip's non-optional datetimes: a stop_time
-        # without a departure at the origin (or an arrival at the
-        # destination) can never produce a row. The bare d.* columns are
-        # well-defined under GROUP BY because the query has exactly one
-        # min/max aggregate: SQLite documents that they then come from
-        # the row MIN(d.arrival_secs) selected, i.e. the destination
-        # call actually ridden to.
+        days: Sequence[_BoardDay],
+        templates: Sequence[_TemplateJourney] | None,
+    ) -> list[tuple[tuple[str, int], tuple[str, int]]]:
+        """Return each day's first and last journey identities for the pair.
+
+        Identities are (trip_id, origin stop_sequence), over the WHOLE
+        service day, not a query's window: a journey is one origin call,
+        which its trip and sequence name (sequences never repeat within a
+        trip), ordered by (departure_secs, trip_id, stop_sequence) -- a
+        total order, so exactly one journey is a day's first and one its
+        last even when departures tie. A frequency trip's origin call
+        counts at its first and last repetition timing both ends:
+        ``templates`` holds the pair's frequency journeys of every service
+        the days run, and maybe others' (None: read here). Each day has a
+        journey (callers ask only for days with one).
+
+        A day's first is the least of its services' firsts, its last the
+        greatest of their lasts. A day running up to _SERVICES_SOUGHT
+        services has each sought for its own first and last at the pair,
+        remembered for the pair, or that it has none there though calling
+        at both stops (see :meth:`_seek_extremes`): so each is read once for
+        the pair, never once a day -- a feed with a service a date runs one
+        a day -- and one calling at a stop at most, found so by a seek or
+        two a stop, is not remembered at all. A day
+        running more -- a feed with a service a trip -- has its first and
+        last read in time order among its services' calls (see
+        :meth:`_read_first_and_last`), never remembered: the pair would
+        remember a service for each of its journeys.
+        """
+        pair = (origin_stop_id, destination_stop_id)
+        journeys = self._pair_journeys.pop(pair, None)
+        if journeys is None:
+            journeys = _PairJourneys()
+        else:
+            self._pair_services -= journeys.size()
+        sought = [len(day.active) <= _SERVICES_SOUGHT for day in days]
+        new = _running_on(days, [n for n, few in enumerate(sought) if few]).difference(
+            journeys.extremes, journeys.without
+        )
+        many = [n for n, few in enumerate(sought) if not few]
+        if templates is None:
+            templates = self._template_journeys(
+                *pair, new.union(_running_on(days, many))
+            )
+        if new:
+            self._seek_extremes(pair, journeys, new, templates)
+        if journeys.size():
+            # The latest asked about, its services counted again.
+            self._pair_journeys[pair] = journeys
+            self._pair_services += journeys.size()
+            while self._pair_services > _PAIR_SERVICES_REMEMBERED:
+                oldest = next(iter(self._pair_journeys))
+                self._pair_services -= self._pair_journeys.pop(oldest).size()
+        return [
+            _first_and_last(journeys.extremes, day.active)
+            if few
+            else self._read_first_and_last(pair, day, templates)
+            for day, few in zip(days, sought, strict=True)
+        ]
+
+    def _seek_extremes(
+        self,
+        pair: tuple[str, str],
+        journeys: _PairJourneys,
+        services: set[str],
+        templates: Sequence[_TemplateJourney],
+    ) -> None:
+        """Remember each of ``services``' first and last journey at the pair.
+
+        Or, for one calling at both stops, that it has none; ``templates``
+        holds their frequency journeys, and maybe others'. Only a service
+        with calls at both stops can have a journey there, so each is first
+        looked for at either stop, by the index of its calls at a stop: a
+        seek a stop among its stored calls, and one among its templates'
+        where it has none stored there. One calling at a stop at most is
+        not remembered -- looked for so again, each board. Of those calling
+        at both, those with few calls stored at the origin (up to
+        _CALLS_PER_SOUGHT_SERVICE each, counted first by the index alone,
+        over all of them: see :meth:`_at_least`) have all their stored
+        journeys there read;
+        others are sought: a service's first is the first of its origin
+        calls in time order that reaches the destination, its last the last
+        such, so the seeks read its calls up to its first and from its
+        last. That costs more a service than reading a few calls; and all
+        its origin calls for a service with none there (calling at both
+        stops the other way only), which is then remembered.
+        """
+        found = journeys.extremes
+
+        def add(service_id: str, candidate: _PairCandidate) -> None:
+            first, last = found.get(service_id) or (candidate, candidate)
+            found[service_id] = (min(first, candidate), max(last, candidate))
+
+        def end(order: str) -> str:
+            return (
+                f"(SELECT o.rowid {candidates} AND o.service_key = s.service_key "
+                f"ORDER BY o.departure_secs {order}, o.trip_id {order}, "
+                f"o.stop_sequence {order} LIMIT 1)"
+            )
+
+        index = self._BY_SERVICE["stop_times"]
+        candidates = self._pair_candidates(index)
+        calls_at = " OR ".join(
+            f"EXISTS (SELECT 1 FROM {calls} INDEXED BY {self._BY_SERVICE[calls]} "
+            "WHERE stop_id = ? AND service_key = s.service_key)"
+            for calls in ("stop_times", "template_stop_times")
+        )
+        calling = dict(
+            self._select(
+                "SELECT s.service_id, s.service_key FROM services s "
+                f"WHERE s.service_key IN {_IDS} AND ({calls_at}) AND ({calls_at})",
+                [self._service_keys(services), pair[0], pair[0], pair[1], pair[1]],
+            )
+        )
+        keys = _Ids(tuple(sorted(calling.values())))
+        if keys.values and self._at_least(
+            f"SELECT rowid FROM stop_times INDEXED BY {index} "
+            f"WHERE stop_id = ? AND service_key IN {_IDS}",
+            [pair[0], keys],
+            len(keys.values) * _CALLS_PER_SOUGHT_SERVICE + 1,
+        ):
+            for service_id, *ends in self._select(
+                "SELECT s.service_id, "
+                "f.departure_secs, f.trip_id, f.stop_sequence, "
+                "l.departure_secs, l.trip_id, l.stop_sequence "
+                f"FROM services s JOIN stop_times f ON f.rowid = {end('ASC')} "
+                f"JOIN stop_times l ON l.rowid = {end('DESC')} "
+                f"WHERE s.service_key IN {_IDS}",
+                [*pair, *pair, keys],
+            ):
+                add(service_id, tuple(ends[:3]))
+                add(service_id, tuple(ends[3:]))
+        else:
+            for service_id, *candidate in self._select(
+                "SELECT t.service_id, o.departure_secs, o.trip_id, o.stop_sequence "
+                f"{candidates} AND o.service_key IN {_IDS}",
+                [*pair, keys],
+            ):
+                add(service_id, tuple(candidate))
+        for journey in templates:
+            if journey.service_id not in services:
+                continue
+            for secs, start in _landing_extremes(
+                journey.repetitions, journey.departures, journey.floor
+            ):
+                add(
+                    journey.service_id,
+                    (
+                        secs,
+                        repetition_trip_id(journey.repetitions.trip_id, start),
+                        journey.origin[0],
+                    ),
+                )
+        journeys.without.update(set(calling).difference(found))
+
+    def _read_first_and_last(
+        self,
+        pair: tuple[str, str],
+        day: _BoardDay,
+        templates: Sequence[_TemplateJourney],
+    ) -> tuple[tuple[str, int], tuple[str, int]]:
+        """Return one day's first and last journey identities for the pair.
+
+        Read in time order among the origin's calls of the day's services
+        (by the index of its calls by departure), each end stopping at the
+        first journey found; ``templates`` holds its services' frequency
+        journeys, and maybe others'. Each slice of the services gives its
+        own (see :meth:`_select`); the day's is the extreme of those.
+        """
+        keys = self._service_keys(day.active)
+        candidates: list[_PairCandidate] = []
+        for order in ("ASC", "DESC"):
+            candidates.extend(
+                self._select(
+                    "SELECT o.departure_secs, o.trip_id, o.stop_sequence "
+                    f"{self._pair_candidates(self._BY_STOP['stop_times'])} "
+                    f"AND o.service_key IN {_IDS} "
+                    f"ORDER BY o.departure_secs {order}, o.trip_id {order}, "
+                    f"o.stop_sequence {order} LIMIT 1",
+                    [*pair, keys],
+                )
+            )
+        for journey in templates:
+            if journey.service_id in day.active:
+                candidates.extend(
+                    (
+                        secs,
+                        repetition_trip_id(journey.repetitions.trip_id, start),
+                        journey.origin[0],
+                    )
+                    for secs, start in _landing_extremes(
+                        journey.repetitions, journey.departures, journey.floor
+                    )
+                )
+        _secs, first_trip, first_sequence = min(candidates)
+        _secs, last_trip, last_sequence = max(candidates)
+        return (first_trip, first_sequence), (last_trip, last_sequence)
+
+    def _template_journeys(
+        self,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        active: Iterable[str] | None,
+        trip_ids: Iterable[str] | None = None,
+    ) -> list[_TemplateJourney]:
+        """Return the frequency trips' origin calls toward the destination.
+
+        Under the stored journeys' candidate predicate (see
+        :meth:`_pair_candidates`), applied to the template: a call untimed
+        there is untimed on every repetition. Of the services in
+        ``active`` (read by the cheaper plan, see :meth:`_seeks_by_service`;
+        None: any), and of ``trip_ids`` when given (read by its trips).
+        """
         sql = (
+            "SELECT o.trip_id, t.service_id, t.route_id, t.headsign, "
+            "t.wheelchair_accessible, t.bikes_allowed, t.direction_id, "
+            "t.short_name, t.block_id, "
+            "o.stop_sequence, o.arrival_secs, o.departure_secs, o.pickup_type, "
+            "o.drop_off_type, o.timepoint, o.stop_headsign, "
+            "d.stop_sequence, d.arrival_secs, d.departure_secs, d.pickup_type, "
+            "d.drop_off_type, d.timepoint, d.stop_headsign "
+            "FROM template_stop_times o INDEXED BY {index} "
+            "JOIN template_stop_times d INDEXED BY "
+            f"{self._BY_TRIP['template_stop_times']} ON d.trip_id = o.trip_id "
+            "JOIN trips t ON t.id = o.trip_id "
+            "WHERE o.stop_id = ? AND d.stop_id = ? "
+            f"AND o.stop_sequence < d.stop_sequence {_USABLE_PAIR_SQL}"
+        )
+        params: list[object] = [origin_stop_id, destination_stop_id]
+        keys: _Ids[int] | None = None
+        if active is not None:
+            keys = self._service_keys(active, templates=True)
+            if not keys.values:
+                return []
+            sql += f" AND {{service_key}} IN {_IDS}"
+            params.append(keys)
+        if trip_ids is not None:
+            sql += f" AND o.trip_id IN {_IDS}"
+            params.append(_ids(trip_ids))
+        if keys is not None:
+            by_service = self._seeks_by_service(
+                "template_stop_times", _Ids((origin_stop_id,)), keys, None, params
+            )
+            sql = sql.format(
+                index=(self._BY_SERVICE if by_service else self._BY_STOP)[
+                    "template_stop_times"
+                ],
+                service_key=_keyed("o.service_key", by_service=by_service),
+            )
+        else:
+            sql = sql.format(
+                index=(self._BY_STOP if trip_ids is None else self._BY_TRIP)[
+                    "template_stop_times"
+                ]
+            )
+        groups: dict[tuple[str, int], list[tuple[Any, ...]]] = {}
+        for row in self._select(sql, params):
+            groups.setdefault((row[0], row[9]), []).append(row)
+        trips = self._frequency_trips_of(trip_id for trip_id, _ in groups)
+        journeys: list[_TemplateJourney] = []
+        for (trip_id, _sequence), rows in groups.items():
+            repetitions = trips[trip_id]
+            head = rows[0]
+            destinations = tuple(sorted(row[16:] for row in rows))
+            journeys.append(
+                _TemplateJourney(
+                    repetitions,
+                    head[1],
+                    head[2:9],
+                    head[9:16],
+                    destinations,
+                    _time_pieces(head[11], head[10], repetitions.anchor),
+                    # A call is timed while its later time is (see
+                    # _time_pieces).
+                    min(
+                        repetitions.anchor - max(call[1], call[2])
+                        for call in destinations
+                    ),
+                )
+            )
+        return journeys
+
+    def _journey_sql(self, by: Literal["service", "stop", "trip"]) -> str:
+        """Return the stored journeys' query, by window or by ``trip_ids``.
+
+        By window, the origin calls departing in it of the services given
+        (their keys): sought by ``service``, or scanned by ``stop`` (see
+        :meth:`_seeks_by_service`). By ``trip``: of ``trip_ids``, of any
+        service. One journey per origin call, the destination call first
+        reached. The IS NOT NULL clauses (in the shared candidate
+        predicate) guarantee ScheduledTrip's non-optional datetimes: a
+        stop_time without a departure at the origin (or an arrival at the
+        destination) can never produce a row. The bare d.* columns are
+        well-defined under GROUP BY because the query has exactly one
+        min/max aggregate: SQLite documents that they then come from the
+        row MIN(d.arrival_secs) selected, i.e. the destination call
+        actually ridden to.
+        """
+        if by == "trip":
+            index = self._BY_TRIP["stop_times"]
+            narrowed = f"AND o.trip_id IN {_IDS} "
+        else:
+            by_service = by == "service"
+            index = (self._BY_SERVICE if by_service else self._BY_STOP)["stop_times"]
+            narrowed = (
+                f"AND {_keyed('o.service_key', by_service=by_service)} IN {_IDS} "
+                "AND o.departure_secs >= ? AND o.departure_secs <= ? "
+            )
+        return (
             "SELECT o.trip_id, t.route_id, t.service_id, t.headsign, "
             "o.departure_secs, MIN(d.arrival_secs) AS arrival_secs, "
-            "t.source_trip_id, t.start_secs, "
+            "t.id, NULL AS start_secs, "
             "t.wheelchair_accessible, t.bikes_allowed, t.direction_id, "
             "o.pickup_type, o.drop_off_type, o.timepoint, o.stop_headsign, "
             "d.pickup_type, d.drop_off_type, d.timepoint, d.stop_headsign, "
             "o.stop_sequence, d.stop_sequence, t.short_name, t.block_id "
-            f"{self._PAIR_CANDIDATES_SQL} "
-            f"{window_sql} "
+            f"{self._pair_candidates(index)} {narrowed}"
             # One journey per origin call, which its trip and stop_sequence
             # name (a loop trip leaving the origin twice has two). A trip
             # has one service, so no slice of either id list splits a group.
             "GROUP BY o.trip_id, o.stop_sequence"
         )
-        params: list[object] = [
-            origin_stop_id,
-            destination_stop_id,
-            _ids(active),
-            *window_params,
-        ]
-        rows = self._select(sql, params)
-        if not rows:
-            return []
-        first_key, last_key = self._pair_day_extremes(
-            origin_stop_id, destination_stop_id, active
-        )
-        for (
-            trip_id,
-            route_id,
-            service_id,
-            headsign,
-            dep_secs,
-            arr_secs,
-            source_trip_id,
-            start_secs,
-            wheelchair,
-            bikes,
-            direction_id,
-            o_pickup,
-            o_drop_off,
-            o_timepoint,
-            o_stop_headsign,
-            d_pickup,
-            d_drop_off,
-            d_timepoint,
-            d_stop_headsign,
-            o_sequence,
-            d_sequence,
-            trip_short_name,
-            block_id,
-        ) in rows:
-            try:
-                departure = day_start_utc + timedelta(seconds=dep_secs)
-                arrival = day_start_utc + timedelta(seconds=arr_secs)
-            except OverflowError:
-                continue  # past the end of datetime: no instant to show
-            found.append(
-                ScheduledTrip(
-                    trip_id=trip_id,
-                    route_id=route_id,
-                    service_id=service_id,
-                    headsign=headsign,
-                    origin_stop_id=origin_stop_id,
-                    destination_stop_id=destination_stop_id,
-                    departure=departure,
-                    arrival=arrival,
-                    source_trip_id=source_trip_id,
-                    start_secs=start_secs,
-                    service_date=service_date,
-                    origin_stop_sequence=o_sequence,
-                    destination_stop_sequence=d_sequence,
-                    wheelchair_accessible=_enum_or_none(WheelchairAccess, wheelchair),
-                    bikes_allowed=_enum_or_none(BikesAllowed, bikes),
-                    direction_id=direction_id,
-                    origin_pickup_type=_enum_or_none(PickupDropOffType, o_pickup),
-                    origin_drop_off_type=_enum_or_none(PickupDropOffType, o_drop_off),
-                    origin_timepoint_exact=_timepoint_exact(o_timepoint),
-                    origin_stop_headsign=o_stop_headsign,
-                    destination_pickup_type=_enum_or_none(PickupDropOffType, d_pickup),
-                    destination_drop_off_type=_enum_or_none(
-                        PickupDropOffType, d_drop_off
-                    ),
-                    destination_timepoint_exact=_timepoint_exact(d_timepoint),
-                    destination_stop_headsign=d_stop_headsign,
-                    is_first=(trip_id, o_sequence) == first_key,
-                    is_last=(trip_id, o_sequence) == last_key,
-                    trip_short_name=trip_short_name,
-                    block_id=block_id,
-                )
+
+    def _trips_in(
+        self,
+        days: Sequence[_BoardDay],
+        *,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None,
+    ) -> list[ScheduledTrip]:
+        """Return the pair's journeys on ``days``, each leaving in its window.
+
+        Read once per window, as :meth:`_departures_in` reads a board: the
+        stored journeys by one read per run of days whose windows meet,
+        seeking the origin's calls by service or scanning them by stop,
+        whichever costs less; the templates' by one; each placed on the
+        days whose service runs it and whose window holds its origin
+        departure. First and last of day from :meth:`_first_and_last_of`.
+        Never a repetition ``skip`` leaves out (see
+        :meth:`upcoming_departures`).
+        """
+        placed: list[list[tuple[Any, ...]]] = [[] for _ in days]
+        pair = (origin_stop_id, destination_stop_id)
+        running = _days_running(days)
+        for lo, hi, members in _window_runs(days):
+            keys = self._service_keys(_running_on(days, members))
+            if not keys.values:
+                continue
+            params = [*pair, keys, lo, hi]
+            by_service = self._seeks_by_service(
+                "stop_times", _Ids((origin_stop_id,)), keys, (lo, hi), params
             )
+            rows = self._select(
+                self._journey_sql("service" if by_service else "stop"), params
+            )
+            for row in rows:
+                for n in running(row[2]):
+                    if days[n].lo <= row[4] <= days[n].hi:
+                        placed[n].append(row)
+        skips = _skips_by_day(skip)
+        templates = self._template_journeys(*pair, _running_on(days, range(len(days))))
+        for journey in templates:
+            for n in running(journey.service_id):
+                day = days[n]
+                placed[n].extend(
+                    ride
+                    for secs, frequency in _starts_landing(
+                        journey.repetitions,
+                        journey.departures,
+                        day.lo,
+                        day.hi,
+                        journey.floor,
+                        skip=skips.get(day.service_date, {}).get(
+                            journey.repetitions.trip_id, ()
+                        ),
+                    )
+                    if (ride := journey.ride(secs, frequency)) is not None
+                )
+        return self._scheduled_trips(days, placed, *pair, templates)
+
+    def _trips_on(
+        self,
+        day: _BoardDay,
+        *,
+        origin_stop_id: str,
+        destination_stop_id: str,
+        trip_ids: Sequence[str],
+    ) -> list[ScheduledTrip]:
+        """One service day's origin->destination journeys of ``trip_ids``.
+
+        Read by the trips, of any service; those the day doesn't run left
+        out.
+        """
+        pair = (origin_stop_id, destination_stop_id)
+        rows = [
+            row
+            for row in self._select(self._journey_sql("trip"), [*pair, _ids(trip_ids)])
+            if row[2] in day.active
+        ]
+        named = self._named_repetitions(trip_ids)
+        for journey in self._template_journeys(
+            *pair, None, {r.trip_id for r, _, _ in named.values()}
+        ):
+            if journey.service_id not in day.active:
+                continue
+            rows.extend(
+                ride
+                for r, secs, frequency in named.values()
+                if r.trip_id == journey.repetitions.trip_id
+                and (ride := journey.ride(secs, frequency)) is not None
+            )
+        return self._scheduled_trips([day], [rows], *pair, None)
+
+    def _scheduled_trips(
+        self,
+        days: Sequence[_BoardDay],
+        placed: Sequence[Sequence[tuple[Any, ...]]],
+        origin_stop_id: str,
+        destination_stop_id: str,
+        templates: Sequence[_TemplateJourney] | None,
+    ) -> list[ScheduledTrip]:
+        """Return each day's journey rows as trips, flagged first/last of day.
+
+        ``templates`` as :meth:`_first_and_last_of` takes them.
+        """
+        held = [n for n, rows in enumerate(placed) if rows]
+        if not held:
+            return []
+        ends = dict(
+            zip(
+                held,
+                self._first_and_last_of(
+                    origin_stop_id,
+                    destination_stop_id,
+                    [days[n] for n in held],
+                    templates,
+                ),
+                strict=True,
+            )
+        )
+        found: list[ScheduledTrip] = []
+        for n, (day, rows) in enumerate(zip(days, placed, strict=True)):
+            if not rows:
+                continue
+            first_key, last_key = ends[n]
+            for (
+                trip_id,
+                route_id,
+                service_id,
+                headsign,
+                dep_secs,
+                arr_secs,
+                source_trip_id,
+                start_secs,
+                wheelchair,
+                bikes,
+                direction_id,
+                o_pickup,
+                o_drop_off,
+                o_timepoint,
+                o_stop_headsign,
+                d_pickup,
+                d_drop_off,
+                d_timepoint,
+                d_stop_headsign,
+                o_sequence,
+                d_sequence,
+                trip_short_name,
+                block_id,
+            ) in rows:
+                try:
+                    departure = day.day_start + timedelta(seconds=dep_secs)
+                    arrival = day.day_start + timedelta(seconds=arr_secs)
+                except OverflowError:
+                    continue  # past the end of datetime: no instant to show
+                found.append(
+                    ScheduledTrip(
+                        trip_id=trip_id,
+                        route_id=route_id,
+                        service_id=service_id,
+                        headsign=headsign,
+                        origin_stop_id=origin_stop_id,
+                        destination_stop_id=destination_stop_id,
+                        departure=departure,
+                        arrival=arrival,
+                        source_trip_id=source_trip_id,
+                        start_secs=start_secs,
+                        service_date=day.service_date,
+                        origin_stop_sequence=o_sequence,
+                        destination_stop_sequence=d_sequence,
+                        wheelchair_accessible=_enum_or_none(
+                            WheelchairAccess, wheelchair
+                        ),
+                        bikes_allowed=_enum_or_none(BikesAllowed, bikes),
+                        direction_id=direction_id,
+                        origin_pickup_type=_enum_or_none(PickupDropOffType, o_pickup),
+                        origin_drop_off_type=_enum_or_none(
+                            PickupDropOffType, o_drop_off
+                        ),
+                        origin_timepoint_exact=_timepoint_exact(o_timepoint),
+                        origin_stop_headsign=o_stop_headsign,
+                        destination_pickup_type=_enum_or_none(
+                            PickupDropOffType, d_pickup
+                        ),
+                        destination_drop_off_type=_enum_or_none(
+                            PickupDropOffType, d_drop_off
+                        ),
+                        destination_timepoint_exact=_timepoint_exact(d_timepoint),
+                        destination_stop_headsign=d_stop_headsign,
+                        is_first=(trip_id, o_sequence) == first_key,
+                        is_last=(trip_id, o_sequence) == last_key,
+                        trip_short_name=trip_short_name,
+                        block_id=block_id,
+                    )
+                )
         return found
 
     def instance_trips(
@@ -4725,16 +6985,20 @@ class StaticIndex:
             trip_ids = sorted(by_day[service_date])
             rows.extend(
                 self._trips_on(
-                    service_date,
-                    day_start,
-                    active,
+                    _BoardDay(service_date, day_start, active, 0, 0),
                     origin_stop_id=origin_stop_id,
                     destination_stop_id=destination_stop_id,
-                    window_sql=f"AND o.trip_id IN {_IDS}",
-                    window_params=[_ids(trip_ids)],
+                    trip_ids=trip_ids,
                 )
             )
-        rows.sort(key=lambda trip: (trip.departure, trip.trip_id, trip.arrival))
+        rows.sort(
+            key=lambda trip: (
+                trip.departure,
+                trip.trip_id,
+                trip.arrival,
+                trip.origin_stop_sequence,
+            )
+        )
         return rows
 
     def upcoming_trips(
@@ -4746,6 +7010,7 @@ class StaticIndex:
         limit: int | None = None,
         *,
         grace: timedelta = timedelta(0),
+        skip: Mapping[tuple[str, date], Sequence[tuple[int, int]]] | None = None,
     ) -> list[ScheduledTrip]:
         """Scheduled trips departing the origin that later serve the destination.
 
@@ -4765,36 +7030,293 @@ class StaticIndex:
         whole day rather than the query window (legacy ``gtfs`` sensor
         parity): a row is first/last iff it is that day's first/last
         candidate departure for this pair, under the same candidate
-        predicate as the rows themselves. Each scanned day costs at most
-        two extra LIMIT-1 index lookups, and only when it produced rows.
+        predicate as the rows themselves: from each service's first and
+        last for the pair, read once per pair, or from each day's read in
+        time order (see :meth:`_first_and_last_of`).
         A >24:00:00 departure carries its own service day's flags, and
-        frequency-materialized repetitions count as ordinary trips.
+        frequency repetitions count as ordinary trips -- those ``skip``
+        leaves out too (see :meth:`upcoming_departures`): they are left
+        out of the rows, not of the day.
         """
-        results: list[ScheduledTrip] = []
-        for (
-            service_date,
-            day_start_utc,
-            active,
-            window_lo,
-            window_hi,
-        ) in self._service_day_windows(now_utc, lookahead, grace):
-            results.extend(
-                self._trips_on(
-                    service_date,
-                    day_start_utc,
-                    active,
-                    origin_stop_id=origin_stop_id,
-                    destination_stop_id=destination_stop_id,
-                    window_sql="AND o.departure_secs >= ? AND o.departure_secs <= ?",
-                    window_params=[window_lo, window_hi],
-                )
+        results = self._trips_in(
+            list(self._service_day_windows(now_utc, lookahead, grace)),
+            origin_stop_id=origin_stop_id,
+            destination_stop_id=destination_stop_id,
+            skip=skip,
+        )
+        # Total sort key, matching upcoming_departures's rationale: arrival,
+        # then the origin's stop_sequence, because a degenerate loop trip
+        # can depart the origin twice at the identical instant.
+        results.sort(
+            key=lambda trip: (
+                trip.departure,
+                trip.trip_id,
+                trip.arrival,
+                trip.origin_stop_sequence,
             )
-        # Total sort key, matching upcoming_departures's rationale: arrival
-        # is the third component because a degenerate loop trip can depart
-        # the origin twice at the identical instant.
-        results.sort(key=lambda trip: (trip.departure, trip.trip_id, trip.arrival))
+        )
         return results[:limit]
 
     def close(self) -> None:
         """Close the underlying connection."""
         self._conn.close()
+
+
+class _OnDemandDating:
+    """One :meth:`StaticIndex.on_demand_windows` read: walks merged by window.
+
+    A queue holds each call's next window. A plain call's next is its
+    window on the next day its service can run; a frequency trip's call
+    walks each day's repetitions from the first whose window reaches
+    ``start``. The days whose repetitions reach back to ``start`` are
+    opened together; every later day's first window comes after the day
+    before it's (the same first repetition, a day later), so it is queued
+    only once that one is dated. The work grows with the windows dated
+    and the days reaching ``start``, never with how many repetitions a
+    day holds.
+    """
+
+    def __init__(
+        self,
+        index: StaticIndex,
+        calls: Sequence[DatableCall],
+        start: datetime,
+        end: datetime | None,
+    ) -> None:
+        self._index = index
+        self._calls = calls
+        self._start = start
+        # Like every scan here, never past _LATEST_INSTANT.
+        self._upper = min(end or _LATEST_INSTANT, _LATEST_INSTANT)
+        self._first_dates = index._service_first_dates()
+        self._last_dates = index._service_last_dates()
+        # Only the days some call's service can run on are read, and of
+        # each only the services this query asks about: the calls' own and
+        # the ones their booking rules count days on.
+        self._wanted = {call.service_id for call in calls} | {
+            rule.prior_notice_service_id
+            for call in calls
+            for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
+            if rule is not None and rule.prior_notice_service_id is not None
+        }
+        self._active: dict[date, set[str]] = {}
+        index._load_patterns(call.service_id for call in calls)
+        self._heap: list[_DatingEntry] = []
+        self._repetitions = {
+            n: call.repetitions
+            for n, call in enumerate(calls)
+            if call.repetitions is not None
+        }
+
+    def runs(self, service_id: str, day: date) -> bool:
+        """Whether the service runs on ``day``."""
+        if day not in self._active:
+            self._active[day] = self._index.active_service_ids(day) & self._wanted
+        return service_id in self._active[day]
+
+    def dated(self, limit: int | None) -> list[DatedCall]:
+        """Return the windows in order, cut to ``limit``."""
+        index = self._index
+        self._begin()
+        dated: list[DatedCall] = []
+        while self._heap:
+            window_start, _, _, n, day, window_end, secs, chained = heapq.heappop(
+                self._heap
+            )
+            call = self._calls[n]
+            if self.runs(call.service_id, day):
+                pickup, drop_off = (
+                    None
+                    if rule is None
+                    else booking_window(
+                        rule,
+                        day,
+                        window_start,
+                        window_end,
+                        day_start=index._service_day_start,
+                        runs=self.runs,
+                    )
+                    for rule in (call.pickup_booking_rule, call.drop_off_booking_rule)
+                )
+                dated.append(
+                    DatedCall(n, day, window_start, window_end, pickup, drop_off, secs)
+                )
+                if limit is not None and len(dated) >= limit:
+                    break
+            self._advance(n, day, secs, chained)
+        return dated
+
+    def _begin(self) -> None:
+        """Queue each call's first window reaching ``start``."""
+        index = self._index
+        for n, call in enumerate(self._calls):
+            first = self._first_dates.get(call.service_id)
+            if first is None or call.service_id not in self._last_dates:
+                continue  # its service never runs
+            rows = self._repetitions.get(n)
+            if rows is None:
+                reach = call.end_window_secs
+            else:
+                last_start = rows.latest_by(None)
+                assert last_start is not None  # a stored row holds a start
+                reach = call.end_window_secs - rows.anchor + last_start
+            reaching = index._first_day_reaching(self._start, reach)
+            day = first if reaching is None else max(first, reaching)
+            if rows is None:
+                self._push(n, day)
+            else:
+                self._open(n, day)
+
+    def _advance(self, n: int, day: date, secs: int | None, chained: bool) -> None:
+        """Queue what follows the window just dated (see the class)."""
+        if secs is None:
+            if day < date.max:
+                self._push(n, day + timedelta(days=1))
+            return
+        later = self._repetitions[n].earliest_from(secs + 1)
+        if later is not None:
+            self._queue(n, day, self._index._service_day_start(day), later, False)
+        if chained and day < date.max:
+            self._chain(n, day + timedelta(days=1))
+
+    def _push(self, n: int, day: date) -> None:
+        """Queue a plain call's window on ``day``, or the next datable day.
+
+        Nothing is queued once the window starts after ``end``.
+        """
+        index = self._index
+        call = self._calls[n]
+        last = self._last_dates[call.service_id]
+        candidate = index._next_service_day(call.service_id, day)
+        while candidate is not None and candidate <= last:
+            try:
+                day_start = index._service_day_start(candidate)
+                window_start = day_start + timedelta(seconds=call.start_window_secs)
+                window_end = day_start + timedelta(seconds=call.end_window_secs)
+            except OverflowError:
+                if candidate.year == 1:
+                    # A year-1 day east of UTC starts before datetime does;
+                    # a later one may not.
+                    candidate = index._next_service_day(
+                        call.service_id, candidate + timedelta(days=1)
+                    )
+                    continue
+                return  # past the end of datetime: nothing later dates
+            if window_end < self._start:
+                # Before start: only near the dated range's ends, where
+                # _first_day_reaching can't place the first reaching day.
+                if candidate == date.max:
+                    return
+                candidate = index._next_service_day(
+                    call.service_id, candidate + timedelta(days=1)
+                )
+                continue
+            if window_start <= self._upper:
+                heapq.heappush(
+                    self._heap,
+                    (
+                        window_start,
+                        call.trip_id,
+                        call.stop_sequence,
+                        n,
+                        candidate,
+                        window_end,
+                        None,
+                        False,
+                    ),
+                )
+            return
+
+    def _day_from(self, service_id: str, day: date) -> tuple[date, datetime] | None:
+        """Return the first datable day on or after ``day``, and its start.
+
+        None when none is left to date.
+        """
+        index = self._index
+        last = self._last_dates[service_id]
+        candidate = index._next_service_day(service_id, day)
+        while candidate is not None and candidate <= last:
+            try:
+                return candidate, index._service_day_start(candidate)
+            except OverflowError:
+                if candidate.year != 1:
+                    return None  # past the end of datetime: nothing later dates
+                # A year-1 day east of UTC starts before datetime does; a
+                # later one may not.
+                candidate = index._next_service_day(
+                    service_id, candidate + timedelta(days=1)
+                )
+        return None
+
+    def _least_start(self, n: int) -> int | None:
+        """Return the first start whose window falls within its day."""
+        rows = self._repetitions[n]
+        return rows.earliest_from(rows.anchor - self._calls[n].start_window_secs)
+
+    def _queue(
+        self, n: int, day: date, day_start: datetime, secs: int, chained: bool
+    ) -> None:
+        """Queue a repetition's window, unless it starts after ``end``."""
+        call = self._calls[n]
+        shift = secs - self._repetitions[n].anchor
+        try:
+            window_start = day_start + timedelta(seconds=call.start_window_secs + shift)
+            window_end = day_start + timedelta(seconds=call.end_window_secs + shift)
+        except OverflowError:
+            return
+        if window_start <= self._upper:
+            heapq.heappush(
+                self._heap,
+                (
+                    window_start,
+                    repetition_trip_id(call.trip_id, secs),
+                    call.stop_sequence,
+                    n,
+                    day,
+                    window_end,
+                    secs,
+                    chained,
+                ),
+            )
+
+    def _chain(self, n: int, day: date) -> None:
+        """Queue the first window of the first day on or after ``day`` it runs.
+
+        Only for days whose every datable repetition ends at or after
+        ``start``: their first windows come in day order. The day is the
+        service's next running one (:meth:`_next_service_day` skips its
+        REMOVED dates); the pop checks it again, as it does every window.
+        """
+        first = self._least_start(n)
+        assert first is not None  # only a call that repeats is chained
+        found = self._day_from(self._calls[n].service_id, day)
+        if found is not None:
+            self._queue(n, *found, first, True)
+
+    def _open(self, n: int, day: date) -> None:
+        """Queue each day's first window reaching ``start``, from ``day``.
+
+        The first day whose first reaching repetition is its first datable
+        one starts the chain of every later day (see :meth:`_chain`).
+        """
+        call = self._calls[n]
+        rows = self._repetitions[n]
+        first = self._least_start(n)
+        if first is None:
+            return  # every window falls before its day starts
+        candidate: date | None = day
+        while candidate is not None and (
+            found := self._day_from(call.service_id, candidate)
+        ):
+            candidate, day_start = found
+            # The least start whose window ends at or after ``start``.
+            reach = -((day_start - self._start) // timedelta(seconds=1)) - (
+                call.end_window_secs - rows.anchor
+            )
+            if reach <= first:
+                self._chain(n, candidate)
+                return
+            secs = rows.earliest_from(reach)
+            if secs is not None and self.runs(call.service_id, candidate):
+                self._queue(n, candidate, day_start, secs, False)
+            candidate = candidate + timedelta(days=1) if candidate < date.max else None

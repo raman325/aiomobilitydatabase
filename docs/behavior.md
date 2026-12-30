@@ -71,12 +71,13 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   nothing more can match: past the last day any service that serves its stops,
   routes and headsigns runs — so a filter matching nothing, a seasonal
   route, or a calendar running "forever" all end promptly. Realtime is
-  fetched once, and the runs it can move — the ones a TripUpdate addresses
-  and the ones a detour rebuilds (on the `service_dates` it must name) —
-  are read whole before the scan begins; every other row sorts at its
-  scheduled time, so a board is final as soon as it is full inside the
-  slice read so far, and the answer is exactly that of reading the whole
-  window. Each slice looks back exactly as far as the feed's departures
+  fetched once, and the runs it can move are read whole before they can
+  show: the ones a TripUpdate addresses before the scan begins, the ones
+  a detour rebuilds (on the `service_dates` it must name) in the first
+  slice where one of their calls, as rebuilt or as scheduled, could fall;
+  every other row sorts at its scheduled time, so a board is final as
+  soon as it is full inside the slice read so far, and the answer is
+  exactly that of reading the whole window. Each slice looks back exactly as far as the feed's departures
   reach past their service day (a night service at 47:30, a multi-day trip
   at 60:00), whatever the zone's clocks do, and never before its first
   service day; a departure four or more days past its day is placed on its
@@ -87,7 +88,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   (timezone-less) or unrepresentable `start`/`end`, a window opening where
   service days can't be dated (`start - grace` before 0001-01-03 00:00
   UTC, or `start` at or after 9999-12-01 00:00 UTC), and a negative
-  `grace`.
+  `grace`. No row of any kind -- scheduled, detoured or realtime-only --
+  is shown after 9999-12-01 00:00 UTC (one at that instant is): an `end`
+  past it reads up to it, as an open-ended query does.
   `end` bounds scheduled times (a realtime-only trip's `scheduled_time`,
   or its predicted time where it gives none); a delayed trip predicted
   past it still shows.
@@ -174,12 +177,18 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   vehicle id, else the single position naming its trip_id -- an id the
   schedule does not use -- whatever day it names (two such positions:
   none).
-- **frequencies.txt is materialized at build time**: headway-based trips
-  (common for metro/BRT) expand into concrete repetitions under synthetic
+- **frequencies.txt repeats a trip at query time**: headway-based trips
+  (common for metro/BRT) are stored as their rows, and each query makes
+  the repetitions its window reaches, under synthetic
   `{trip_id}#{start_secs}` ids, so every schedule query — arrivals,
-  origin→destination, routes-serving — sees them as ordinary trips. Each
-  repetition departs its first stop at its start, as `start_time` defines
-  it. Service with `exact_times` 0 (or empty) "does not follow a fixed
+  origin→destination, routes-serving — sees them as ordinary trips. A row
+  of any length builds at once (a cache grows with the feed's rows, not
+  its repetitions), and a query reads the rows reaching its window, never
+  one a repetition (see *A board reads its window*). Each repetition
+  departs its first stop at its start, as `start_time` defines it; where
+  two of a trip's rows share a start, the first listed row holds it. A GTFS-Flex call of such a trip is listed
+  once, carrying its rows (see *On-demand service in a zone*), and dated
+  per repetition. Service with `exact_times` 0 (or empty) "does not follow a fixed
   schedule", so its repetitions report `timepoint_exact=False`, and
   realtime names its runs by a `start_time` that "may be arbitrary": a run
   is the trip moved to that start (and detoured as any run of the trip
@@ -193,10 +202,34 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   or replacement of such a run is one of its slot's repetition: the
   slot's running and replacing runs are shown in its place, and only with
   none is the repetition itself shown cancelled (or, if any run in the
-  slot is deleted, not at all). A run's vehicle is the one naming
-  its own start; a vehicle alone, with no update for its run, adds no
-  run. A start in no slot, or on a day the trip does not run, names no
-  run.
+  slot is deleted, not at all). Every descriptor names such a run the
+  same way -- a TripUpdate's, a detour's `start_times`, a vehicle's, an
+  alert's trip: by the repetition whose headway slot holds its start, so
+  a trip alert naming any start in the slot is that repetition's, and
+  goes with every run shown in its place. A vehicle is on one run at
+  most: one naming a run's own start rides that run, and one naming
+  another start in its slot rides the run shown there only where it is
+  the only one (of two bunched runs it could be on either, and rides
+  neither); two vehicles naming one run ride none of it, and a run whose
+  update names its vehicle keeps that one. A vehicle alone, with no
+  update for its run, adds no run. A start in no slot, or on a day the
+  trip does not run, names no run.
+- **A board reads its window**: at each stop a board (and a journey list,
+  at its origin) reads the calls in its window of the services running
+  on its days, by whichever costs less: seeking each service's, or
+  passing over the stop's other calls in the window. So its rows' work
+  grows with the window and the calls in it, never with the services
+  running times its stops. A journey's `is_first`/`is_last` are the
+  exception, as they look past the window to the whole service day. On a
+  day running a few services (up to 64), each service calling at both
+  stops is sought once for its first and last journey there (or found to
+  have none), and remembered for the pair (up to 8192 services over all
+  pairs, the pair least recently asked about let go first). A service
+  calling at one of the stops at most is looked for again on each board,
+  at a seek or two a stop.
+  On a day running more, the day's first and last are read in time order
+  among the origin's calls of its services, from each end up to the first
+  journey found.
 - **Schedule data means what GTFS says it means**: stop times are in
   agency.txt's `agency_timezone` (a catalog's zone is only a fallback for
   a dataset naming no usable one). A call timed by only its arrival or only
@@ -208,14 +241,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `stop_headsign` where set, else the trip's. A stop under a parent station
   takes the station's `stop_timezone`, and its `wheelchair_boarding` when
   its own is 0 or empty. `stations_in()` groups stops by `parent_station`
-  alone: two stops that only share a name stay apart. A station is named
+  alone: two stops that only share a name stay apart. A blank
+  `parent_station` (spaces only) is an empty one: `Stop.parent_station`
+  is None and the stop is a station of its own. A station is named
   after its parent station, looked up in the whole dataset, wherever that
   station's own coordinates are (inside the zone, outside it, or missing),
   so its name doesn't change as the zone moves; a `parent_station` naming
   no stop, or a stop that isn't a station, leaves the name of the
   station's first platform with a name in the dataset (by name, then
   id), inside the zone or not, else the parent id, as does a parent
-  station with a blank `stop_name` (empty or whitespace only: a blank
+  station with a blank `stop_name` (empty or spaces only: a blank
   name is no name, for a platform too).
 - **Spec-correct realtime matching**: GTFS-RT updates are matched by
   `(trip_id, start_date, start_time)`, so an update addresses exactly one
@@ -333,6 +368,24 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   no accessibility information, black-on-white route colours).
   Out-of-vocabulary values degrade to `None`, so descriptive metadata never
   fails a build. Consumers decide what to keep.
+- **Every dataset file is read as RFC 4180 CSV, one rule for all**: a
+  quoted field keeps the line breaks it holds, CR and CRLF included, as
+  written. Spaces around a field name or value are not part of it (GTFS:
+  extra spaces "should be removed. Many parsers consider the spaces to be
+  part of the value, which may cause errors"), so ` stop_id ` names the
+  `stop_id` column, a padded value is read without its padding, and a cell
+  of spaces alone is an empty one wherever it appears. Spaces are every
+  character at or below U+0020, control characters included, as
+  MobilityData's validator trims; other Unicode whitespace (U+00A0,
+  U+3000, ...) is the value's own, so a name of U+3000 alone is that name
+  and U+00A0 before a coordinate is no number. A header naming a column
+  the library reads more than once, once trimmed (`stop_name` and
+  ` stop_name`), fails the build naming the file and column: neither cell
+  is the column's; a column the library never reads may repeat. Field
+  names are otherwise case-sensitive: a `stop_times.txt` with no `stop_id`,
+  `location_id` or `location_group_id` column names no call's place and
+  fails the build. The feed's zone is the first valid `agency_timezone` in
+  `agency.txt`, whichever row states it.
 - **Numbers are ASCII-strict, and strictness follows the field's role**: a
   GTFS number must be plain ASCII digits, so a Unicode decimal (`٨`), a sign
   prefix, or Python's `1_0` underscore grouping is never quietly reinterpreted
@@ -341,9 +394,12 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fails the build, because a wrong departure time or a wrong call order is
   worse than no feed at all. So does a trip repeating a `stop_sequence`
   (fixed or GTFS-Flex calls alike), which GTFS requires to increase along
-  the trip, and a trip in `trips.txt` named like one of a frequency trip's
-  `{trip_id}#{start_secs}` repetitions. A malformed **descriptive** cell
-  still degrades to `None`.
+  the trip, a trip id the feed uses (in `trips.txt`, or on calls in
+  `stop_times.txt` alone) named like one of a frequency trip's
+  `{trip_id}#{start_secs}` repetitions, and a `calendar.txt` missing any
+  of its seven weekday columns, all of which GTFS requires (an empty
+  weekday cell still means no service that day). A malformed
+  **descriptive** cell still degrades to `None`.
 - **Detours are applied, not annotated**: a GTFS-RT `TripModifications`
   entity REPLACES a span of a trip's calls, so a board that ignored it
   would keep showing departures at stops the vehicle no longer serves, and
@@ -363,13 +419,65 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   rebuilt), with `delay_seconds` only where the detour left the schedule
   alone, and "no ETA would be available at the replacement stops". An
   entity listing `start_times` detours only the runs they name -- a plain
-  trip's start is its first departure -- and none if none parses. A
+  trip's start is its first departure, an `exact_times` 0 repetition's
+  any start in its headway slot, as every descriptor names it (see
+  above) -- and none if none can be read
+  (a blank entry is no entry). A trip "MUST NOT" be assigned to more than
+  one entity on a service date; where a feed assigns one anyway, each run
+  takes the detour of the last entity selecting it, in feed order, as the
+  later of two TripUpdates for a run wins: several entities' modifications
+  are never combined. Board alerts are the exception: their scope counts
+  every entity naming a run (see below). A feed breaking that rule costs
+  about its size where later entities repeat, replace or override whole
+  sets of an earlier one's trips and days, but can, in adversarial
+  shapes, cost more than its size. Likewise, many entities each naming
+  a different subset of the same trips' start times -- on days those
+  trips run or not -- can cost more than its size: what each such set of
+  entities takes from an earlier one is read once per set, not shared
+  between sets. An entity's trips and dates select its runs whatever
+  its modifications, so one none of whose modifications applies (each
+  naming no call of the trip, or dropped as read) still takes them, and
+  leaves them on their schedule. A
   replacement stop without `travel_time_to_stop` is left out rather than
-  given an interpolated time. Rebuilt journeys, like every realtime-only
-  trip's, are neither `is_first` nor `is_last`.
+  given an interpolated time. A modification's selectors name calls of
+  the trip's schedule before any detour: a `stop_sequence` names its call
+  (a `stop_id` sent with it must agree), and a bare `stop_id` names one
+  only where the trip calls there once, so on a loop it names none and
+  the modification is not applied. A call with no scheduled time (an
+  untimed stop between timepoints) is never a row, predicted or not, on
+  a rebuilt run as on any other -- nor is one whose departure the detour
+  moves past an end of datetime. Only a time's final value counts there:
+  every modification moves it first, so one passing an end on the way
+  and coming back is kept, and a replacement stop whose own time has no
+  instant is not shown but still times one inserted after it. A rebuilt
+  run outside a query's window
+  still replaces its schedule there: the calls its detour removed don't
+  come back. However many trips an entity names, on however many
+  `service_dates`, and however often they repeat (one naming a frequency
+  trip without `start_times` detours every repetition on its days), a
+  query rebuilds only the runs that can show a call in the slices of its
+  window it reads -- found from each trip's schedule and how far the
+  entity's modifications can move it, read once, and the entity's dates
+  searched by bisection: of a trip's dates a slice reaches, past a few
+  only those its service runs on are read where they start, found from
+  its calendar by arithmetic and by seeking its exceptions -- or, once a
+  few seeks have passed over dates, by reading its exceptions on the
+  dates searched, each once: those between them while no more than the
+  dates, else each date looked up; each run is then rebuilt on its own
+  day, so a
+  repetition starting before its first stop's dwell ends, whose
+  departure stands in for its arrival, is timed as itself -- and never
+  reads the schedule a repeating trip's detour hides, so its work grows
+  with its window and the rows it shows, as without the detour: an
+  open-ended board at a stop the detour takes out of every run comes back
+  empty at once. Rebuilt journeys, like
+  every realtime-only trip's, are neither `is_first` nor `is_last`.
 - **Schedule only, never the network**: `get_scheduled_departures()` is the
   schedule-only twin of `get_arrivals()` — same `ArrivalsQuery` batch, same
-  window rules, no realtime and no grace. It makes no network request, so a
+  window rules, no realtime and no grace. Every board orders its rows by
+  effective departure, then trip id, stop id and scheduled times, so with
+  no realtime the two return the same rows in the same order, and cut a
+  `limit` alike. It makes no network request, so a
   calendar view or config flow keeps working when a producer's realtime
   endpoint is down. For every departure in a range, pass `end` and
   `limit=None`.
@@ -426,15 +534,17 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `locations.geojson`, each a `FlexLocation` of `FlexPolygon`s in
   `(latitude, longitude)`, holes kept), `transit.location_groups` (stop
   groups with their `stop_ids`), and `transit.booking_rules` (every
-  `booking_rules.txt` column; `BookingType` for `booking_type`). A Feature
-  without an id, or with a geometry that is not a well-formed Polygon or
-  MultiPolygon (a position past ±90/±180 as written counts, as for stops), is
-  skipped whole -- including a polygon that is not valid as
-  GTFS-Flex requires (OGC Simple Features 6.1.11): a ring crossing itself or
-  another, a hole outside its exterior or overlapping another hole, or holes
-  touching the exterior and each other so as to cut the zone in two. A
-  `locations.geojson` that is not a GeoJSON FeatureCollection fails the
-  build.
+  `booking_rules.txt` column; `BookingType` for `booking_type`). A
+  Feature's id and its `stop_name`/`stop_desc` are read as CSV cells are:
+  trimmed, and absent when blank, so a padded id is the zone a
+  `location_id` names. A Feature without an id, or with a geometry that is
+  not a well-formed Polygon or MultiPolygon (a position past ±90/±180 as
+  written counts, as for stops), is skipped whole -- including a polygon
+  that is not valid as GTFS-Flex requires (OGC Simple Features 6.1.11): a
+  ring crossing itself or another, a hole outside its exterior or
+  overlapping another hole, or holes touching the exterior and each other
+  so as to cut the zone in two. A `locations.geojson` that is not a GeoJSON
+  FeatureCollection fails the build.
 - **On-demand service in a zone**: `locations_in(zone)` picks the Flex zones
   a `Circle` overlaps (its centre inside one, or the zone's edge within the
   radius; GeoJSON edges are straight lines in longitude and latitude, scaled
@@ -444,15 +554,26 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   within a window. Each carries its trip, route, `service_id`, its
   `start_pickup_drop_off_window`/`end_pickup_drop_off_window` as
   `timedelta` offsets into the service day (None where unknown, never "no
-  limit"), `exact_times` (True on a plain trip or an `exact_times=1`
-  repetition; False on a headway-based one, whose windows are approximate;
-  None when frequencies.txt's value is unparseable, or for a frequencies.txt
-  trip with no timed call to repeat from, kept as one trip, its windows
-  unknown),
+  limit"), `exact_times` (True on a plain trip; on a frequencies.txt
+  trip's call, what its rows' `exact_times` say -- True for 1, False for
+  headway-based service, whose windows are approximate -- and None where
+  they disagree or one is unparseable, or for a frequencies.txt trip with
+  no timed call to repeat from, kept as one trip, its windows unknown),
   pickup/drop-off types, and
   each id it names beside its record
   (an id whose record the feed lacks keeps the id, with None for the
-  record). `route_ids` follows the filter rule above (an empty one: `[]`).
+  record). A frequencies.txt trip's call is one entry however many times
+  it repeats: its trip's own id, its windows as stated, `frequencies` its
+  rows in file order (each a `Frequency`: `start_time`, `end_time`,
+  `headway_secs`, `exact_times`, as frequencies.txt spells them; a row
+  whose `end_time` is not after its `start_time` makes no start and is
+  left out) and
+  `template_departure` the departure of the trip's first timed call. A
+  repetition starting at S is the call moved by S minus
+  `template_departure`, named `{trip_id}#{S in seconds}`, with the
+  `exact_times` of the first row making S. Every other call has
+  `frequencies=()` and `template_departure=None`.
+  `route_ids` follows the filter rule above (an empty one: `[]`).
   `pickup=True` keeps the calls a rider may be picked up at (any
   `pickup_type` but `NONE`; an unknown one counts as allowing it) and
   `pickup=False` those forbidding a pickup; `drop_off` does the same by
@@ -465,11 +586,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
 - **On-demand windows on dates, with booking**: `await
   get_on_demand_windows(zone, start=..., end=..., limit=...,
   route_ids=..., pickup=..., drop_off=...)` places each of those calls on every GTFS service date its
-  trip runs, as an `OnDemandWindow` (`window_start`/`window_end` instants,
+  trip runs (a frequencies.txt call once per repetition, the window's
+  `service` being that repetition, so its id, windows and `exact_times`
+  are the repetition's), as an `OnDemandWindow` (`window_start`/`window_end` instants,
   measured from noon minus 12 hours like every GTFS time), where the window
   overlaps `[start, end]` -- one under way at `start` counts. Same time
   rules as `get_scheduled_departures()`: open-ended by default, an
-  open-ended query needs a `limit`; sorted by window start; `route_ids`,
+  open-ended query needs a `limit`; sorted by window start, then the
+  run's trip id (a repetition's own) and stop_sequence; the work grows
+  with the windows dated, never with how many times a call repeats;
+  `route_ids`,
   `pickup` and `drop_off` as in `get_on_demand_services()`, applied before
   `limit`. A call whose
   window is unknown, ends before it starts, or ends past year 9999 once
@@ -502,6 +628,43 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   fields pick English (`en-US` counts), else a translation without a
   language, else the first; an unset cause, effect or severity is the
   spec's UNKNOWN default.
+- **A realtime value is read as a static cell is**: trimmed, and absent
+  when blank. The spaces around a GTFS-RT string -- the static reader's:
+  characters at or below U+0020, never other Unicode whitespace -- are
+  no part of it, wherever it is read (alerts, vehicles, TripUpdates,
+  trip modifications, realtime stops): an id (` T1` names the static
+  trip `T1`, as a padded `trips.txt` cell does), a token (a start date
+  or time, a language tag, an image's media type or URL) and free text
+  (a header keeps only its inner spacing) alike. A string of nothing
+  but spaces reads as empty; an id of U+3000 is an id here as in
+  `stops.txt`. A blank id names nothing (a blank
+  `route_id` gives way to the trip's route, a blank `stop_id` in a
+  selector leaves the selector the rest of its fields), a blank
+  `start_time` or `start_date` is none rather than malformed (an alert
+  selector naming a trip with one names its every run, as without one),
+  and a blank translation gives way to the next usable one. A
+  `start_time` hour past what a `timedelta` holds (about 24 billion) is
+  unreadable, as one that doesn't parse.
+- **An unreadable start names no run**: a TripDescriptor whose
+  `start_time` or `start_date` is stated but can't be read (not blank,
+  and not a time or a date: `8:00`, `20261332`) names no run, wherever
+  it is read. Spaces around either are trimmed first -- the same
+  characters that make a value blank, at or below U+0020, as around a
+  static cell -- so ` 20260730` and ` 06:00:00` read as their trimmed
+  values do, as does a trip modification's service date; U+00A0 around
+  one is the value's, which then doesn't read. GTFS-RT: a descriptor that "does not resolve to a single
+  trip instance ... is considered an error and the entity containing the
+  erroneous TripDescriptor may be discarded by consumers". So it never
+  falls back to the run an absent start would name, nor to every run: a
+  TripUpdate (prediction, cancellation, NEW trip or DUPLICATED copy) with
+  one is left out, a DUPLICATED update whose TripProperties start can't
+  be read makes no copy, an alert selector with one names nothing, and a
+  vehicle with one rides no run's row (a scheduled trip's or a NEW
+  trip's), though `get_vehicles()` still returns it, naming the start in
+  its `unreadable_fields`. A trip
+  modification's `start_times` entry that can't be read adds no run (a
+  list with no readable entry detours none); a blank entry is no entry,
+  so a list of only blanks restricts nothing.
 - **Boards and journeys can carry their alerts**: `with_alerts=True` on
   `get_arrivals()` and `get_upcoming_trips()` (shaped like `with_vehicles`)
   fills each row's `alerts` with the alerts that apply to it. The library
@@ -518,8 +681,16 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   each call at its stops (of the given routes, when there are any): every
   scheduled call, and, when the handle has TripUpdates, every call of a
   trip realtime adds or rebuilds -- NEW, ADDED and REPLACEMENT trips,
-  DUPLICATED copies, and runs a TripModifications detour rebuilds -- read
-  as `get_arrivals` reads them. Each is a route -- its `route_type`, its
+  DUPLICATED copies, and trips a TripModifications detour rebuilds (as on
+  any of its days: where the detour has a trip call, as the schedule's
+  calls are where its trips call, whichever days they run; a detour where
+  its entity would rebuild a run it names, on a day the trip runs, even
+  one a later entity takes -- so where a feed assigns one run to several
+  entities, against the spec's "MUST NOT", the scope holds where any of
+  their detours sends it, a superset of the board's calls, never missing
+  one; and only where those runs call, so not where a run so near an end
+  of datetime that a time moves past it would) -- read as `get_arrivals`
+  reads them. Each is a route -- its `route_type`, its
   agency (the route's `agency_id`, else the feed's sole agency) and the
   call's `direction_id` -- at the stop and at the stop's parent station (a
   stop only realtime defines takes its parent from realtime, as rows do).
@@ -629,7 +800,9 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   catalog record on every refresh anyway, and with the flag one without a
   hosted dataset raises `StaticDataUnavailableError`, as opening it would.
   A direct-URL handle has no listing: the flag changes nothing. Without
-  it (the default) a refresh only revalidates the dataset. A corrupt or unreadable cache is treated as a cache miss
+  it (the default) a refresh only revalidates the dataset, and a catalog
+  record now naming no dataset, or one without a hosted copy, is no
+  change (False): the handle keeps the index it has. A corrupt or unreadable cache is treated as a cache miss
   and rebuilt rather than raising: as a cached index is opened, SQLite checks
   every page (`PRAGMA quick_check`) and its schema is compared with the
   library's, so one damaged page anywhere is a miss. That check reads pages,
@@ -669,8 +842,10 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   checkpoint (between files, and every few thousand rows), removes its
   scratch file and closes anything a worker thread hands back; no
   `on_progress` call arrives after the call has ended. `close()` during a
-  refresh stops it: it returns False and publishes nothing, as does a
-  refresh of a closed handle; a body read waiting on the source is aborted
+  refresh stops it: one that comes before the new index is published
+  leaves it unpublished and the refresh returns False, as does a refresh
+  of a closed handle (one that comes after returns True: the handle did
+  change); a body read waiting on the source is aborted
   at once, and no library error arriving after the close is raised. A
   request still waiting for its response ends with the answer or the
   request timeout first. A `purge_cache()` from any client in the process
@@ -762,18 +937,21 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   or not you gave one (empty for a direct-URL handle, which sends
   `headers`). `takes_api_key(feed)` answers the same for one catalog or
   export realtime feed, without a handle (and without the `feeds` extra):
-  False, too, when the feed names a key parameter or header a handle
-  refuses to send a key under. `await transit.refresh_realtime()` fetches
+  False, too, whenever a handle refuses the request before the key goes
+  out: a key parameter or header it won't send a key under, a
+  `producer_url` no request can be made to (see `feed_url_problem`), or a
+  key in `Authorization` beside credentials in the `producer_url`. `await transit.refresh_realtime()` fetches
   every layer now, through the handle's cache (a fresh source costs no
   request, a feed serving several layers is fetched once), following
   `skip_failed_realtime` as queries do (with it, a rejection of
   credentials you sent still raises), and returns `realtime_errors`. A `close()` stops
   it: no request goes out once the handle is closed, a request already
   out isn't aborted but its result is neither recorded nor raised, and
-  `realtime_source_errors` stays as it stood at the close; the layer the
-  close interrupted takes its `realtime_errors` entry from its sources'
-  records (the last that failed, or `None`), so the two always agree, and
-  `realtime_errors` is returned.
+  `realtime_source_errors` stays as it stood at the close; a layer the
+  close interrupted after recording a source takes its `realtime_errors`
+  entry from its sources' records (the last that failed, or `None`), so
+  the two always agree, while one that recorded nothing (a refresh of a
+  closed handle, say) keeps its entry; `realtime_errors` is returned.
   `transit.realtime_source_errors` maps each fetched source's id (for
   direct URLs, the URL) to its last error or `None`, so a failing layer
   can be traced to its source.
@@ -824,22 +1002,27 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   size: near its answer it measures the stops around the point, where a
   whole-globe `stations_near` measures every stop; far from every stop (or
   with `limit=None`) it reads them all. A negative `limit` is a
-  `ValueError`; `limit=0` gives `[]`, as does a coordinate that isn't
-  finite (see below). A latitude past a pole is a `ValueError`: the one
-  input where the answer departs from the whole-globe `stations_near`,
-  which measures from it as from its mirror point (latitude 100 as 80, on
-  the opposite meridian).
+  `ValueError`; `limit=0` gives `[]`, as does a point with no place (a
+  coordinate that isn't finite, a latitude past a pole; see below).
 - **Distances and zones**: `great_circle_m` and `in_circle` are exported
   for your own distances. One rule holds wherever the library tests a
-  zone: a `Circle` whose values describe no circle (a centre that isn't
-  finite, a radius that is NaN or negative) holds nothing -- no point
-  (`in_circle`), no stop (`stops_in`, `stations_in`, `stations_near`), no
-  GTFS-Flex zone or call (`locations_in`, `get_on_demand_services`,
-  `get_on_demand_windows`), no GBFS station or vehicle, and no box -- and
-  a point with a coordinate that isn't finite is in no zone, however
-  large; `great_circle_m` gives NaN for it. A GTFS-RT vehicle or GBFS
-  station or vehicle with such a coordinate has no position (both
-  coordinates `None`) but keeps its other readings: a GTFS-RT vehicle's
+  zone: a point with a coordinate that isn't finite, or a latitude past a
+  pole (outside [-90, 90], which WGS 84 and GTFS require), is no place. A
+  `Circle` whose values describe no circle (a centre that is no place, a
+  radius that is NaN or negative) holds nothing -- no point
+  (`in_circle`), no stop (`stops_in`, `stations_in`, `stations_near`,
+  `stations_nearest`), no GTFS-Flex zone or call (`locations_in`,
+  `get_on_demand_services`, `get_on_demand_windows`), no GBFS station or
+  vehicle, no feed and no box -- and a point that is no place is in no
+  zone, however large; `great_circle_m` gives NaN for it. A stop stating
+  only one of `stop_lat`/`stop_lon` has no position (both `None`), as one
+  stating neither. A GTFS-RT
+  vehicle or GBFS station or vehicle with such coordinates has no
+  position (both coordinates `None`, each one it states named in
+  `unreadable_fields`) but keeps its other readings (a GBFS
+  vehicle at a station is then placed at its station for a zone, as one
+  without coordinates is -- its `station_id` says where it is -- while
+  the record keeps `None` and the list): a GTFS-RT vehicle's
   `bearing`, `speed` and `odometer` are each `None` only when unset or
   not finite themselves.
   `Circle.bounding_boxes()` gives the boxes (one, or two split at the
@@ -847,14 +1030,19 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `dataset_latitudes`/`dataset_longitudes` filters. A longitude past 180,
   however far, names the meridian it is equivalent to, exactly, wherever a
   zone or a point is measured: these, the stop grid, GTFS-Flex zones and
-  feeds' boxes. To find every feed whose box meets a zone, use
+  feeds' boxes. At a pole the longitude makes no difference to a
+  distance: a pole is one place at every longitude. A feed's box reaching
+  past a pole is read only as far as the pole, and one wholly past it is
+  no box. To find every feed whose box meets a zone, use
   `get_gtfs_feeds_in(zone)` or `get_gbfs_feeds_in(zone)` on the catalog
   client or the public catalog (see [Catalog client](catalog.md)): the API
-  client's `get_gtfs_feeds_in` queries each box with both
-  `bounding_filter_method` values (upstream, `partially_enclosed` leaves
-  out a feed whose box lies inside the query box, and
-  `completely_enclosed` one crossing its edge) and merges the results; the
-  GBFS method and the public catalog test every box locally. All of them
+  client's `get_gtfs_feeds_in` queries each box with `partially_enclosed`
+  (upstream, it leaves out a feed whose box lies inside the query box) and
+  with `completely_enclosed` for the box's latitudes around the globe and
+  for its longitudes pole to pole (which a box of zero width or height,
+  passing neither filter for the box itself on some GEOS versions, needs)
+  and merges the results; the GBFS method and the public catalog test
+  every box locally. All of them
   then test each feed's box against the circle itself.
 - **Timestamps are tz-aware UTC** throughout the feeds layer.
 

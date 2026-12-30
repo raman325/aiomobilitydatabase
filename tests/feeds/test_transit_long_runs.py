@@ -174,27 +174,29 @@ def _detour_message(trip_id: str, days: int) -> gtfs_realtime_pb2.FeedMessage:
     return message
 
 
-def test_a_detour_is_rebuilt_once_and_only_where_it_can_show() -> None:
+def test_a_detour_is_rebuilt_once_a_day_and_only_where_it_can_show() -> None:
     """Cost, not just correctness: a week of service dates rebuilds the run
-    once (then shifts it to each day), and a detour on a trip that serves
-    none of the queried stops isn't rebuilt at all.
+    once a day it names -- each from its own day, no more: where a run can
+    call is read from its schedule and how the detour moves it, no run
+    rebuilt -- and a detour on a trip that serves none of the queried stops
+    isn't rebuilt at all.
     """
     feed = _feed(
         "T,08:00:00,08:00:00,A,1\nT,08:10:00,08:10:00,B,2\n"
         "U,09:00:00,09:00:00,X,1\nU,09:10:00,09:10:00,X,2\n",
         trips="R,DAILY,T\nR,DAILY,U\n",
     )
-    rebuilds: list[str] = []
-    original = transit_module._modified_calls
+    rebuilds: list[tuple[str, date]] = []
+    original = transit_module._rebuilt_run
 
     def counting(instance, *args, **kwargs):  # type: ignore[no-untyped-def]
-        rebuilds.append(instance.trip_id)
+        rebuilds.append((instance.trip_id, instance.service_date))
         return original(instance, *args, **kwargs)
 
     start = datetime(2026, 6, 10, tzinfo=UTC)
 
     async def body(handle: TransitFeedHandle) -> None:
-        transit_module._modified_calls = counting  # type: ignore[assignment]
+        transit_module._rebuilt_run = counting  # type: ignore[assignment]
         try:
             [board] = await handle.get_arrivals(
                 [ArrivalsQuery(["B"], limit=None)],
@@ -202,12 +204,12 @@ def test_a_detour_is_rebuilt_once_and_only_where_it_can_show() -> None:
                 end=start + timedelta(days=7),
             )
         finally:
-            transit_module._modified_calls = original
+            transit_module._rebuilt_run = original
         # Seven days of T, each shifted +10 minutes by the detour.
         assert _times(board) == [
             datetime(2026, 6, 10 + offset, 8, 20, tzinfo=UTC) for offset in range(7)
         ]
-        assert rebuilds == ["T"]
+        assert rebuilds == [("T", date(2026, 6, 10 + offset)) for offset in range(7)]
 
     message = _detour_message("T", days=7)
     _run(_index_from_zip_bytes(feed), body, message)
@@ -216,17 +218,53 @@ def test_a_detour_is_rebuilt_once_and_only_where_it_can_show() -> None:
     other = _detour_message("U", days=7)
 
     async def unrelated(handle: TransitFeedHandle) -> None:
-        transit_module._modified_calls = counting  # type: ignore[assignment]
+        transit_module._rebuilt_run = counting  # type: ignore[assignment]
         try:
             [board] = await handle.get_arrivals(
                 [ArrivalsQuery(["B"], limit=1)], start=start
             )
         finally:
-            transit_module._modified_calls = original
+            transit_module._rebuilt_run = original
         assert _times(board) == [datetime(2026, 6, 10, 8, 10, tzinfo=UTC)]
         assert rebuilds == []  # U never serves B
 
     _run(_index_from_zip_bytes(feed), unrelated, other)
+
+
+def test_a_detour_applies_to_a_run_reaching_eight_thousand_years_on() -> None:
+    """A trip whose calls are 71 million hours (8,100 years) after its day
+    starts runs only on days early enough to place them: from year 1, not
+    from the ordinary day its detour is learned on. Its detour applies
+    there all the same -- the run's stop A removed, B ten minutes late.
+    """
+    hours = 71_000_000
+    feed = _feed(
+        f"T,{hours}:00:00,{hours}:00:00,A,1\nT,{hours}:10:00,{hours}:10:00,B,2\n",
+        calendar="DAILY,1,1,1,1,1,1,1,00010101,00010131",
+    )
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "mod"
+    entity.trip_modifications.selected_trips.add().trip_ids.append("T")
+    entity.trip_modifications.service_dates.append("00010110")
+    modification = entity.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 1
+    modification.end_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 600
+    day_start = datetime(1, 1, 10, tzinfo=UTC) + timedelta(hours=hours)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [a, b] = await handle.get_arrivals(
+            [ArrivalsQuery(["A"], limit=None), ArrivalsQuery(["B"], limit=None)],
+            start=day_start,
+            end=day_start + timedelta(minutes=30),
+        )
+        assert a == []
+        assert [(row.trip_id, row.realtime) for row in b] == [("T", True)]
+        assert _times(b) == [day_start + timedelta(minutes=20)]
+
+    _run(_index_from_zip_bytes(feed), body, message)
 
 
 def test_a_loop_trip_keeps_both_calls_at_a_stop_on_every_path() -> None:
@@ -1223,24 +1261,27 @@ def _forever_feed() -> bytes:
 
 
 def test_a_delay_past_the_end_of_datetime_is_no_prediction() -> None:
-    """A two-day delay on the 9999-12-31 run lands in year 10000: that end
-    has no predicted instant, and the rest of the board is untouched.
+    """A 33-day delay on the 9999-11-30 run lands in year 10000: that end
+    has no predicted instant, and the rest of the board is untouched. (The
+    last row any board shows is at 9999-12-01 00:00.)
     """
     message = gtfs_realtime_pb2.FeedMessage()
     message.header.gtfs_realtime_version = "2.0"
     update = message.entity.add()
     update.id = "tu"
     update.trip_update.trip.trip_id = "T"
-    update.trip_update.trip.start_date = "99991231"
-    update.trip_update.delay = 2 * 86_400
-    start = datetime(9999, 11, 30, tzinfo=UTC)
-    last = datetime(9999, 12, 31, 1, tzinfo=UTC)
+    update.trip_update.trip.start_date = "99991130"
+    update.trip_update.delay = 33 * 86_400
+    start = datetime(9999, 11, 29, tzinfo=UTC)
+    last = datetime(9999, 11, 30, 1, tzinfo=UTC)
 
     async def body(handle: TransitFeedHandle) -> None:
         [board] = await handle.get_arrivals(
-            [ArrivalsQuery(["B"], limit=None)], start=start, end=last
+            [ArrivalsQuery(["B"], limit=None)],
+            start=start,
+            end=datetime(9999, 12, 31, 1, tzinfo=UTC),
         )
-        assert _times(board)[0] == datetime(9999, 11, 30, 1, tzinfo=UTC)
+        assert _times(board) == [datetime(9999, 11, 29, 1, tzinfo=UTC), last]
         [row] = [row for row in board if row.scheduled_departure == last]
         assert row.predicted_departure is None
 
@@ -1278,6 +1319,40 @@ def test_detour_times_past_the_end_of_datetime_are_untimed() -> None:
         assert times[0] == datetime(9999, 11, 30, 1, tzinfo=UTC)
         assert all(row.stop_id == "B" for row in board)
         assert datetime(9999, 12, 31, 1, tzinfo=UTC) not in times
+
+    _run(_index_from_zip_bytes(_forever_feed()), body, message)
+
+
+def test_a_detour_placing_nothing_on_its_day_leaves_the_run_scheduled() -> None:
+    """A stop X inserted before B, 33 days after A, is placed on the
+    ordinary day the detour is learned on, but on the 9999-11-30 run it
+    lands in year 10000 and is not: that run, rebuilt as the window reaches
+    it, is unchanged, so it stays on its schedule -- no realtime row.
+    """
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "mod"
+    entity.trip_modifications.selected_trips.add().trip_ids.append("T")
+    entity.trip_modifications.service_dates.append("99991130")
+    modification = entity.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 2
+    replacement = modification.replacement_stops.add()
+    replacement.stop_id = "X"
+    replacement.travel_time_to_stop = 33 * 86_400
+    start = datetime(9999, 11, 30, tzinfo=UTC)
+
+    async def body(handle: TransitFeedHandle) -> None:
+        [board] = await handle.get_arrivals(
+            [ArrivalsQuery(["A", "B", "X"], limit=None)],
+            start=start,
+            end=start + timedelta(hours=2),
+        )
+        assert [(row.stop_id, row.realtime) for row in board] == [
+            ("A", False),
+            ("B", False),
+        ]
+        assert _times(board) == [start, start + timedelta(hours=1)]
 
     _run(_index_from_zip_bytes(_forever_feed()), body, message)
 
@@ -1640,7 +1715,7 @@ def test_a_repetition_past_what_can_be_stored_fails_the_build_in_words(
         },
     )
     if start + span <= _STORABLE:  # the one repetition's last call
-        _index_from_zip_bytes(feed)
+        _index_from_zip_bytes(feed).close()
     else:
         with pytest.raises(FeedParseError, match="frequency trip 'T'"):
             _index_from_zip_bytes(feed)

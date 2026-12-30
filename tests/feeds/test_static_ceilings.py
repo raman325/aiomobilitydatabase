@@ -1,6 +1,7 @@
 """Per-query scan ceilings, canonical calendar dates, and current runs."""
 
 import zipfile
+from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -47,12 +48,29 @@ def _index(
     return StaticIndex.build(path, ":memory:", "ds", None)
 
 
+IndexOf = Callable[..., StaticIndex]
+
+
+@pytest.fixture
+def index_of(tmp_path: Path) -> Iterator[IndexOf]:
+    """Build indexes as :func:`_index` does, each closed at teardown."""
+    built: list[StaticIndex] = []
+
+    def build(**files: str) -> StaticIndex:
+        index = _index(tmp_path, **files)
+        built.append(index)
+        return index
+
+    yield build
+    for index in built:
+        index.close()
+
+
 _TWO_STOPS = "T1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n"
 
 
-def test_departure_ceiling_follows_the_serving_services_only(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_departure_ceiling_follows_the_serving_services_only(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n"
         "SUMMER,1,1,1,1,1,1,1,20260601,20260831\n",
         trips="R1,ALL,T1,Downtown\nR1,SUMMER,T2,Beach\n",
@@ -75,11 +93,10 @@ def test_departure_ceiling_follows_the_serving_services_only(tmp_path: Path) -> 
 
 
 def test_an_empty_route_or_headsign_list_matches_no_departure(
-    tmp_path: Path,
+    index_of: IndexOf,
 ) -> None:
     """None is no filter; an empty list matches nothing, in every read."""
-    index = _index(
-        tmp_path,
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n",
         stop_times=_TWO_STOPS,
     )
@@ -97,9 +114,8 @@ def test_an_empty_route_or_headsign_list_matches_no_departure(
     assert index.instance_departures(run, ["S1"], headsigns=[]) == []
 
 
-def test_ceilings_ignore_services_that_can_never_run(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_ceilings_ignore_services_that_can_never_run(index_of: IndexOf) -> None:
+    index = index_of(
         # No weekday set, and start after end: neither can ever be active.
         calendar="ALL,0,0,0,0,0,0,0,20260101,20991231\n"
         "BACKWARDS,1,1,1,1,1,1,1,20270101,20260101\n",
@@ -111,9 +127,8 @@ def test_ceilings_ignore_services_that_can_never_run(tmp_path: Path) -> None:
     assert index.departures_ceiling(["S1"]) == datetime(2026, 3, 15, 8, tzinfo=UTC)
 
 
-def test_a_calendar_running_forever_does_not_overflow(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_a_calendar_running_forever_does_not_overflow(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,99991231\n",
         # 25:00 on the last day would land past the end of datetime.
         stop_times="T1,25:00:00,25:00:00,S1,1\n",
@@ -123,9 +138,8 @@ def test_a_calendar_running_forever_does_not_overflow(tmp_path: Path) -> None:
     assert ceiling.year == 9999
 
 
-def test_unparseable_calendar_dates_are_never_active(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_unparseable_calendar_dates_are_never_active(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,2026-12-31\n",
         stop_times=_TWO_STOPS,
         calendar_dates="ALL,2026-07-04,1\n",
@@ -135,9 +149,8 @@ def test_unparseable_calendar_dates_are_never_active(tmp_path: Path) -> None:
     assert index.departures_ceiling(["S1"]) is None
 
 
-def test_realtime_index_helpers_accept_empty_input(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_realtime_index_helpers_accept_empty_input(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n",
         stop_times=_TWO_STOPS,
     )
@@ -161,12 +174,11 @@ def test_realtime_index_helpers_accept_empty_input(tmp_path: Path) -> None:
     assert [call.stop_id for call in run.calls] == ["S1", "S2"]
 
 
-def test_a_garbage_feed_time_has_no_current_run(tmp_path: Path) -> None:
+def test_a_garbage_feed_time_has_no_current_run(index_of: IndexOf) -> None:
     """A representable but absurd feed timestamp (year 9999) east of UTC
     would overflow local-date arithmetic; it simply means no current run.
     """
-    index = _index(
-        tmp_path,
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,99991231\n",
         stop_times=_TWO_STOPS,
         timezone="Australia/Sydney",
@@ -175,9 +187,8 @@ def test_a_garbage_feed_time_has_no_current_run(tmp_path: Path) -> None:
     assert index.current_service_dates(["T1"], at) == {}
 
 
-def test_current_service_dates_edges(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_current_service_dates_edges(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n",
         # T2 has no timed stop at all: it can have no current run.
         stop_times=_TWO_STOPS + "T2,,,S1,1\n",
@@ -348,9 +359,8 @@ async def test_a_board_opening_long_before_the_feed_starts_reads_its_days_only(
             handle.close()
 
 
-def test_detour_index_helpers_accept_empty_input(tmp_path: Path) -> None:
-    index = _index(
-        tmp_path,
+def test_detour_index_helpers_accept_empty_input(index_of: IndexOf) -> None:
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,20260101,20261231\n",
         stop_times=_TWO_STOPS,
     )
@@ -360,13 +370,30 @@ def test_detour_index_helpers_accept_empty_input(tmp_path: Path) -> None:
     assert index.run_days([]) == []
 
 
-def test_a_trip_longer_than_a_day_names_no_dateless_run(tmp_path: Path) -> None:
+def test_a_day_whose_start_has_no_instant_has_no_runs(index_of: IndexOf) -> None:
+    """At UTC+14 (Etc/GMT-14: the POSIX sign is inverted), 0001-01-01's
+    noon minus 12 hours falls before the first instant there is: that day
+    has no run, the next one has.
+    """
+    index = index_of(
+        calendar="ALL,1,1,1,1,1,1,1,00010101,00010102\n",
+        stop_times=_TWO_STOPS,
+        timezone="Etc/GMT-14",
+    )
+    assert [
+        (trip, day) for trip, day, _start in index.run_days([("T1", date(1, 1, 1))])
+    ] == []
+    assert [
+        (trip, day) for trip, day, _start in index.run_days([("T1", date(1, 1, 2))])
+    ] == [("T1", date(1, 1, 2))]
+
+
+def test_a_trip_longer_than_a_day_names_no_dateless_run(index_of: IndexOf) -> None:
     """GTFS-RT requires start_date for a trip lasting more than 24 hours:
     without one, a date-less update names none of its runs -- even a
     garbage-length one whose last call falls past the end of datetime.
     """
-    index = _index(
-        tmp_path,
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,99990101,99990101\n",
         stop_times="T1,08:00:00,08:00:00,S1,1\nT1,300000:00:00,300000:00:00,S2,2\n",
     )
@@ -374,15 +401,93 @@ def test_a_trip_longer_than_a_day_names_no_dateless_run(tmp_path: Path) -> None:
     assert index.current_service_dates(["T1"], at) == {}
 
 
-def test_a_run_whose_day_cannot_be_dated_is_no_current_run(tmp_path: Path) -> None:
+def test_a_run_whose_day_cannot_be_dated_is_no_current_run(index_of: IndexOf) -> None:
     """Tokyo, service only on 0001-01-01: that day's start lies before
     datetime itself, so its run can't be placed -- no current run, no error.
     """
-    index = _index(
-        tmp_path,
+    index = index_of(
         calendar="ALL,1,1,1,1,1,1,1,00010101,00010101\n",
         stop_times=_TWO_STOPS,
         timezone="Asia/Tokyo",
     )
     at = datetime(1, 1, 5, tzinfo=UTC)
     assert index.current_service_dates(["T1"], at) == {}
+
+
+@pytest.mark.parametrize(
+    ("calendar", "calendar_dates", "expected"),
+    [
+        pytest.param(
+            "",
+            "ALL,00100101,1\nALL,90000101,1\n",
+            date(10, 1, 1),
+            id="added-dates-millennia-apart",
+        ),
+        pytest.param(
+            "ALL,1,0,0,0,0,0,0,00100101,00101231\n",
+            "ALL,90000101,1\n",
+            date(10, 12, 27),  # the last Monday of year 10
+            id="a-calendar-that-ended-millennia-ago",
+        ),
+        pytest.param(
+            "ALL,1,1,1,1,1,1,1,00100101,20260729\n",
+            "".join(f"ALL,202607{day:02},2\n" for day in range(1, 30)),
+            date(2026, 6, 30),  # every July day up to today is REMOVED
+            id="removed-dates-skipped-one-by-one",
+        ),
+    ],
+)
+def test_a_gap_in_service_is_jumped_not_walked(
+    index_of: IndexOf, calendar: str, calendar_dates: str, expected: date
+) -> None:
+    """A service whose runs lie millennia apart: the current run is found by
+    jumping between the days the service runs -- a handful of reads, plus
+    one step per REMOVED date the feed lists -- never by reading every day
+    of the gap (2.9 million days took 16 seconds).
+    """
+    index = index_of(
+        calendar=calendar,
+        calendar_dates=calendar_dates,
+        stop_times=_TWO_STOPS,
+    )
+    reads = 0
+    query = index._query
+
+    def counted(*args: object) -> object:
+        nonlocal reads
+        reads += 1
+        return query(*args)  # type: ignore[arg-type]
+
+    with patch.object(index, "_query", counted):
+        found = index.current_service_dates(
+            ["T1"], datetime(2026, 7, 30, 12, tzinfo=UTC)
+        )
+    assert found == {"T1": expected}
+    assert reads < 10
+
+
+@pytest.mark.parametrize("backward", [False, True])
+def test_the_next_service_day_stops_at_the_ends_of_the_calendar(
+    index_of: IndexOf, backward: bool
+) -> None:
+    """Either way, the day search ends at date.min and date.max -- a
+    REMOVED edge date, or a weekday the calendar doesn't run, leaves no day
+    before or after it -- and a service with no calendar has no day."""
+    index = index_of(
+        calendar="TUE,0,1,0,0,0,0,0,00010101,00010107\n"
+        "LO,1,1,1,1,1,1,1,00010101,00010131\n"
+        "HI,1,1,1,1,1,1,1,99991201,99991231\n",
+        calendar_dates="LO,00010101,2\nHI,99991231,2\n",
+        stop_times=_TWO_STOPS,
+    )
+    edge = date.min if backward else date.max
+    assert index._next_service_day("NONE", date(2026, 7, 30), backward=backward) is None
+    assert (
+        index._next_service_day("LO" if backward else "HI", edge, backward=backward)
+        is None
+    )
+    # 0001-01-01 is a Monday: the Tuesday-only calendar runs after it, never
+    # before.
+    assert index._next_service_day("TUE", date.min, backward=backward) == (
+        None if backward else date(1, 1, 2)
+    )

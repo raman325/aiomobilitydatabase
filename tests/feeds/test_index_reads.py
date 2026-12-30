@@ -77,7 +77,7 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
     index = fixture_index
     many = ["T1", *_ghosts("ghost")]
     assert index.routes_for_trips(many) == {"T1": "R1"}
-    assert index.concrete_trip_ids(many) == {"T1": ["T1"]}
+    assert index.frequency_templates(many) == {}
     assert index.trip_summaries(many) == index.trip_summaries(["T1"])
     assert index.plain_trip_starts(many) == {"T1": 8 * 3600 + 30}
     assert index.run_days(_runs(many)) == index.run_days(_runs(["T1"])) != []
@@ -92,19 +92,236 @@ def test_trip_lists_of_any_length(fixture_index: StaticIndex) -> None:
     assert index.slot_runs([(trip_id, _DAY, 0) for trip_id in many]) == {}
 
 
-def test_concrete_trips_come_in_id_order() -> None:
-    """A template's repetitions are listed by id, as before slicing --
-    not by start, the order the trips index would read them in."""
+# Services and their days, against the ends of datetime too: weekdays of
+# June 2026 less a removal, plus an addition; a date both added and removed
+# (removal wins); additions alone; the first and last days there are; a
+# calendar row with no dates, and additions on the first and last days.
+_SERVICES = ("W", "X", "N", "E", "L", "U", "A")
+_SERVICE_DAYS = _feed(
+    trips="route_id,service_id,trip_id,trip_headsign\n"
+    + "".join(f"R,{service},{service}T,X\n" for service in _SERVICES),
+    stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+    + "".join(
+        f"{service}T,08:00:00,08:00:00,S0,1\n{service}T,08:10:00,08:10:00,S1,2\n"
+        for service in _SERVICES
+    ),
+    calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,"
+    "sunday,start_date,end_date\nW,1,1,1,1,1,0,0,20260601,20260630\n"
+    "N,0,0,0,0,0,0,0,20260601,20260630\nE,1,1,1,1,1,1,1,00010101,00010105\n"
+    "L,1,1,1,1,1,1,1,99991227,99991231\nU,1,1,1,1,1,1,1,,\n",
+    calendar_dates="service_id,date,exception_type\nW,20260603,2\nW,20260606,1\n"
+    "W,20260610,1\nW,20260610,2\nX,20260615,1\nX,20260620,1\nN,20260620,1\n"
+    "U,20260612,1\nA,00010101,1\nA,00010103,1\nA,99991229,1\nA,99991231,1\n",
+)
+_SERVICE_PROBES = [
+    *(date(1, 1, 1) + timedelta(days=n) for n in range(6)),
+    *(date(2026, 5, 30) + timedelta(days=n) for n in range(35)),
+    *(date(9999, 12, 26) + timedelta(days=n) for n in range(6)),
+]
+
+
+@pytest.fixture(scope="module", params=["Pacific/Kiritimati", "Etc/GMT+12"])
+def service_days(request: pytest.FixtureRequest) -> Iterator[StaticIndex]:
+    """The index of _SERVICE_DAYS, its agency in each zone in turn."""
+    files = dict(_SERVICE_DAYS)
+    files["agency.txt"] = (
+        "agency_id,agency_name,agency_url,agency_timezone\n"
+        f"A,T,https://e.com,{request.param}\n"
+    )
+    index = _build_index_from_files(files)
+    yield index
+    index.close()
+
+
+def test_a_service_s_every_day_is_read_alone_and_from_each_on(
+    service_days: StaticIndex,
+) -> None:
+    """Each service on each day alone, and from each of every day in
+    order on -- read past the first slices -- runs where a run of its
+    trip exists (:meth:`StaticIndex.run_days`)."""
+    index = service_days
+    every = index.run_day_index(_SERVICE_PROBES)
+    for service in (*_SERVICES, "none"):
+        running = [
+            n
+            for n, day in enumerate(_SERVICE_PROBES)
+            if index.run_days([(f"{service}T", day)])
+        ]
+        for n, day in enumerate(_SERVICE_PROBES):
+            found = index.run_day_index([day]).first(service)
+            assert found == (0 if n in running else None), (service, day)
+            assert every.first(service, n) == next(
+                (m for m in running if m >= n), None
+            ), (service, day)
+            for stop in (n, n + 1, n + 7, len(_SERVICE_PROBES)):
+                assert every.first(service, n, stop) == next(
+                    (m for m in running if n <= m < stop), None
+                ), (service, day, stop)
+        assert every.first(service, len(_SERVICE_PROBES)) is None
+
+
+def test_a_run_day_index_takes_days_only_ascending(service_days: StaticIndex) -> None:
+    """Its search bisects them: days out of order, or twice, are refused."""
+    first, second = _SERVICE_PROBES[:2]
+    for days in ([second, first], [first, first]):
+        with pytest.raises(ValueError, match="ascend"):
+            service_days.run_day_index(days)
+
+
+def test_a_service_s_exceptions_between_the_days_are_passed_over_whole() -> None:
+    """January's 1st, 3rd, 5th, 7th, 9th and 31st, and services with an
+    exception on each even day between, none on those days, and one on
+    the 31st: ADDED, where nothing else runs the service, and REMOVED,
+    where its calendar would. Their exceptions are sought until those
+    passed over cost as much as reading them, then read on the days --
+    more of them between the first day and the last than days, so each
+    day looked up, the 31st's too: never the first few rows between
+    alone."""
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    between = "".join(
+        f"{service},{day:%Y%m%d},{kind}\n"
+        for service, kind in (("A", 1), ("R", 2))
+        for day in january[1:-1:2]
+    )
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\nR,R,RT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            + "".join(
+                f"{trip},08:00:00,08:00:00,S0,1\n{trip},08:10:00,08:10:00,S1,2\n"
+                for trip in ("AT", "RT")
+            ),
+            calendar="service_id,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday,start_date,end_date\n"
+            "R,1,1,1,1,1,1,1,20260131,20260131\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + between
+            + "A,20260131,1\nR,20260131,2\n",
+        )
+    )
+    try:
+        days = index.run_day_index([*january[:10:2], january[-1]])
+        assert days.first("A") == 5
+        assert days.first("R") is None
+        assert set(days.exceptions) == {"A", "R"}  # read, both
+    finally:
+        index.close()
+
+
+def test_a_service_s_exceptions_are_read_only_on_the_days_searched_each_once() -> None:
+    """January's odd days, and a service with no calendar, ADDED on each
+    even day between and on the 13th and the 25th. Its first search
+    passes over days enough that the rest read its exceptions -- on the
+    days each searches, never others, and none twice: the reads of
+    overlapping and touching searches join.
+    """
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "AT,08:00:00,08:00:00,S0,1\nAT,08:10:00,08:10:00,S1,2\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(f"A,{day:%Y%m%d},1\n" for day in january[1::2])
+            + "A,20260113,1\nA,20260125,1\n",
+        )
+    )
+    try:
+        days = index.run_day_index(january[::2])  # the 13th 6th, the 25th 12th
+        assert days.first("A", 0, 4) is None  # sought: passing over four
+        assert "A" not in days.exceptions
+        assert days.first("A", 8, 10) is None
+        read = days.exceptions["A"]
+        assert (read.starts, read.stops) == ([8], [10])
+        assert days.first("A", 0, 4) is None
+        assert (read.starts, read.stops) == ([0, 8], [4, 10])
+        assert days.first("A", 3, 9) == 6  # the days between alone read
+        assert (read.starts, read.stops) == ([0], [10])
+        assert days.first("A", 10) == 12  # touching: joined
+        assert (read.starts, read.stops) == ([0], [16])
+        assert read.added == [6, 12]
+    finally:
+        index.close()
+
+
+def test_a_service_s_exceptions_once_more_than_the_days_are_looked_up_by_day() -> None:
+    """Every third January day from the 1st, and a service with no
+    calendar ADDED on each day between: its rows between the first days
+    read outnumber those days, so each later read looks its days up at
+    once, without reading the rows between them first."""
+    january = [date(2026, 1, 1) + timedelta(days=n) for n in range(31)]
+    index = _build_index_from_files(
+        _feed(
+            trips="route_id,service_id,trip_id,trip_headsign\nR,A,AT,X\n",
+            stop_times="trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "AT,08:00:00,08:00:00,S0,1\nAT,08:10:00,08:10:00,S1,2\n",
+            calendar_dates="service_id,date,exception_type\n"
+            + "".join(f"A,{day:%Y%m%d},1\n" for n, day in enumerate(january) if n % 3),
+        )
+    )
+    statements: list[str] = []
+    try:
+        days = index.run_day_index(january[::3])
+        assert days.first("A", 0, 4) is None  # sought: passing over four
+        index._conn.set_trace_callback(statements.append)
+        assert days.first("A", 4, 8) is None
+        assert days.exceptions["A"].dense
+        assert sum("BETWEEN" in sql for sql in statements) == 1
+        assert days.first("A", 8) is None
+        assert sum("BETWEEN" in sql for sql in statements) == 1
+        assert sum(" IN (" in sql for sql in statements) == 2
+    finally:
+        index._conn.set_trace_callback(None)
+        index.close()
+
+
+@given(data=st.data())
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+def test_a_service_s_first_day_is_the_first_it_runs_on(
+    service_days: StaticIndex, data: st.DataObject
+) -> None:
+    """Of any days, ascending, the first a service runs on is the first a
+    run of its trip exists on (:meth:`StaticIndex.run_days`): its
+    calendar's weekdays in range, additions, removals winning, and no
+    day whose start can't be dated -- past an end of datetime, in one
+    zone or the other. From any of them on, and up to any, the same of
+    those between."""
+    index = service_days
+    service = data.draw(st.sampled_from([*_SERVICES, "none"]))
+    days = sorted(data.draw(st.sets(st.sampled_from(_SERVICE_PROBES), max_size=40)))
+    start = data.draw(st.integers(0, len(days)))
+    stop = data.draw(st.one_of(st.none(), st.integers(start, len(days) + 1)))
+    expected = next(
+        (
+            n
+            for n in range(start, len(days) if stop is None else min(stop, len(days)))
+            if index.run_days([(f"{service}T", days[n])])
+        ),
+        None,
+    )
+    assert index.run_day_index(days).first(service, start, stop) == expected
+    event(f"found: {expected is not None}")
+    event(f"from the first: {start == 0}")
+
+
+def test_a_frequency_template_is_read_among_many_ids() -> None:
+    """A template named among more ids than one statement binds comes
+    back once, its starts and times whole -- and no ghost with it."""
     files = _feed()
     files["frequencies.txt"] = (
         "trip_id,start_time,end_time,headway_secs\nT,01:00:00,07:00:00,18000\n"
     )
     index = _build_index_from_files(files)
     try:
-        concrete = index.concrete_trip_ids(["T", *_ghosts("ghost")])
+        templates = index.frequency_templates(["T", *_ghosts("ghost")])
     finally:
         index.close()
-    assert concrete == {"T": ["T", "T#21600", "T#3600"]}
+    assert list(templates) == ["T"]
+    assert [start for start, _row in templates["T"].repetitions.starts()] == [
+        3600,
+        21600,
+    ]
+    assert templates["T"].times == tuple(sorted(templates["T"].times))
 
 
 def test_the_first_and_last_journey_are_the_days_across_slices() -> None:
@@ -192,9 +409,14 @@ def _every_read(index: StaticIndex, day: date, now: datetime) -> list[Any]:
     runs = [(trip_id, day) for trip_id in trips]
     pair = (stops * 2)[:2]
     lookahead = timedelta(days=2)
+    services = [
+        row[0] for row in index._conn.execute("SELECT DISTINCT service_id FROM trips")
+    ]
+    days = [day + timedelta(days=n) for n in range(-30, 30, 7)]
     return [
+        [index.run_day_index(days).first(service) for service in services],
         index.routes_for_trips(trips),
-        index.concrete_trip_ids(trips),
+        index.frequency_templates(trips),
         index.trip_summaries(trips),
         index.plain_trip_starts(trips),
         index.trips_serving(trips, stops),

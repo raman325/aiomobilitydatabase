@@ -40,6 +40,9 @@ _ROWS = (
     "TS,Twin Station,,,,1\n"
     "T2,Twin,10.0,10.0,TS,0\n"
     "T1,Twin,10.0,10.001,TS,0\n"
+    # Unrelated platforms whose parent_station is whitespace only: no parent.
+    "B1,Blank one,0.0,0.003,  ,0\n"
+    "B2,Blank two,10.0,10.002,  ,0\n"
 )
 AROUND_ORIGIN = Circle(0.0, 0.0, 5000.0)
 
@@ -78,6 +81,21 @@ async def test_every_station_with_all_its_boarding_stops(
     assert stations["ST1"].stop_ids == ("S3",)
     assert "WE" not in stations
     assert all(stop_id not in stations for stop_id in ("W1", "W2", "G1", "G2"))
+
+
+async def test_a_blank_parent_station_is_no_parent(
+    handle: TransitFeedHandle,
+) -> None:
+    """A whitespace-only parent_station cell is an empty one: each such
+    platform is a station of its own, not merged with the others under
+    the id "  "."""
+    stops = {stop.id: stop for stop in handle.stops}
+    assert stops["B1"].parent_station is None
+    assert stops["B2"].parent_station is None
+    stations = handle.stations_by_id
+    assert stations["B1"] == StationGroup("B1", "Blank one", ("B1",))
+    assert stations["B2"] == StationGroup("B2", "Blank two", ("B2",))
+    assert "  " not in stations
 
 
 async def test_is_group_stations_over_every_stop_in_its_order(

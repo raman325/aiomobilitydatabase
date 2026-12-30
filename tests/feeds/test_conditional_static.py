@@ -1746,45 +1746,96 @@ async def test_a_close_while_the_scratch_directory_is_made_sends_no_get(
     assert len(_gets(mock_api)) == 1
 
 
-class _ClosingSnapshot:
-    """A snapshot whose read during the publish closes the handle first.
+class _WitnessedLock:
+    """A handle's publish lock that tells when another thread waits for it."""
 
-    The close then reads the handle's index before the swap assigns the new
-    one, as an off-loop ``close()`` racing the swap can.
+    def __init__(self, lock: Any) -> None:
+        self._lock = lock
+        self._loop_thread = threading.get_ident()
+        self.waiting = threading.Event()
+
+    def __enter__(self) -> None:
+        if threading.get_ident() != self._loop_thread:
+            self.waiting.set()
+        self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+class _ClosingSnapshot:
+    """A snapshot whose read during the publish closes the handle off the loop.
+
+    ``close()`` runs on a thread of its own, as Home Assistant may call
+    it, in the middle of the swap's publish: the read goes on once the
+    close waits for the publish lock the swap holds (``lock.waiting``).
     """
 
-    def __init__(self, real: Any, handle: TransitFeedHandle) -> None:
+    def __init__(self, real: Any, handle: TransitFeedHandle, lock: _WitnessedLock):
         self._real = real
         self._handle = handle
+        self._lock = lock
+        self.closer: threading.Thread | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
     @property
     def stops(self) -> Any:
-        self._handle.close()
+        if self.closer is None:
+            self.closer = threading.Thread(target=self._handle.close, daemon=True)
+            self.closer.start()
+            assert self._lock.waiting.wait(5)
         return self._real.stops
 
 
-async def test_a_close_racing_the_publish_closes_the_new_index(
-    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("first", ["close", "publish"])
+async def test_an_off_loop_close_is_seen_by_the_publish_or_waits_for_it(
+    mock_api: MockApi, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
+    """A close() from another thread lands before the swap's publish or
+    inside it. Before, the publish sees it: nothing is published (False)
+    and the new index is released. Inside, the close waits for the publish
+    to end, and releases the index published (True). Either way the
+    refresh's answer is what it did, and no index is left open."""
     _serve_zip(mock_api)
     async with MobilityFeedsClient() as client:
         handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
+        old_index = handle._index
+        lock = _WitnessedLock(handle._publish_lock)
+        monkeypatch.setattr(handle, "_publish_lock", lock)
         swap = TransitFeedHandle._swap_index
-        published: list[StaticIndex] = []
+        raced: list[tuple[StaticIndex, _ClosingSnapshot]] = []
 
         async def racing(self: TransitFeedHandle, loaded: Any, *args: Any) -> bool:
-            published.append(loaded.index)
-            raced = dataclasses.replace(
-                loaded, snapshot=_ClosingSnapshot(loaded.snapshot, self)
+            snapshot = _ClosingSnapshot(loaded.snapshot, self, lock)
+            raced.append((loaded.index, snapshot))
+            if first == "close":
+                await asyncio.to_thread(self.close)
+            return await swap(
+                self, dataclasses.replace(loaded, snapshot=snapshot), *args
             )
-            return await swap(self, raced, *args)
 
         monkeypatch.setattr(TransitFeedHandle, "_swap_index", racing)
         _serve_zip(mock_api, body=_zip_with_extra_stop())
-        assert await handle.refresh_static() is False
-    (new_index,) = published
-    with pytest.raises(sqlite3.ProgrammingError):
-        new_index._conn.execute("SELECT 1")
+        published = await handle.refresh_static()
+    [(new_index, snapshot)] = raced
+    if first == "close":
+        assert published is False
+        assert snapshot.closer is None  # nothing published: nothing read
+    else:
+        assert published is True
+        assert snapshot.closer is not None
+        await asyncio.to_thread(snapshot.closer.join, 5)
+    assert published is (handle._index is new_index)
+    # A close the read lock defers runs on a thread of its own (no loop
+    # where close() was called): wait for it, then probe in turn on the
+    # read lock -- a connection used while another thread closes it can
+    # crash the interpreter.
+    for closing in threading.enumerate():
+        if closing.name == "aiomobilitydatabase-index-close":
+            await asyncio.to_thread(closing.join, 5)
+    with handle._read_lock:
+        for index in (old_index, new_index):
+            with pytest.raises(sqlite3.ProgrammingError):
+                index._conn.execute("SELECT 1")
