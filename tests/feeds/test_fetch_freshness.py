@@ -23,6 +23,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
+from tests.feeds.handles import closing_handles
 from tests.mock_server import MockApi
 
 PB = "application/octet-stream"
@@ -460,6 +461,7 @@ async def test_a_cookie_set_since_changes_the_request_vary_cookie_names(
         MobilityFeedsClient(
             "test-refresh-token", session, base_url=mock_api.url()
         ) as client,
+        closing_handles(client),
     ):
         handle = await client.get_transit_feed("mdb-100")
         assert await _t1_delay(handle) == 60
@@ -507,6 +509,7 @@ async def test_a_cookie_set_while_a_call_waited_changes_its_request(
         MobilityFeedsClient(
             "test-refresh-token", session, base_url=mock_api.url()
         ) as client,
+        closing_handles(client),
     ):
         handle = await client.get_transit_feed("mdb-100")
         first = asyncio.ensure_future(_t1_delay(handle))
@@ -656,6 +659,7 @@ async def test_vary_cookie_matches_the_cookie_aiohttp_sends(
         MobilityFeedsClient(
             "test-refresh-token", session, base_url=mock_api.url()
         ) as client,
+        closing_handles(client),
     ):
         handle = await client.get_transit_feed("mdb-100")
         for _ in range(len(sent) + 2):
@@ -755,6 +759,7 @@ async def test_a_redirect_varying_by_cookie_matches_the_original_request(
         MobilityFeedsClient(
             "test-refresh-token", session, base_url=mock_api.url()
         ) as client,
+        closing_handles(client),
     ):
         handle = await client.get_transit_feed("mdb-100", api_key=api_key)
         assert await _t1_delay(handle) == 60

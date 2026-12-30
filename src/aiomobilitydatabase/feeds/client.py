@@ -126,9 +126,11 @@ class MobilityFeedsClient:
         if self._catalog is not None:
             await self._catalog.close()
             self._catalog = None
+        # The catalog itself stays, its export released: the one catalog this
+        # client hands out, so one kept past close() and used again is
+        # released by the next close() too.
         if self._public_catalog is not None:
             await self._public_catalog._drop_export()  # deliberate friend access
-        self._public_catalog = None
         if (
             self._owns_session
             and self._session is not None
@@ -151,6 +153,12 @@ class MobilityFeedsClient:
         constructed without a refresh token: only catalog operations need
         one, so the failure is raised here (at first catalog use) rather
         than at construction, keeping tokenless direct-URL usage valid.
+
+        It never owns a session: each request takes this client's, so one
+        kept past :meth:`close` goes on as a feed handle does, on the
+        session :meth:`close` leaves (a new owned one when it closed its
+        own, which the next :meth:`close` closes). Its own ``close()``
+        closes nothing. After :meth:`close` this property makes a new one.
         """
         if self._refresh_token is None:
             raise MobilityDatabaseError(
@@ -158,18 +166,22 @@ class MobilityFeedsClient:
             )
         if self._catalog is None:
             if self._base_url is not None:
-                self._catalog = MobilityDatabaseClient(
+                catalog = MobilityDatabaseClient(
                     self._refresh_token,
                     self._get_session(),
                     base_url=self._base_url,
                     request_timeout=self._timeout,
                 )
             else:
-                self._catalog = MobilityDatabaseClient(
+                catalog = MobilityDatabaseClient(
                     self._refresh_token,
                     self._get_session(),
                     request_timeout=self._timeout,
                 )
+            # Each request asks this client for its session, as a feed
+            # handle does: one kept past close() reopens an owned session.
+            catalog._session_source = self._get_session  # deliberate friend access
+            self._catalog = catalog
         return self._catalog
 
     @property
@@ -181,9 +193,11 @@ class MobilityFeedsClient:
         Raises ``ValueError`` when no ``public_catalog_url`` was given and
         ``base_url`` isn't production's, or for an injected
         session the feeds layer can't send through (as
-        :meth:`get_gbfs_feed_from_url` does). A catalog kept past
-        :meth:`close` goes on as a feed handle does, on the session
-        :meth:`close` leaves (a new owned one when it closed its own).
+        :meth:`get_gbfs_feed_from_url` does). One catalog per client:
+        :meth:`close` releases its export, and it goes on past
+        :meth:`close` as a feed handle does, on the session :meth:`close`
+        leaves (a new owned one when it closed its own); each later
+        :meth:`close` releases it again.
         """
         if self._public_catalog is None:
             url = self._public_catalog_url

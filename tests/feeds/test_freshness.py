@@ -33,6 +33,7 @@ from aiomobilitydatabase.feeds._freshness import (
     freshness_of,
     header_fields,
 )
+from aiomobilitydatabase.feeds._redirects import get_withholding
 
 T0 = datetime(2026, 7, 30, 12, 0, tzinfo=UTC)
 
@@ -2509,13 +2510,14 @@ async def test_request_fields_merge_as_aiohttp_sends() -> None:
         fields = freshness_module.request_fields(
             session, url, {"x-api-key": "first", "X-API-KEY": "last"}
         )
-        # A multidict repeating one spelling sends every value.
+        # A multidict repeating a name sends it once, its first value
+        # (get_withholding sends dict(headers)).
         repeated = freshness_module.request_fields(
             session, url, CIMultiDict([("X-Tag", "a"), ("X-Tag", "b")])
         )
     assert fields["x-api-key"] == ("last",)
     assert fields["cookie"] == ("a=2", "z=1")
-    assert repeated["x-tag"] == ("a", "b")
+    assert repeated["x-tag"] == ("a",)
 
 
 _PLAIN = ("a=1", "z=1")
@@ -2532,10 +2534,11 @@ _PLAIN = ("a=1", "z=1")
         ([("Cookie", "a=0; a=1")], {"z": "1"}, _PLAIN),
         # ...and both when nothing rewrites the header.
         ([("Cookie", "a=0; a=1")], {}, ("a=0", "a=1")),
-        # aiohttp rewrites only the first of repeated explicit headers...
+        # A name repeated in a multidict goes once, its first value
+        # (dict(headers), as get_withholding sends them)...
         ([("Cookie", "a=1"), ("Cookie", "b=2")], {"z": "1"}, _PLAIN),
-        # ...and a later spelling replaces an earlier one.
-        ([("Cookie", "b=2"), ("cookie", "a=1")], {"z": "1"}, _PLAIN),
+        # ...which every spelling of it reads.
+        ([("Cookie", "b=2"), ("cookie", "a=1")], {"z": "1"}, ("b=2", "z=1")),
         ([("Cookie", "")], {"a": "1", "z": "1"}, _PLAIN),
         ([("Cookie", "a=1;")], {"z": "1"}, _PLAIN),
         # A gap before a pair: aiohttp 3.10 stops reading there, later
@@ -2576,7 +2579,9 @@ async def test_predicted_cookies_are_the_ones_aiohttp_sends(
             session.cookie_jar.update_cookies(jar, URL(url))
             headers = CIMultiDict(explicit)
             fields = freshness_module.request_fields(session, url, headers)
-            async with session.get(url, headers=headers):
+            async with get_withholding(
+                session, url, params={}, headers=headers, total=None, secret=None
+            ):
                 pass
     if expected is None:
         assert fields is None

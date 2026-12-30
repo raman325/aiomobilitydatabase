@@ -27,6 +27,54 @@ async def test_catalog_property_reaches_api(
     assert metadata.version == "1.0.0"
 
 
+async def test_a_catalog_kept_past_close_goes_on_as_a_handle_does(
+    mock_api: MockApi,
+) -> None:
+    """The feeds layer's handle convention: a catalog client kept past
+    close() asks the feeds client for its session at each request, which
+    opens a new owned one, and the next close() closes that."""
+    metadata = {"version": "1.0.0", "commit_hash": "abc"}
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    for _ in range(2):
+        mock_api.get("/v1/metadata", payload=metadata)
+    client = MobilityFeedsClient("test-refresh-token", base_url=mock_api.url())
+    kept = client.catalog
+    await kept.get_metadata()
+    first = client._get_session()  # deliberate friend access
+    await client.close()
+    assert first.closed
+    assert (await kept.get_metadata()).version == "1.0.0"
+    reopened = client._session  # deliberate friend access
+    assert reopened is not None and reopened is not first
+    assert not reopened.closed
+    await client.close()
+    assert reopened.closed
+    assert client._session is None
+    await kept.close()  # the feeds client's session: never the catalog's to close
+    assert client._get_session() is not reopened
+    await client.close()
+
+
+async def test_a_kept_catalog_uses_the_injected_session_and_never_closes_it(
+    mock_api: MockApi,
+) -> None:
+    mock_api.post("/v1/tokens", payload=TOKEN_RESPONSE)
+    for _ in range(2):
+        mock_api.get("/v1/metadata", payload={"version": "1.0.0", "commit_hash": "x"})
+    async with aiohttp.ClientSession() as session:
+        client = MobilityFeedsClient(
+            "test-refresh-token", session, base_url=mock_api.url()
+        )
+        kept = client.catalog
+        await kept.get_metadata()
+        await client.close()
+        await kept.get_metadata()
+        assert client._get_session() is session  # deliberate friend access
+        await kept.close()
+        await client.close()
+        assert not session.closed
+
+
 async def test_catalog_defaults_to_prod_base_url_when_unset() -> None:
     # No base_url passed: the inner catalog client must fall back to the
     # production API rather than requiring every caller to pass it through.
@@ -340,7 +388,7 @@ async def test_public_catalog_needs_no_token_and_is_built_on_the_client() -> Non
     assert public._client is client  # deliberate friend access: its session, timeout
     await client.close()
     assert client._session is None  # owned session closed
-    assert client.public_catalog is not public  # a new one after close()
+    assert client.public_catalog is public  # the same one after close()
     await client.close()
 
 

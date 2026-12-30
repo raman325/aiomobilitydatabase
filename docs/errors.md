@@ -86,8 +86,9 @@ bearer tokens travel over TLS, RFC 6750) or holds credentials, a query or a
 fragment; or an injected session with an `auth`, an `Authorization`, `Cookie`
 or `Proxy-Authorization` default header, or a cookie set without a domain
 (`ClientSession(cookies=...)`) -- any of which would ride on every request,
-to every origin -- a `base_url`, or a default header outside the allowlist
-(token names, visible-ASCII values).
+to every origin -- `trust_env=True` (aiohttp would send a `.netrc` login as
+the credentials of every request), a `base_url`, or a default header
+outside the allowlist (token names, visible-ASCII values).
 
 Exception messages are written by the library alone: never a response body,
 a URL's credentials or query, or another library's error text (any of which
@@ -112,7 +113,11 @@ An injected session may carry no credential -- no `auth`, no
 `Authorization`, `Cookie` or `Proxy-Authorization` default, no cookie set
 without a domain (`ClientSession(cookies=...)`) -- since it would
 ride on every request, to every origin (pass credentials per request instead,
-in `headers=`).
+in `headers=`). Nor may it set `trust_env=True`: aiohttp would then send a
+`.netrc` entry's login as the `Authorization` of every request to its host,
+added where the request carries none and in place of one it carries
+(aiohttp has no per-request way to turn that off). Proxies taken from the
+environment go with it.
 
 Exception messages are written by the library alone: never a URL, a response
 body, or another library's error text, any of which can carry a credential.

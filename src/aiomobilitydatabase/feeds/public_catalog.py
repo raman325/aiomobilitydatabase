@@ -126,8 +126,10 @@ class PublicCatalog:
       endpoints, so a page could hold fewer feeds. Here a page holds
       ``limit`` feeds.
     - ``provider`` and ``producer_url`` match as the API's ``ILIKE`` (see
-      :func:`_ilike`), comparing case by Python's ``str.lower`` where
-      Postgres uses its locale's ``lower()``; a value with ``%`` ending in
+      :func:`_ilike`), lowering each character alone (:func:`_lower`), as
+      Postgres's ``lower()`` does under a libc locale (under ICU, which
+      lowers a word-final Σ to ς and İ to i and a dot, those two may
+      differ); a value with ``%`` ending in
       a lone backslash (``e%\``) matches a literal backslash here, where the
       API answers an error. As the API, the GTFS Realtime list strips them
       (empty: no filter), the GTFS and GBFS lists take them as given (``""``
@@ -689,8 +691,8 @@ class PublicCatalog:
         As :meth:`MobilityDatabaseClient.get_gtfs_feeds_in`, from the
         export's rows (the same test on the same boxes, so the same answer
         for the same data, except where the class's differences apply:
-        unpublished GBFS systems; boxes of zero width or height): exact,
-        nearest first, then by id; a feed with no
+        unpublished GBFS systems): exact, nearest first, then by id; a
+        feed with no
         bounding box is in no zone, and a zone that holds no point gives
         ``[]`` without reading the export.
         """
@@ -1128,8 +1130,8 @@ def _ilike(value: str) -> re.Pattern[str]:
     and takes one with ``%`` as given, anchored. Postgres then reads ``%``
     as any run of characters, ``_`` as any one, and a backslash as escaping
     the next character; a trailing lone backslash, an error there, is a
-    literal backslash here. The pattern matches a whole lower-cased string
-    (``fullmatch``).
+    literal backslash here. The pattern matches a whole string lower-cased
+    by :func:`_lower` (``fullmatch``), as the value is.
 
     Not ``%`` as ``.*``: backtracking through those takes time growing as
     the value's length to the power of their count (seconds to minutes for
@@ -1143,7 +1145,7 @@ def _ilike(value: str) -> re.Pattern[str]:
     if "%" not in value:
         value = f"%{value}%"
     segments: list[list[str]] = [[]]
-    characters = iter(value.lower())
+    characters = iter(_lower(value))
     for character in characters:
         if character == "\\":
             segments[-1].append(re.escape(next(characters, "\\")))
@@ -1168,7 +1170,27 @@ def _like(pattern: re.Pattern[str] | None, value: str | None) -> bool:
     """
     if pattern is None:
         return True
-    return value is not None and pattern.fullmatch(value.lower()) is not None
+    return value is not None and pattern.fullmatch(_lower(value)) is not None
+
+
+# The two characters whose str.lower isn't their simple (one-character,
+# context-free) lowercase mapping: Σ ending a word lowers to ς (Unicode's
+# Final_Sigma rule, the only context str.lower reads), and İ to i and a
+# combining dot (U+0307), its full mapping.
+_SIMPLE_LOWER = str.maketrans(
+    {"\N{GREEK CAPITAL LETTER SIGMA}": "\N{GREEK SMALL LETTER SIGMA}", "İ": "i"}
+)
+
+
+def _lower(text: str) -> str:
+    """Return ``text`` with each character lowered alone, by its simple mapping.
+
+    As Postgres's ``lower()`` under a libc locale (``towlower`` on each
+    character), which the API's ``ILIKE`` applies to both the value and
+    the pattern. Not case folding: ``ß`` stays one character (``_``
+    matches it) and is no ``ss``, as there.
+    """
+    return text.translate(_SIMPLE_LOWER).lower()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

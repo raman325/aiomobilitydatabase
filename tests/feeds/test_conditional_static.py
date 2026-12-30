@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -17,6 +18,10 @@ from typing import Any
 import aiohttp
 import aiohttp.http
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from aiomobilitydatabase.feeds import (
     MobilityFeedsClient,
@@ -33,6 +38,7 @@ from aiomobilitydatabase.feeds._freshness import (
     revalidates,
     validators_to_keep,
 )
+from aiomobilitydatabase.feeds._redirects import get_withholding
 from aiomobilitydatabase.feeds._static_validators import (
     DatasetValidators,
     load_validators,
@@ -1083,6 +1089,81 @@ async def test_what_a_request_is_predicted_to_carry() -> None:
         assert predicted_fields(session, url, {}) is None
 
 
+@pytest.mark.parametrize(
+    ("defaults", "userinfo", "headers"),
+    [
+        pytest.param({}, "", {"X-Region": "eu"}, id="plain"),
+        # aiohttp sets Host, never adds it: one is sent, the last.
+        pytest.param(
+            CIMultiDict([("Host", "a.example"), ("Host", "b.example")]),
+            "",
+            {},
+            id="repeated-host",
+        ),
+        pytest.param(
+            {"Host": "a.example"}, "", {"host": "b.example"}, id="host-replaced"
+        ),
+        # The URL's credentials go as Basic auth (get_withholding)...
+        pytest.param({}, "u:p@", {}, id="url-credentials"),
+        pytest.param({}, ":p@", {}, id="password-only"),
+        # ... in place of an Authorization header.
+        pytest.param(
+            {}, "u:p@", {"authorization": "Bearer t"}, id="credentials-replace-header"
+        ),
+        # A name the caller's headers repeat goes once, its first value
+        # (get_withholding sends them as a dict), credentials or not.
+        pytest.param(
+            {},
+            "",
+            CIMultiDict([("X-A", "1"), ("X-A", "2")]),
+            id="repeated-request-header",
+        ),
+        pytest.param(
+            {},
+            "",
+            CIMultiDict([("Host", "a.example"), ("Host", "b.example")]),
+            id="repeated-request-host",
+        ),
+        pytest.param(
+            {},
+            "u:p@",
+            CIMultiDict([("X-A", "1"), ("X-A", "2")]),
+            id="repeated-request-header-with-credentials",
+        ),
+    ],
+)
+async def test_the_prediction_is_every_field_the_request_carries(
+    defaults: Mapping[str, str], userinfo: str, headers: Mapping[str, str]
+) -> None:
+    # The oracle is the request as a server receives it: every field the
+    # prediction names, with exactly its values, and nothing else but the
+    # URL's own Host (which the URL names).
+    received: list[CIMultiDictProxy[str]] = []
+
+    async def record(request: web.Request) -> web.Response:
+        received.append(request.headers)
+        return web.Response(body=b"")
+
+    app = web.Application()
+    app.router.add_get("/gtfs.zip", record)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/gtfs.zip")).replace("//", f"//{userinfo}", 1)
+        async with aiohttp.ClientSession(headers=defaults) as session:
+            predicted = predicted_fields(session, url, headers)
+            async with get_withholding(
+                session, url, params={}, headers=headers, total=None, secret=None
+            ):
+                pass
+    assert predicted is not None
+    (sent,) = received
+    sent_fields = {
+        name.lower(): tuple(sent.getall(name)) for name in sent if name != "Host"
+    }
+    if "host" in predicted:
+        sent_fields["host"] = tuple(sent.getall("Host"))
+    assert sent_fields == predicted
+
+
 async def test_a_refresh_with_served_validators_for_another_url_uses_the_cached_file(
     mock_api: MockApi, tmp_path: Path
 ) -> None:
@@ -1128,34 +1209,42 @@ async def test_a_close_before_the_transfer_opens_no_session(
     assert len(_gets(mock_api)) == 1
 
 
-async def test_a_session_trusting_the_environment_predicts_nothing_unset() -> None:
-    url = "http://example.test/gtfs.zip"
-    # aiohttp then sends an Authorization from .netrc unless one is set.
-    async with aiohttp.ClientSession(trust_env=True) as session:
-        assert predicted_fields(session, url, {}) is None
-        set_here = predicted_fields(session, url, {"Authorization": "Bearer t"})
-        assert set_here is not None
-        assert set_here["authorization"] == ("Bearer t",)
-    async with aiohttp.ClientSession() as session:
-        assert predicted_fields(session, url, {}) is not None
-
-
-async def test_a_session_trusting_the_environment_keys_no_vary(
+@pytest.mark.parametrize(
+    ("userinfo", "headers"),
+    [
+        pytest.param("", {}, id="netrc-adds-credentials"),
+        pytest.param("u:p@", {}, id="netrc-replaces-url-credentials"),
+        pytest.param("", {"Authorization": "Bearer k"}, id="netrc-replaces-header"),
+    ],
+)
+async def test_a_session_trusting_the_environment_is_refused(
     mock_api: MockApi,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    userinfo: str,
+    headers: dict[str, str],
 ) -> None:
-    _serve_zip(mock_api, {"Last-Modified": MODIFIED, "Vary": "Authorization"})
+    """trust_env lets a .netrc entry for the host add credentials to a
+    request, or replace its own (aiohttp 3.10 sends the netrc login; 3.14
+    fails the request), with no per-request way to stop it: such a session
+    is refused before anything is sent, as a session's auth is."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text(f"machine {URL(mock_api.url()).host} login nu password np\n")
+    monkeypatch.setenv("NETRC", str(netrc))
+    url = mock_api.url(STATIC_PATH).replace("//", f"//{userinfo}", 1)
     async with (
         aiohttp.ClientSession(trust_env=True) as session,
         MobilityFeedsClient(session=session) as client,
     ):
-        handle = await client.get_transit_feed_from_urls(mock_api.url(STATIC_PATH))
-        try:
-            _serve_zip(mock_api)
-            assert await handle.refresh_static() is False
-        finally:
-            handle.close()
-    _first, again = _gets(mock_api)
-    assert "If-Modified-Since" not in again.headers
+        with pytest.raises(ValueError, match="trust_env") as caught:
+            await client.get_transit_feed_from_urls(url, headers=headers)
+        with pytest.raises(ValueError, match="trust_env"):
+            async with get_withholding(
+                session, url, params={}, headers=headers, total=None, secret=None
+            ):
+                pass
+    assert mock_api.requests == []
+    assert "np" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -1203,10 +1292,6 @@ async def test_a_prediction_missing_what_it_reads_is_unknown(
             assert predicted_fields(session, url, {}) is None
         with monkeypatch.context() as patched:
             patched.delattr(session, "_request_class")
-            assert predicted_fields(session, url, {}) is None
-        with monkeypatch.context() as patched:
-            # Whether it reads .netrc is then unknown too.
-            patched.delattr(aiohttp.ClientSession, "trust_env")
             assert predicted_fields(session, url, {}) is None
 
 

@@ -621,7 +621,7 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   got it (another `Accept`, `Host` or session header, a cookie, or
   aiohttp's own `User-Agent` after an aiohttp or Python upgrade), or can't
   be predicted (a session with client middlewares, trace configs or its
-  own request class, or `trust_env=True` without an `Authorization` set);
+  own request class);
   when the `304` identifies nothing (another validator, or none: it is
   asked again without validators); and when the file is missing,
   unreadable or names another dataset. This is revalidation, not
@@ -744,13 +744,23 @@ How the feeds layer behaves: caching, freshness, time windows, realtime matching
   `public_catalog.get_transit_feed()`); it is applied per the catalog's
   `authentication_type` (query parameter or header) —
   distinct from the refresh token used to authenticate with the catalog itself.
+  The key replaces whatever the producer URL already gives its name (a
+  placeholder query parameter, or a custom header in any casing): the
+  request carries one value, the key, in the place of the first, and the
+  rest of the producer URL's query as yarl normalizes it (an escaped
+  unreserved character decoded, `%7e` as `~`; a stray `%` escaped, `%zz`
+  as `%25zz`), not otherwise rewritten.
+  A blank `api_key_parameter_name`, like an absent one, names no place
+  for the key: the request goes without it (`takes_api_key()` is False).
   The one key goes to every GTFS-RT feed the catalog links to the handle and
   marks as needing authentication, at each feed's own origin -- which can be
   another vendor's than the agency's that issued the key, as the catalog
   lists them. A redirect never carries a header key to another origin: from
   the first redirect that leaves the feed's origin on, it is left off, along
   with credentials in the URL. (A session carrying credentials of its own,
-  which couldn't be left off, is refused when the handle is made; see [Error handling](errors.md).)
+  which couldn't be left off -- or made with `trust_env=True`, with which
+  aiohttp sends a `.netrc` login -- is refused when the handle is made; see
+  [Error handling](errors.md).)
 - **Zones are circles** (matching Home Assistant zone entities); GBFS vehicle
   filtering happens client-side because GBFS feeds are full-system dumps by
   design, with no server-side geo-query.

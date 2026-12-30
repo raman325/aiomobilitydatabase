@@ -42,6 +42,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     with_base,
 )
+from tests.feeds.handles import closing_handles
 from tests.feeds.test_static_build import damage_page
 from tests.mock_server import MockApi
 
@@ -66,7 +67,7 @@ def _current(discovery: dict[str, Any]) -> dict[str, Any]:
 @pytest.fixture
 async def direct_client() -> AsyncGenerator[MobilityFeedsClient, None]:
     """A TOKENLESS client: direct-URL mode needs no catalog credentials."""
-    async with MobilityFeedsClient() as client:
+    async with MobilityFeedsClient() as client, closing_handles(client):
         yield client
 
 
@@ -75,7 +76,10 @@ async def direct_client_cached(
     tmp_path: Path,
 ) -> AsyncGenerator[MobilityFeedsClient, None]:
     """A tokenless client with a static cache directory."""
-    async with MobilityFeedsClient(cache_dir=str(tmp_path)) as client:
+    async with (
+        MobilityFeedsClient(cache_dir=str(tmp_path)) as client,
+        closing_handles(client),
+    ):
         yield client
 
 
@@ -471,6 +475,29 @@ async def test_direct_gbfs_non_preferred_language_fallback(
     mock_api.get("/gbfs/station_status.json", payload=STATION_STATUS_23)
     handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
     assert len(await handle.get_stations()) == 2
+
+
+async def test_a_discovery_url_with_a_fragment_revalidates_with_its_etag(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """The fragment is never sent nor part of the resource (RFC 9110
+    section 7.1): the discovery document's re-read is a conditional
+    request, not a download."""
+    base = mock_api.url()
+    validators = {"ETag": '"d1"', "Cache-Control": "no-cache"}
+    mock_api.get(
+        "/gbfs3/gbfs.json",
+        payload=_current(with_base(DISCOVERY_30, base)),
+        headers=validators,
+    )
+    mock_api.get("/gbfs3/gbfs.json", status=304, headers=validators)
+    mock_api.get("/gbfs3/system_information.json", payload=SYSTEM_INFO_30)
+    handle = await direct_client.get_gbfs_feed_from_url(
+        mock_api.url("/gbfs3/gbfs.json") + "#en"
+    )
+    assert (await handle.get_system_info()).system_id == "test-bikes-3"
+    discovery = [r for r in mock_api.requests if r.path == "/gbfs3/gbfs.json"]
+    assert [r.headers.get("If-None-Match") for r in discovery] == [None, '"d1"']
 
 
 async def test_direct_gbfs_discovery_without_feeds_raises(

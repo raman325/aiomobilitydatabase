@@ -8,6 +8,7 @@ import math
 import random
 import re
 import socket
+import sys
 import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Sequence
@@ -222,9 +223,11 @@ async def test_the_client_s_injected_session_is_used_and_not_closed(
         assert not session.closed
 
 
-async def test_after_close_a_new_catalog_fetches_on_a_new_session(
+async def test_after_close_the_catalog_fetches_again_on_a_new_session(
     mock_api: MockApi,
 ) -> None:
+    """One catalog per client: close() releases its export, and the next
+    lookup fetches it again, on the session close() leaves."""
     serve(mock_api, headers={"Cache-Control": "max-age=3600"})
     serve(mock_api, headers={"Cache-Control": "max-age=3600"})
     client = MobilityFeedsClient(public_catalog_url=mock_api.url(PATH))
@@ -232,10 +235,32 @@ async def test_after_close_a_new_catalog_fetches_on_a_new_session(
     await first.get_gtfs_feeds()
     await client.close()
     second = client.public_catalog
-    assert second is not first
+    assert second is first
     assert [feed.id for feed in await second.get_gtfs_feeds()] == ["mdb-10"]
-    assert requests_to(mock_api) == 2  # the closed one's cache went with it
+    assert requests_to(mock_api) == 2  # its cache went with the close
     await client.close()
+
+
+async def test_a_catalog_used_past_close_is_released_by_the_next_close(
+    mock_api: MockApi,
+) -> None:
+    """A catalog kept past close() and used again holds an export once
+    more: the next close() releases it, as the first did."""
+    serve(mock_api, headers={"Cache-Control": "max-age=3600"})
+    serve(mock_api, headers={"Cache-Control": "max-age=3600"})
+    client = MobilityFeedsClient(public_catalog_url=mock_api.url(PATH))
+    kept = client.public_catalog
+    await kept.get_gtfs_feeds()
+    await client.close()
+    assert kept._cache.stored(kept._url) is None  # deliberate friend access
+    await kept.get_gtfs_feeds()
+    stored = kept._cache.stored(kept._url)
+    assert stored is not None
+    export = stored.value
+    assert export.rows is not None
+    await client.close()
+    assert kept._cache.stored(kept._url) is None
+    assert export.rows is None
 
 
 async def test_a_catalog_kept_past_close_goes_on_as_a_gbfs_handle_does(
@@ -590,6 +615,54 @@ async def test_provider_matches_as_the_apis_ilike(
     assert {feed.id for feed in feeds} == expected
 
 
+CASED = export(
+    gbfs_by("ΑΣΤΥ Bus", "greek"),
+    gbfs_by("İstanbul Bike", "dotted"),
+    gbfs_by("Straße Rad", "eszett"),
+)
+
+
+@pytest.mark.parametrize(
+    ("needle", "expected"),
+    [
+        # Each character by its simple lowercase, as Postgres's lower() under
+        # a libc locale: a Σ ending the filter is a plain small sigma, not the ς that
+        # str.lower makes of it in context, so it finds the Σ inside a word.
+        ("ΑΣ", {"greek"}),
+        ("\N{GREEK SMALL LETTER ALPHA}\N{GREEK SMALL LETTER SIGMA}", {"greek"}),
+        ("%Σ%", {"greek"}),
+        # İ is i (str.lower: i and a combining dot).
+        ("istanbul", {"dotted"}),
+        ("İSTANBUL", {"dotted"}),
+        # Lowercase, not case folding: ß stays one character, which _
+        # matches, and SS is no ß.
+        ("stra_e", {"eszett"}),
+        ("STRASSE", set()),
+    ],
+)
+async def test_provider_case_is_each_character_s_simple_lowercase(
+    mock_api: MockApi,
+    public: PublicCatalog,
+    needle: str,
+    expected: set[str],
+) -> None:
+    serve(mock_api, body=CASED)
+    feeds = await public.get_gbfs_feeds(provider=needle)
+    assert {feed.id for feed in feeds} == expected
+
+
+def test_lower_maps_every_character_alone_to_one() -> None:
+    """Every code point lowers to one character, the same after a cased
+    letter and before an uncased one (the context Final_Sigma reads) as
+    alone: no character's lowercase depends on its neighbours."""
+    lower = public_catalog._lower
+    for code in range(sys.maxunicode + 1):
+        character = chr(code)
+        alone = lower(character)
+        assert len(alone) == 1, hex(code)
+        assert lower(f"A{character} ") == f"a{alone} ", hex(code)
+
+
 TRIMMING = export(
     {**GTFS_ROW, "id": "gtfs-bay", "provider": "Bay Area"},
     {**GTFS_ROW, "id": "gtfs-none", "provider": ""},
@@ -703,6 +776,8 @@ async def test_a_wildcard_heavy_filter_runs_in_linear_time(
     feeds = await public.get_gtfs_feeds(producer_url="%_%_%_%_%_%_%_%_%#")
     # Milliseconds when linear. The backtracking translation (%: .*) tries
     # some 2000^9 splits here -- far past this generous bound on any machine.
+    # Timed, not counted in steps (tests/feeds/_steps.py): the splits are the
+    # regex engine's, in C, and take no library step.
     assert time.perf_counter() - started < 5
     assert feeds == []
 

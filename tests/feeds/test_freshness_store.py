@@ -260,3 +260,69 @@ async def test_discard_if_stale_waits_for_a_revalidation_in_flight() -> None:
     # The 304 made the entry fresh while the discard waited: it stays.
     assert await discarding is False
     assert cache.remaining(URL) == 60
+
+
+def _no_store(value: str | None) -> Response[str]:
+    fields = {"etag": ('"e1"',), "cache-control": ("no-store",), "date": (DATE,)}
+    return Response(value, fields, requested_at=NOW, received_at=NOW, url=URL)
+
+
+@pytest.mark.parametrize("answer", [None, "v2"], ids=["304", "200"])
+async def test_a_no_store_answer_never_drops_a_copy_seeded_while_it_was_out(
+    answer: str | None,
+) -> None:
+    """A no-store answer ends the stored response its request was made
+    against, and only that one: a copy discarded and seeded in its place
+    while the request was out is another response, which it says nothing
+    about."""
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    assert cache.seed(URL, "old", {"etag": ('"e1"',), "date": (DATE,)}, URL)
+
+    async def replace_meanwhile(*, validators: Validators | None) -> Response[str]:
+        assert validators is not None
+        cache.discard(URL)
+        assert cache.seed(URL, "newer", {"etag": ('"e2"',), "date": (DATE,)}, URL)
+        return _no_store(answer)
+
+    assert await cache.get(URL, replace_meanwhile) == (answer or "old")
+    stored = cache.stored(URL)
+    assert stored is not None
+    assert stored.value == "newer"
+
+
+@pytest.mark.parametrize("answer", [None, "v2"], ids=["304", "200"])
+async def test_a_no_store_answer_drops_the_response_it_was_asked_against(
+    answer: str | None,
+) -> None:
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    assert cache.seed(URL, "old", {"etag": ('"e1"',), "date": (DATE,)}, URL)
+    assert await cache.get(URL, Script(_no_store(answer))) == (answer or "old")
+    assert cache.stored(URL) is None
+
+
+async def test_urls_naming_one_resource_share_one_entry() -> None:
+    """The fragment is no part of the resource (RFC 9110 section 7.1), and
+    credentials go as a header field: one entry, asked for once."""
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    fetch = Script(_ok("v1"))
+    assert await cache.get(URL + "#a", fetch) == "v1"
+    assert await cache.get(URL + "#b", fetch) == "v1"
+    with_credentials = URL.replace("https://", "https://u:p@") + "#c"
+    assert await cache.get(with_credentials, fetch) == "v1"
+    assert fetch.validators == [None]  # one request
+    assert cache.remaining(URL) == 60
+    stored = cache.stored(URL + "#z")
+    assert stored is not None
+    assert stored.value == "v1"
+    cache.discard(URL + "#y")
+    assert cache.stored(URL) is None
+
+
+@pytest.mark.parametrize("key", ["u", "/feeds_v2.csv", "http://["])
+async def test_a_key_that_is_no_absolute_url_is_its_own(key: str) -> None:
+    cache: FreshnessCache[str] = FreshnessCache(Clock())
+    assert await cache.get(key, Script(_ok("v1"))) == "v1"
+    stored = cache.stored(key)
+    assert stored is not None
+    assert stored.value == "v1"
+    assert cache.stored(key + "#x") is None
