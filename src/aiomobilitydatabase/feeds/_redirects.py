@@ -209,9 +209,16 @@ def _resource(url: URL) -> URL:
 
     Credentials aren't part of it (they go as Basic auth), nor is a fragment:
     the target URI excludes it (RFC 9110 section 7.1) and no request carries
-    one. The query is, exactly as sent.
+    one. The query is, exactly as sent. An explicit default port isn't
+    either (RFC 3986 section 6.2.3), as for :func:`_origin`: yarl compares
+    ``:443`` as part of the URL but leaves it out of ``str()``, so a
+    resource kept as text -- the URL validators name -- would never equal
+    the one asked for again.
     """
-    return url.with_user(None).with_fragment(None)
+    resource = url.with_user(None).with_fragment(None)
+    if resource.explicit_port is not None and resource.is_default_port():
+        return resource.with_port(None)
+    return resource
 
 
 def _query_name(part: str) -> str:

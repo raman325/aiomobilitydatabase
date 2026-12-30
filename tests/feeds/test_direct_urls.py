@@ -1818,3 +1818,47 @@ def test_percent_escaped_credentials_are_sent_only_as_the_text_they_spell(
     assert text is not None
     parsed = URL(url)
     assert ((parsed.user or ""), (parsed.password or "")) == text
+
+
+@pytest.mark.parametrize(
+    "url", ["http://feed.test:80/rt.pb", "https://feed.test:443/rt.pb?k=v"]
+)
+async def test_validators_go_to_a_url_naming_its_default_port(url: str) -> None:
+    """A URL naming its scheme's default port is the resource without it
+    (RFC 3986 section 6.2.3): the validators kept from the response, whose
+    URL reads without the port, go back with the next request for it."""
+    seen: list[tuple[URL, dict[str, str]]] = []
+
+    class _Response:
+        status = 200
+
+        def __init__(self, target: URL) -> None:
+            self.url = target
+            self.headers: dict[str, str] = {}
+
+        def release(self) -> None:
+            pass
+
+    async def request(method: str, target: URL, **kwargs: Any) -> _Response:
+        seen.append((target, dict(kwargs["headers"] or {})))
+        return _Response(target)
+
+    async with aiohttp.ClientSession() as session:
+        session.request = request  # type: ignore[method-assign,assignment]
+        async with get_withholding(
+            session, url, params={}, headers={}, total=5, secret=None
+        ) as (first, _, _):
+            kept = str(first.url)  # as Validators keep it
+        async with get_withholding(
+            session,
+            url,
+            params={},
+            headers={},
+            total=5,
+            secret=None,
+            conditional={"If-None-Match": '"v1"'},
+            conditional_url=kept,
+        ):
+            pass
+    assert seen[1][1].get("If-None-Match") == '"v1"'
+    assert seen[0][0] == seen[1][0] == URL(kept)
