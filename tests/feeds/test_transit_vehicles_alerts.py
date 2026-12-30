@@ -31,6 +31,7 @@ from aiomobilitydatabase.feeds.rt import alerts_from_message
 from aiomobilitydatabase.feeds.static_index import StaticIndex
 from aiomobilitydatabase.feeds.transit import TransitFeedHandle
 
+from tests.feeds import fixtures
 from tests.feeds.fixtures import (
     _FILES,
     ALERTS,
@@ -99,6 +100,35 @@ async def test_get_vehicles_resolves_route_names(
     assert v2.route_id == "R2"  # via trip T3 -> R2 static lookup
     assert v2.route is not None
     assert v2.route.display_name == "20 Night Owl"
+
+
+@pytest.mark.parametrize("static", ["T3", " T3"])
+async def test_a_padded_realtime_trip_id_resolves_its_route(
+    mock_api: MockApi,
+    feeds_client: MobilityFeedsClient,
+    monkeypatch: pytest.MonkeyPatch,
+    static: str,
+) -> None:
+    """A vehicle naming only its trip, padded (\" T3\"), gets the trip's route
+    as the static reader reads the trip, padded or not: the trips looked up
+    are read as the parser reads them."""
+    files = dict(fixtures._FILES)
+    files["trips.txt"] = files["trips.txt"].replace(",T3,", f",{static},")
+    files["stop_times.txt"] = files["stop_times.txt"].replace("\nT3,", f"\n{static},")
+    monkeypatch.setattr(fixtures, "_FILES", files)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "1"
+    entity.vehicle.vehicle.id = "V9"
+    entity.vehicle.trip.trip_id = " T3"
+    _mock_catalog(mock_api)
+    mock_api.get("/rt/all", body=message.SerializeToString(), content_type=PB)
+    handle = await feeds_client.get_transit_feed("mdb-100")
+    [vehicle] = await handle.get_vehicles()
+    assert vehicle.trip_id == "T3"
+    assert vehicle.route_id == "R2"
+    assert vehicle.route is not None
 
 
 async def test_get_vehicles_skips_rt_feed_without_producer_url(

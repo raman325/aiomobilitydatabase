@@ -136,6 +136,7 @@ from .rt import (
     trip_modifications_from_message,
     trip_update_records,
     vehicle_run_claims,
+    vehicle_trip_ids,
     vehicles_from_message,
     whole_seconds,
 )
@@ -8123,14 +8124,7 @@ class TransitFeedHandle:
         """
         if not messages:
             return []
-        trip_ids = sorted(
-            {
-                entity.vehicle.trip.trip_id
-                for message in messages
-                for entity in message.entity
-                if entity.HasField("vehicle") and entity.vehicle.trip.trip_id
-            }
-        )
+        trip_ids = sorted(set().union(*map(vehicle_trip_ids, messages)))
         trip_routes = await self._index_read(self._index.routes_for_trips, trip_ids)
         return [
             vehicles_from_message(
