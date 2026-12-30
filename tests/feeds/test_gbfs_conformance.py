@@ -1,26 +1,33 @@
 """GBFS conformance: the spec's MUST/SHOULD clauses the handle honours."""
 
 import json
+import math
 from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from aiomobilitydatabase.feeds._vocab import vocab_or_none
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import FeedParseError, SourceConnectionError
 from aiomobilitydatabase.feeds.gbfs import (
     GbfsFeedHandle,
+    _datetime,
     _document_lifetime,
+    _endpoints_from_discovery,
     _iso_date,
     _localized,
+    _one_language,
     _plain_text,
+    _record_id,
     _rental_uris,
     _reported_at,
     _ttl_seconds,
     _version_key,
 )
 from aiomobilitydatabase.feeds.geo import Circle
+from aiomobilitydatabase.feeds.models import GbfsFormFactor
 
 from tests.feeds.fixtures import GBFS_FEED, TOKEN_RESPONSE, with_base
 from tests.mock_server import MockApi
@@ -222,10 +229,105 @@ async def test_a_docked_vehicle_without_coordinates_is_kept(
     by_id = {v.id: v for v in await handle.get_vehicles()}
     assert set(by_id) == {"docked", "elsewhere", "loose"}
     assert (by_id["docked"].latitude, by_id["docked"].station_id) == (None, "here")
+    assert by_id["docked"].unreadable_fields == ()  # it states none
     zone = Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
     zoned = await handle.get_vehicles(zone)
     assert sorted(v.id for v in zoned) == ["docked", "loose"]
     assert next(v for v in zoned if v.id == "docked").latitude is None  # as published
+
+
+async def test_a_latitude_past_a_pole_is_no_position(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """WGS 84 latitude is within [-90, 90]: a station or vehicle published
+    past a pole has no position. The station is listed with None
+    coordinates and is in no zone; a docked vehicle is placed at its
+    station; a free-floating one past a pole is invalid, as with no
+    coordinates at all. Each lists the coordinates it states in
+    ``unreadable_fields``: its None is unknown, not left out."""
+    _mock_catalog(mock_api)
+    bikes = [
+        {"bike_id": "docked", "station_id": "here", "lat": 95.0, "lon": 0.0},
+        {"bike_id": "loose", "lat": 34.05, "lon": -118.25},
+        {"bike_id": "lost", "lat": -91.0, "lon": -118.25},
+    ]
+    stations = [
+        {"station_id": "here", "lat": 34.05, "lon": -118.25},
+        {"station_id": "north", "lat": 95.0, "lon": -118.25},
+        {"station_id": "south", "lat": "-1e300", "lon": -118.25},
+    ]
+    for _ in range(2):
+        mock_api.get("/gbfs/free_bike_status.json", payload=_doc({"bikes": bikes}))
+    for _ in range(2):
+        mock_api.get(
+            "/gbfs/station_information.json", payload=_doc({"stations": stations})
+        )
+    mock_api.get("/gbfs/station_status.json", payload=_doc({"stations": []}))
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    by_id = {v.id: v for v in await handle.get_vehicles()}
+    assert set(by_id) == {"docked", "loose"}
+    assert (by_id["docked"].latitude, by_id["docked"].longitude) == (None, None)
+    assert by_id["docked"].unreadable_fields == ("lat", "lon")
+    assert by_id["loose"].unreadable_fields == ()
+    zone = Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
+    zoned = {v.id: v for v in await handle.get_vehicles(zone)}
+    assert sorted(zoned) == ["docked", "loose"]
+    # Placed at its station for the zone; the record stays as published.
+    assert (zoned["docked"].latitude, zoned["docked"].unreadable_fields) == (
+        None,
+        ("lat", "lon"),
+    )
+    stations_by_id = {s.id: s for s in await handle.get_stations()}
+    assert stations_by_id["here"].unreadable_fields == ()
+    for station_id in ("north", "south"):
+        found = stations_by_id[station_id]
+        assert (found.latitude, found.longitude) == (None, None)
+        assert found.unreadable_fields == ("lat", "lon")
+    pole = Circle(latitude=90.0, longitude=0.0, radius_m=math.inf)
+    assert [s.id for s in await handle.get_stations(pole)] == ["here"]
+
+
+async def test_a_coordinate_stated_but_not_shown_is_unreadable(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    """Half a position is no position, so the half stated is listed; a
+    blank or null coordinate is absent, not listed. ``lat`` and ``lon``
+    come first, in the record's order, before ``available_until``."""
+    _mock_catalog(mock_api)
+    bikes = [
+        {
+            "bike_id": "half",
+            "station_id": "here",
+            "lat": 34.05,
+            "available_until": "tomorrow",
+        },
+        {"bike_id": "blank", "station_id": "here", "lat": "  ", "lon": ""},
+        {"bike_id": "null", "station_id": "here", "lat": None, "lon": None},
+        {"bike_id": "junk", "station_id": "here", "lat": "x", "lon": -118.25},
+    ]
+    stations = [
+        {"station_id": "here", "lat": 34.05, "lon": -118.25},
+        {"station_id": "half", "lon": -118.25},
+        {"station_id": "blank", "lat": " ", "lon": " "},
+    ]
+    mock_api.get("/gbfs/free_bike_status.json", payload=_doc({"bikes": bikes}))
+    mock_api.get("/gbfs/station_information.json", payload=_doc({"stations": stations}))
+    mock_api.get("/gbfs/station_status.json", payload=_doc({"stations": []}))
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    vehicles = {v.id: v.unreadable_fields for v in await handle.get_vehicles()}
+    assert vehicles == {
+        "half": ("lat", "available_until"),
+        "blank": (),
+        "null": (),
+        "junk": ("lat", "lon"),
+    }
+    found = {s.id: s for s in await handle.get_stations()}
+    assert {s.id: s.unreadable_fields for s in found.values()} == {
+        "here": (),
+        "half": ("lon",),
+        "blank": (),
+    }
+    assert (found["half"].latitude, found["half"].longitude) == (None, None)
 
 
 async def test_a_failed_discovery_re_read_keeps_the_last_table(
@@ -455,8 +557,8 @@ async def test_a_discovery_url_aiohttp_cannot_parse_is_a_connection_error(
         chr(0xFF13) + ".0",
         "٣.0",
         "3_0.1",
-        " 3.0",
-        "3.0 ",
+        "\u00a03.0",  # only spaces at or below U+0020 are trimmed
+        "3.0\u3000",
         "3..0",
         "",
         "v3",
@@ -497,7 +599,7 @@ async def test_create_resolves_a_pre_release_newer_than_its_predecessors() -> No
 
     class _Endpoint:
         def __init__(self, url: str) -> None:
-            self.name, self.url = "system_information", url
+            self.name, self.url, self.language = "system_information", url, None
 
     class _Version:
         def __init__(self, version: str, url: str) -> None:
@@ -566,7 +668,14 @@ def test_a_string_ttl_that_isnt_an_ascii_number_is_unusable(ttl: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("ttl", "seconds"), [("60", 60.0), (" 60\t", 60.0), ("1.5", 1.5), ("1e2", 100.0)]
+    ("ttl", "seconds"),
+    [
+        ("60", 60.0),
+        (" 60\t", 60.0),
+        ("\x0160\n\r", 60.0),  # trimmed as every GBFS text is (_trim)
+        ("1.5", 1.5),
+        ("1e2", 100.0),
+    ],
 )
 def test_a_string_ttl_in_ascii_reads(ttl: str, seconds: float) -> None:
     assert _ttl_seconds(ttl) == seconds
@@ -651,7 +760,7 @@ async def test_file_names_of_a_catalog_handle_without_endpoints_are_none(
 # -- Blank text is no text --------------------------------------------------------
 
 
-@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\u00a0", "\u3000"])
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n", "\x01", "\x1f "])
 def test_blank_text_is_none(blank: str) -> None:
     """Empty or whitespace-only text -- a 2.x string or a 3.0 localized
     entry -- is no text, as a blank GTFS stop name is no name."""
@@ -660,10 +769,57 @@ def test_blank_text_is_none(blank: str) -> None:
     assert _localized([{"text": blank, "language": "en"}]) is None
 
 
-def test_text_with_content_is_kept_verbatim() -> None:
-    """Only a blank value is dropped: text with content keeps its spacing."""
-    assert _plain_text(" Dock A ") == " Dock A "
-    assert _localized([{"text": " Vélos", "language": "fr"}]) == " Vélos"
+@pytest.mark.parametrize("text", ["\u00a0", "\u3000", " \u2028 "])
+def test_other_unicode_whitespace_is_text(text: str) -> None:
+    """Blank is the static reader's: characters at or below U+0020 only.
+    Other Unicode whitespace is a value, as it is in stops.txt."""
+    read = text.strip(" ")  # the spaces at or below U+0020 around it go
+    assert _plain_text(text) == read
+    assert _localized([{"text": text, "language": "en"}]) == read
+    assert _record_id(text) == read
+
+
+def test_text_loses_only_the_spaces_around_it() -> None:
+    """A value is read trimmed, as a static cell is: free text keeps the
+    spacing inside it and loses the spaces around it."""
+    assert _plain_text(" Dock  A\t") == "Dock  A"
+    assert _localized([{"text": " Vélos", "language": "fr"}]) == "Vélos"
+    assert _rental_uris({"web": " https://e.com/r\n"}) == {"web": "https://e.com/r"}
+
+
+@pytest.mark.parametrize("pad", [" ", "\t\n", "\x01"])
+def test_a_token_reads_the_same_with_spaces_around_it(pad: str) -> None:
+    """Dates, datetimes, versions, vocabulary values, numbers and ids are
+    one token each, read trimmed like every value: the spaces around one
+    are not part of it, as around a static cell."""
+    instant = datetime(2024, 1, 1, tzinfo=UTC)
+    assert _iso_date(f"{pad}2024-01-01{pad}") == date(2024, 1, 1)
+    assert _datetime(f"{pad}2024-01-01T00:00:00Z{pad}") == instant
+    assert _reported_at(f"{pad}2024-01-01T00:00:00Z{pad}") == instant
+    assert _version_key(f"{pad}2.3{pad}") == _version_key("2.3")
+    assert _ttl_seconds(f"{pad}60{pad}") == 60
+    assert vocab_or_none(GbfsFormFactor, f"{pad}bicycle{pad}") is GbfsFormFactor.BICYCLE
+    assert _record_id(f"{pad}S1{pad}") == "S1"
+    feeds = [{"name": f"{pad}system_information{pad}", "url": f"{pad}https://e/s"}]
+    assert _endpoints_from_discovery({"data": {"feeds": feeds}}) == {
+        "system_information": "https://e/s"
+    }
+
+
+@pytest.mark.parametrize("pad", ["\u00a0", "\u3000"])
+def test_other_unicode_whitespace_around_a_token_is_the_tokens(pad: str) -> None:
+    """Only characters at or below U+0020 are trimmed: U+00A0 after a date
+    is the value's, which then is no date."""
+    assert _iso_date(f"2024-01-01{pad}") is None
+    assert _version_key(f"2.3{pad}") == _version_key(None)
+    assert vocab_or_none(GbfsFormFactor, f"bicycle{pad}") is None
+    assert _record_id(f"{pad}S1") == f"{pad}S1"
+
+
+def test_a_padded_preferred_tag_is_the_preferred_language() -> None:
+    """A tag is read trimmed: " en" is English's text."""
+    names = [{"text": "Vélos", "language": "fr"}, {"text": "Bikes", "language": " en"}]
+    assert _localized(names) == "Bikes"
 
 
 def test_a_blank_preferred_entry_gives_way_to_a_usable_one() -> None:
@@ -707,3 +863,268 @@ async def test_blank_station_text_reads_as_none(
     assert read.address is None
     assert read.cross_street is None
     assert read.post_code is None
+
+
+# -- Blank ids and endpoint URLs are none ---------------------------------------
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t", "\x00"])
+def test_a_blank_id_is_no_id(blank: str) -> None:
+    """A blank id collides across records as an empty one does: neither
+    is an id."""
+    assert _record_id(blank) is None
+    assert _record_id(f"s{blank}1") == f"s{blank}1"  # its inner spacing is kept
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+async def test_a_blank_system_id_is_a_parse_error(
+    mock_api: MockApi, direct_client: MobilityFeedsClient, blank: str
+) -> None:
+    """system_id is REQUIRED: a blank one is as missing as an empty one."""
+    feeds = [{"name": "system_information", "url": mock_api.url("/gbfs/si.json")}]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"feeds": feeds}))
+    mock_api.get("/gbfs/si.json", payload=_doc({"system_id": blank, "name": "S"}))
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    with pytest.raises(FeedParseError, match="no system_id"):
+        await handle.get_system_info()
+
+
+async def test_a_station_with_a_blank_id_is_skipped(
+    mock_api: MockApi, direct_client: MobilityFeedsClient
+) -> None:
+    """A station row whose station_id is blank is skipped like one without."""
+    feeds = [
+        {"name": "station_information", "url": mock_api.url("/gbfs/si.json")},
+        {"name": "station_status", "url": mock_api.url("/gbfs/ss.json")},
+    ]
+    mock_api.get("/gbfs/gbfs.json", payload=_doc({"en": {"feeds": feeds}}))
+    rows = [
+        {"station_id": "  ", "name": "Blank", "lat": 38.9, "lon": -77.0},
+        {"station_id": "", "name": "Empty", "lat": 38.9, "lon": -77.0},
+        {"station_id": "s1", "name": "Kept", "lat": 38.9, "lon": -77.0},
+    ]
+    mock_api.get("/gbfs/si.json", payload=_doc({"stations": rows}))
+    mock_api.get("/gbfs/ss.json", payload=_doc({"stations": []}))
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert [station.id for station in await handle.get_stations()] == ["s1"]
+
+
+class _Endpoint:
+    def __init__(self, name: str, url: str, language: str | None = None) -> None:
+        self.name, self.url, self.language = name, url, language
+
+
+class _Version:
+    def __init__(self, version: str, endpoints: list[_Endpoint]) -> None:
+        self.version, self.endpoints = version, endpoints
+
+
+async def _created(*versions: _Version) -> GbfsFeedHandle:
+    """GbfsFeedHandle.create over a catalog record listing ``versions``."""
+
+    class _Feed:
+        def __init__(self) -> None:
+            self.versions = list(versions)
+
+    class _Catalog:
+        async def get_gbfs_feed(self, feed_id: str) -> object:
+            return _Feed()
+
+    class _Client:
+        catalog = _Catalog()
+
+    return await GbfsFeedHandle.create(_Client(), "f")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("blank", ["", "  ", "\t"])
+async def test_a_version_whose_endpoint_urls_are_blank_is_not_picked(
+    blank: str,
+) -> None:
+    """A blank endpoint URL locates nothing, as an empty one doesn't: a
+    newer version listing only blank URLs has no endpoints, and the older
+    usable one is read instead of failing on the blank."""
+    handle = await _created(
+        _Version("3.0", [_Endpoint("system_information", blank)]),
+        _Version("2.3", [_Endpoint("system_information", "https://e.com/23")]),
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/23"}
+
+
+async def test_a_blank_endpoint_name_is_no_endpoint() -> None:
+    handle = await _created(
+        _Version("3.0", [_Endpoint(" ", "https://e.com/30")]),
+        _Version("2.3", [_Endpoint("system_information", "https://e.com/23")]),
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/23"}
+
+
+# -- A bilingual 2.x catalog record reads one language ---------------------------
+
+
+@pytest.mark.parametrize("english_first", [True, False])
+async def test_a_bilingual_catalog_record_reads_the_preferred_language(
+    english_first: bool,
+) -> None:
+    """A 2.x system publishing two languages lists each endpoint once per
+    language. The preferred language's set is read whatever the listing
+    order, as from the system's own gbfs.json -- not whichever language
+    happened to be listed last."""
+    english = [
+        _Endpoint("system_information", "https://e.com/en/si", "en"),
+        _Endpoint("station_information", "https://e.com/en/st", "en"),
+    ]
+    french = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+    ]
+    listed = english + french if english_first else french + english
+    handle = await _created(_Version("2.3", listed))
+    assert handle._endpoints == {
+        "system_information": "https://e.com/en/si",
+        "station_information": "https://e.com/en/st",
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_without_the_preferred_language_the_fullest_is_read(
+    reverse: bool,
+) -> None:
+    """Neither language preferred: the language listing the most endpoints
+    is read -- its whole set, never a mix of the two -- whatever the
+    listing order."""
+    listed = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("system_information", "https://e.com/de/si", "de"),
+        _Endpoint("station_information", "https://e.com/de/st", "de"),
+    ]
+    handle = await _created(_Version("2.3", listed[::-1] if reverse else listed))
+    assert handle._endpoints == {
+        "system_information": "https://e.com/de/si",
+        "station_information": "https://e.com/de/st",
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_languages_listing_as_many_are_told_apart_by_their_tag(
+    reverse: bool,
+) -> None:
+    """Two languages listing as many endpoints, neither preferred (or both:
+    "en" and "en-US"): the tag first in sorted order is read, so the
+    listing order never picks the winner."""
+    for first, second in (("fr", "de"), ("en-US", "en")):
+        listed = [
+            _Endpoint("system_information", f"https://e.com/{first}/si", first),
+            _Endpoint("system_information", f"https://e.com/{second}/si", second),
+        ]
+        handle = await _created(_Version("2.3", listed[::-1] if reverse else listed))
+        winner = min(first, second)
+        assert handle._endpoints == {"system_information": f"https://e.com/{winner}/si"}
+
+
+def test_a_padded_tag_ties_by_the_tag_it_reads_as() -> None:
+    """A tie between " fr" and "de" goes to "de": the tag as read, not as
+    listed, decides it (" fr" sorts first as written)."""
+    tables = {
+        " fr": {"system_information": "https://e.com/fr/si"},
+        "de": {"system_information": "https://e.com/de/si"},
+    }
+    assert _one_language(tables) == {"system_information": "https://e.com/de/si"}
+
+
+@pytest.mark.parametrize("untagged", [None, "", "  "])
+@pytest.mark.parametrize("untagged_first", [True, False])
+async def test_an_endpoint_without_a_language_joins_every_language(
+    untagged: str | None, untagged_first: bool
+) -> None:
+    """MobilityData's catalog adds ``gbfs`` with no language to a 2.x
+    version whose gbfs.json doesn't list itself (and drops a tag it can't
+    read to none). That isn't a language of its own: it joins the one
+    read, whose own entries win, so it never stands in for the language's
+    files."""
+    shared = [
+        _Endpoint("gbfs", "https://e.com/gbfs.json", untagged),
+        _Endpoint("system_information", "https://e.com/si", untagged),
+    ]
+    french = [
+        _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+        _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+    ]
+    handle = await _created(
+        _Version("2.3", shared + french if untagged_first else french + shared)
+    )
+    assert handle._endpoints == {
+        "gbfs": "https://e.com/gbfs.json",
+        "system_information": "https://e.com/fr/si",
+        "station_information": "https://e.com/fr/st",
+    }
+
+
+async def test_endpoints_without_a_language_are_read_alone_when_all_there_is() -> None:
+    """A version listing no language at all (every 3.x record) is read as
+    listed; so is one whose languages list nothing usable."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("gbfs", "https://e.com/gbfs.json"),
+                _Endpoint("system_information", " ", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {"gbfs": "https://e.com/gbfs.json"}
+
+
+async def test_a_catalog_language_tag_is_read_trimmed() -> None:
+    """ " en" and "en" are one language, English, read as one table: its
+    two endpoints, not the three French ones, and not half of English."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", "https://e.com/en/si", " en"),
+                _Endpoint("station_information", "https://e.com/en/st", "en\t"),
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+                _Endpoint("station_information", "https://e.com/fr/st", "fr"),
+                _Endpoint("station_status", "https://e.com/fr/ss", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {
+        "system_information": "https://e.com/en/si",
+        "station_information": "https://e.com/en/st",
+    }
+
+
+async def test_a_preferred_language_with_nothing_usable_gives_way() -> None:
+    """An English block listing only blank URLs names no endpoints to
+    prefer: the next language with usable ones is read."""
+    handle = await _created(
+        _Version(
+            "2.3",
+            [
+                _Endpoint("system_information", " ", "en"),
+                _Endpoint("system_information", "https://e.com/fr/si", "fr"),
+            ],
+        )
+    )
+    assert handle._endpoints == {"system_information": "https://e.com/fr/si"}
+
+
+@pytest.mark.parametrize("english_key", ["en", " en"])
+async def test_a_bilingual_discovery_document_reads_the_preferred_language(
+    mock_api: MockApi, direct_client: MobilityFeedsClient, english_key: str
+) -> None:
+    """The discovery path picks the same way (French listed first), its
+    language keys read trimmed as every tag is. French lists more, so only
+    the preference picks English."""
+    french = [
+        {"name": "system_information", "url": mock_api.url("/fr/si.json")},
+        {"name": "station_information", "url": mock_api.url("/fr/st.json")},
+    ]
+    english = [{"name": "system_information", "url": mock_api.url("/en/si.json")}]
+    mock_api.get(
+        "/gbfs/gbfs.json",
+        payload=_doc({"fr": {"feeds": french}, english_key: {"feeds": english}}),
+    )
+    handle = await direct_client.get_gbfs_feed_from_url(mock_api.url("/gbfs/gbfs.json"))
+    assert handle._endpoints == {"system_information": mock_api.url("/en/si.json")}

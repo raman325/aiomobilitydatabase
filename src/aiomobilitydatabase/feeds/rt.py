@@ -13,13 +13,15 @@ from typing import Any
 import aiohttp
 from google.transit import gtfs_realtime_pb2
 
+from .._geo import _place, _position
 from ._freshness import Response, Validators, header_fields, request_fields
 from ._freshness import hops as _hops
-from ._language import is_preferred_language
+from ._language import is_preferred_language, language_tag
 from ._realtime_sources import AUTH_TYPE_HEADER as _AUTH_TYPE_HEADER
 from ._realtime_sources import AUTH_TYPE_QUERY_PARAM as _AUTH_TYPE_QUERY_PARAM
-from ._realtime_sources import key_applies, key_name_problem
+from ._realtime_sources import key_applies, key_refusal
 from ._redirects import get_withholding, network, refused
+from ._text import plain_text
 from ._urls import _require_http_url, redact
 from ._vocab import vocab_or_none
 from .exceptions import FeedParseError, SourceConnectionError
@@ -56,6 +58,8 @@ _FEED_STATUSES = frozenset({HTTPStatus.OK, HTTPStatus.NON_AUTHORITATIVE_INFORMAT
 TripUpdateKey = tuple[str, date | None, int | None]
 
 _START_DATE_LENGTH = 8  # YYYYMMDD
+# The longest GTFS time a model can carry: a timedelta's whole seconds.
+_MAX_GTFS_SECS = timedelta.max // timedelta(seconds=1)
 
 
 def _epoch_to_utc(value: int) -> datetime | None:
@@ -90,25 +94,32 @@ def _pb_enum_name(enum_type: Any, value: int) -> str | None:
 
 
 def _feed_request(
+    url: str,
     auth_type: int | None,
     api_key_name: str | None,
     api_key: str | None,
     headers: Mapping[str, str] | None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Return the query parameters and headers of a GTFS-RT request.
+    """Return the query parameters and headers of a GTFS-RT request to ``url``.
 
     See :func:`fetch_feed_message` for how auth and custom headers combine.
+    A request carrying the key that :func:`key_refusal` refuses raises
+    before anything is sent.
     """
     params: dict[str, str] = {}
     req_headers: dict[str, str] = dict(headers) if headers else {}
     if key_applies(auth_type, api_key_name, api_key):
         assert api_key is not None and api_key_name
-        problem = key_name_problem(auth_type, api_key_name)
+        problem = key_refusal(auth_type, api_key_name, url)
         if problem is not None:
-            raise SourceConnectionError(problem)
+            raise SourceConnectionError(problem, url=redact(url))
         if auth_type == _AUTH_TYPE_QUERY_PARAM:
             params[api_key_name] = api_key
         else:
+            # One field, whatever casings the custom headers spell its name
+            # in (RFC 9110 section 5.1): the key replaces them all.
+            name = api_key_name.lower()
+            req_headers = {k: v for k, v in req_headers.items() if k.lower() != name}
             req_headers[api_key_name] = api_key
     return params, req_headers
 
@@ -128,7 +139,7 @@ def feed_request_fields(
     :func:`~._freshness.request_fields`; None when they can't be known).
     """
     _require_http_url(url, "GTFS-RT producer URL")  # request_fields parses it
-    _params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
+    _params, req_headers = _feed_request(url, auth_type, api_key_name, api_key, headers)
     return request_fields(session, url, req_headers)
 
 
@@ -153,8 +164,11 @@ async def fetch_feed_message(
     ``api_key`` wins over a same-named custom header (case-insensitively:
     the producer sees one header, under ``api_key_name``'s own casing,
     carrying the explicit key) rather than being silently shadowed. Under
-    query auth the key never touches the headers, so a same-named custom
-    header is a different namespace and passes through untouched. Parsing
+    query auth the key likewise replaces a parameter of its name in
+    ``url``'s query (the producer sees one value, the key, where the URL's
+    first one stood), and never touches the headers, so a same-named
+    custom header is a different namespace and passes through untouched.
+    Parsing
     runs in a thread (CPU-bound for large feeds).
 
     With ``validators`` the request is conditional, and a ``304`` comes
@@ -169,7 +183,7 @@ async def fetch_feed_message(
     credentials in ``url``.
     """
     _require_http_url(url, "GTFS-RT producer URL")
-    params, req_headers = _feed_request(auth_type, api_key_name, api_key, headers)
+    params, req_headers = _feed_request(url, auth_type, api_key_name, api_key, headers)
     requested_at = datetime.now(UTC)
     secret = api_key_name if auth_type == _AUTH_TYPE_HEADER and api_key else None
     shown = redact(url)
@@ -337,7 +351,10 @@ def _text_plans(root: Any) -> dict[str, _TextPlan | None]:
             if entry is not None and entry.GetOptions().map_entry:
                 key, value = entry.fields_by_name["key"], entry.fields_by_name["value"]
                 string_keys = key.type == key.TYPE_STRING
-                if string_keys or leads(value):
+                # Planned whatever the keys: string keys alone must not
+                # leave the values' own type unplanned, and so unvisited.
+                value_leads = leads(value)
+                if string_keys or value_leads:
                     maps.append((described.name, string_keys, value))
             elif not leads(described):
                 continue
@@ -500,12 +517,14 @@ class Modification:
 class TripModifications:
     """Modifications applying to a set of trip instances."""
 
-    trip_ids: list[str]
+    trip_ids: frozenset[str]  # looked up per run, never walked
     service_dates: frozenset[date]  # never empty: the spec requires them
-    # The start_times that parse; None where the entity lists none (every
-    # run of its trips), empty where none of those it lists parses (none).
-    start_secs: frozenset[int] | None
-    modifications: list[Modification]
+    # The start_times that parse, ascending and each once: one sequence
+    # every trip of the entity shares, searched (never walked) per run.
+    # None where the entity lists none (every run of its trips), empty
+    # where none of those it lists parses (none).
+    start_secs: tuple[int, ...] | None
+    modifications: list[Modification]  # those that can be read: maybe none
 
 
 _RT_BOARDING = {
@@ -515,7 +534,7 @@ _RT_BOARDING = {
 }
 
 
-def _stop_from_rt(stop: Any) -> Stop:
+def _stop_from_rt(stop_id: str, stop: Any) -> Stop:
     """Return a GTFS-RT Stop entity as the model a static stop uses.
 
     A replacement stop may be one the static feed has never heard of, so
@@ -523,14 +542,21 @@ def _stop_from_rt(stop: Any) -> Stop:
     has no location_type, so it is a stop -- GTFS's reading of an empty
     one. Its own cells only: parent-station inheritance needs the static
     stops, and the handle applies it. Its TranslatedString fields read as
-    every alert text does (:func:`_first_translation`).
+    every alert text does (:func:`_first_translation`). Its coordinates
+    are read as every point is (``_geo._position``): a pair that is
+    no place, or half a pair, is no position, both None. ``stop_id`` is
+    its id as read (:func:`stops_from_message`).
     """
+    latitude, longitude = _position(
+        stop.stop_lat if stop.HasField("stop_lat") else None,
+        stop.stop_lon if stop.HasField("stop_lon") else None,
+    ) or (None, None)
     return Stop(
-        id=stop.stop_id,
+        id=stop_id,
         name=_first_translation(stop.stop_name),
-        latitude=stop.stop_lat if stop.HasField("stop_lat") else None,
-        longitude=stop.stop_lon if stop.HasField("stop_lon") else None,
-        parent_station=stop.parent_station or None,
+        latitude=latitude,
+        longitude=longitude,
+        parent_station=plain_text(stop.parent_station),
         location_type=StopLocationType.STOP,
         stop_code=_first_translation(stop.stop_code),
         platform_code=_first_translation(stop.platform_code),
@@ -543,24 +569,35 @@ def _stop_from_rt(stop: Any) -> Stop:
         ),
         description=_first_translation(stop.stop_desc),
         url=_first_translation(stop.stop_url),
-        zone_id=stop.zone_id or None,
-        timezone=stop.stop_timezone or None,
+        zone_id=plain_text(stop.zone_id),
+        timezone=plain_text(stop.stop_timezone),
     )
 
 
 def stops_from_message(message: gtfs_realtime_pb2.FeedMessage) -> dict[str, Stop]:
-    """RT-added stops, keyed by id; rows without an id are not stops."""
+    """RT-added stops, keyed by id; rows without an id are not stops.
+
+    The id is read as every id is (:func:`~._text.plain_text`): trimmed.
+    """
     return {
-        entity.stop.stop_id: _stop_from_rt(entity.stop)
+        stop_id: _stop_from_rt(stop_id, entity.stop)
         for entity in message.entity
-        if entity.HasField("stop") and entity.stop.stop_id
+        if entity.HasField("stop") and (stop_id := plain_text(entity.stop.stop_id))
     }
 
 
 def trip_modifications_from_message(
     message: gtfs_realtime_pb2.FeedMessage,
 ) -> list[TripModifications]:
-    """Trip modifications, one record per selected_trips group.
+    """Trip modifications, one record per entity, in feed order.
+
+    Its trips are those every one of its selected_trips groups names: a
+    trip two groups name is still detoured once. An entity naming trips and
+    dates is kept whatever its modifications: they assign it those trips
+    on those dates ("a trip MUST NOT be assigned to more than one
+    TripModifications object"), so one with no modification that can be
+    read still takes its runs, and changes nothing -- as one whose
+    modifications name no call of the trip does.
 
     service_dates parse leniently: a malformed date degrades to "not this
     day" rather than failing the message, like every other RT descriptor.
@@ -579,17 +616,17 @@ def trip_modifications_from_message(
                     if modification.start_stop_selector.HasField("stop_sequence")
                     else None
                 ),
-                start_stop_id=modification.start_stop_selector.stop_id or None,
+                start_stop_id=plain_text(modification.start_stop_selector.stop_id),
                 end_stop_sequence=(
                     modification.end_stop_selector.stop_sequence
                     if modification.end_stop_selector.HasField("stop_sequence")
                     else None
                 ),
-                end_stop_id=modification.end_stop_selector.stop_id or None,
+                end_stop_id=plain_text(modification.end_stop_selector.stop_id),
                 propagated_delay_seconds=modification.propagated_modification_delay,
                 replacements=[
                     ReplacementCall(
-                        stop_id=replacement.stop_id,
+                        stop_id=stop_id,
                         travel_time_to_stop=(
                             replacement.travel_time_to_stop
                             if replacement.HasField("travel_time_to_stop")
@@ -597,7 +634,7 @@ def trip_modifications_from_message(
                         ),
                     )
                     for replacement in modification.replacement_stops
-                    if replacement.stop_id
+                    if (stop_id := plain_text(replacement.stop_id))
                 ],
             )
             for modification in modifications.modifications
@@ -605,10 +642,8 @@ def trip_modifications_from_message(
             # sent empty names no end, and the modification no span.
             if not modification.HasField("end_stop_selector")
             or modification.end_stop_selector.HasField("stop_sequence")
-            or modification.end_stop_selector.stop_id
+            or plain_text(modification.end_stop_selector.stop_id)
         ]
-        if not parsed:
-            continue
         dates = frozenset(
             parsed_date
             for raw in modifications.service_dates
@@ -616,36 +651,53 @@ def trip_modifications_from_message(
         )
         if not dates:
             continue
-        # A restriction that does not parse restricts to nothing: it is
-        # never widened to every run.
+        # A blank start is none (no entry); one that does not parse names
+        # no run, so a restriction to nothing readable restricts to
+        # nothing: it is never widened to every run.
+        stated = [raw for raw in modifications.start_times if plain_text(raw)]
         starts = (
-            frozenset(
-                secs
-                for raw in modifications.start_times
-                if (secs := _lenient_start_secs(raw)) is not None
+            tuple(
+                sorted(
+                    {
+                        secs
+                        for raw in stated
+                        if (secs := _lenient_start_secs(raw)) is not None
+                    }
+                )
             )
-            if modifications.start_times
+            if stated
             else None
         )
-        for selected in modifications.selected_trips:
-            if trip_ids := list(selected.trip_ids):
-                found.append(
-                    TripModifications(
-                        trip_ids=trip_ids,
-                        service_dates=dates,
-                        start_secs=starts,
-                        modifications=parsed,
-                    )
+        # One selection per entity: its SelectedTrips together name the
+        # trips its modifications apply to, each once, however many name
+        # it (a SelectedTrips' shape_id, the only thing setting them apart,
+        # is not read).
+        if trip_ids := frozenset(
+            trip_id
+            for selected in modifications.selected_trips
+            for raw in selected.trip_ids
+            if (trip_id := plain_text(raw))
+        ):
+            found.append(
+                TripModifications(
+                    trip_ids=trip_ids,
+                    service_dates=dates,
+                    start_secs=starts,
+                    modifications=parsed,
                 )
+            )
     return found
 
 
 def _lenient_service_date(raw: str) -> date | None:
     """YYYYMMDD to a date; anything else is "not a day this applies to".
 
-    Exactly eight ASCII digits naming a real day: ``strptime`` would read
-    ``2026111`` as 2026-11-01 and apply a detour to the wrong day.
+    Exactly eight ASCII digits naming a real day, read trimmed as every
+    value is (:func:`~._text.plain_text`): ``strptime`` would read
+    ``2026111`` as 2026-11-01 and apply a detour to the wrong day. Blank
+    is None.
     """
+    raw = plain_text(raw) or ""
     if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
         return None
     try:
@@ -655,11 +707,21 @@ def _lenient_service_date(raw: str) -> date | None:
 
 
 def _lenient_start_secs(raw: str) -> int | None:
-    """Return a start_time in seconds; hours may exceed 24, garbage degrades."""
+    """Return a start_time in seconds, or None for none or garbage.
+
+    Hours may exceed 24, but not past what the models' GTFS time (a
+    timedelta, :func:`gtfs_time`) holds: about 24 billion hours, which
+    no service day reaches. Such a start, like any other that doesn't
+    parse, degrades to None (blank is none) rather than overflowing.
+    Read trimmed, as every value is (:func:`~._text.plain_text`).
+    """
+    if (text := plain_text(raw)) is None:
+        return None
     try:
-        return parse_gtfs_time(raw)
+        secs = parse_gtfs_time(text)
     except FeedParseError:
         return None
+    return None if secs is None or secs > _MAX_GTFS_SECS else secs
 
 
 def _measure(position: Any, name: str) -> float | None:
@@ -672,6 +734,52 @@ def _measure(position: Any, name: str) -> float | None:
         return None
     value = float(getattr(position, name))
     return value if math.isfinite(value) else None
+
+
+def _unreadable_measure(position: Any, name: str) -> bool:
+    """Whether a Position states one of its optional numbers unreadably.
+
+    Set, yet not finite: :func:`_measure` reads it as None.
+    """
+    return bool(position.HasField(name)) and not math.isfinite(
+        float(getattr(position, name))
+    )
+
+
+def _vehicle_unreadable(vehicle: gtfs_realtime_pb2.VehiclePosition) -> tuple[str, ...]:
+    """Name the fields a VehiclePosition states but that can't be read.
+
+    Spelled as the spec's fields, from the VehiclePosition message, in the
+    order :class:`VehiclePosition` holds what they become. A position
+    that is no place (a coordinate not finite, a latitude past a pole)
+    lists both coordinates: neither is shown. A bearing, speed or
+    odometer that isn't finite lists itself; so does a start that can't
+    be read (:func:`_unreadable_starts`), and a timestamp no datetime holds
+    (None: the message's stands in only for one not sent). Unset, blank or
+    0 (a timestamp's unset value) is absent, not listed.
+    """
+    position = vehicle.position
+    no_place = vehicle.HasField("position") and (
+        _place(position.latitude, position.longitude) is None
+    )
+    starts = _unreadable_starts(vehicle.trip)
+    return tuple(
+        name
+        for name, unreadable in (
+            ("position.latitude", no_place),
+            ("position.longitude", no_place),
+            ("position.bearing", _unreadable_measure(position, "bearing")),
+            ("position.speed", _unreadable_measure(position, "speed")),
+            ("trip.start_date", "start_date" in starts),
+            ("trip.start_time", "start_time" in starts),
+            ("position.odometer", _unreadable_measure(position, "odometer")),
+            (
+                "timestamp",
+                bool(vehicle.timestamp) and _epoch_to_utc(vehicle.timestamp) is None,
+            ),
+        )
+        if unreadable
+    )
 
 
 def _occupancy_percentage(holder: Any) -> int | None:
@@ -707,8 +815,8 @@ def _carriages(
         return ()
     return tuple(
         CarriageDetail(
-            id=carriage.id or None,
-            label=carriage.label or None,
+            id=plain_text(carriage.id),
+            label=plain_text(carriage.label),
             occupancy_status=vocab_or_none(
                 OccupancyStatus,
                 _pb_enum_name(
@@ -729,12 +837,12 @@ def _alert_images(
     """Every localized variant of an alert image that names a url."""
     return tuple(
         AlertImage(
-            url=localized.url,
-            media_type=localized.media_type or None,
-            language=localized.language or None,
+            url=url,
+            media_type=plain_text(localized.media_type),
+            language=language_tag(localized.language),
         )
         for localized in image.localized_image
-        if localized.url
+        if (url := plain_text(localized.url))
     )
 
 
@@ -748,7 +856,8 @@ def vehicles_from_message(
     """Extract vehicle positions, resolving route via trip when unset.
 
     A vehicle without a timestamp takes the message's: "consumers must use
-    the message timestamp".
+    the message timestamp". One whose own timestamp no datetime holds has
+    None, named in ``unreadable_fields``.
     """
     vehicles: list[VehiclePosition] = []
     sent = feed_timestamp(message)
@@ -758,17 +867,19 @@ def vehicles_from_message(
         vehicle = entity.vehicle
         # Position is optional: a vehicle may say only which trip and stop.
         # A coordinate that isn't finite (a float field can carry NaN or
-        # infinity) makes no position, as in GBFS: no place to show or to
-        # test against a zone. Bearing, speed and odometer are read alone:
-        # the spec doesn't tie them to the fix (speed is measured, bearing
-        # may point at the next stop, odometer is the vehicle's reading).
+        # infinity), or a latitude past a pole, makes no position, as in
+        # GBFS: no place to show or to test against a zone. Bearing, speed
+        # and odometer are read alone: the spec doesn't tie them to the fix
+        # (speed is measured, bearing may point at the next stop, odometer
+        # is the vehicle's reading).
         positioned = (
             vehicle.HasField("position")
-            and math.isfinite(vehicle.position.latitude)
-            and math.isfinite(vehicle.position.longitude)
+            and _place(vehicle.position.latitude, vehicle.position.longitude)
+            is not None
         )
-        route_id = (
-            vehicle.trip.route_id or trip_routes.get(vehicle.trip.trip_id) or None
+        trip_id = plain_text(vehicle.trip.trip_id)
+        route_id = plain_text(vehicle.trip.route_id) or (
+            trip_routes.get(trip_id) if trip_id else None
         )
         occupancy = (
             vocab_or_none(
@@ -806,17 +917,18 @@ def vehicles_from_message(
             if vehicle.HasField("congestion_level")
             else None
         )
+        stop_id = plain_text(vehicle.stop_id)
         vehicles.append(
             VehiclePosition(
-                vehicle_id=vehicle.vehicle.id or None,
-                label=vehicle.vehicle.label or None,
+                vehicle_id=plain_text(vehicle.vehicle.id),
+                label=plain_text(vehicle.vehicle.label),
                 latitude=vehicle.position.latitude if positioned else None,
                 longitude=vehicle.position.longitude if positioned else None,
                 bearing=_measure(vehicle.position, "bearing"),
                 speed=_measure(vehicle.position, "speed"),
                 route_id=route_id,
                 route=routes_by_id.get(route_id) if route_id else None,
-                trip_id=vehicle.trip.trip_id or None,
+                trip_id=trip_id,
                 trip_start_date=_trip_start_date(vehicle.trip),
                 trip_start_time=gtfs_time(_trip_start_secs(vehicle.trip)),
                 occupancy_status=occupancy,
@@ -824,21 +936,43 @@ def vehicles_from_message(
                 carriages=_carriages(vehicle),
                 wheelchair_accessible=_rt_wheelchair(vehicle.vehicle),
                 odometer=_measure(vehicle.position, "odometer"),
-                # Unset, 0 and unrepresentable all read as no timestamp.
-                timestamp=_epoch_to_utc(vehicle.timestamp) or sent,
+                # Unset or 0 (its unset value): the message's stands in.
+                # One no datetime holds is the vehicle's own, unreadable:
+                # None, never the feed's time credited to the vehicle.
+                timestamp=(
+                    _epoch_to_utc(vehicle.timestamp) if vehicle.timestamp else sent
+                ),
                 current_status=current_status,
                 congestion_level=congestion,
-                stop_id=vehicle.stop_id or None,
-                stop=stops_by_id.get(vehicle.stop_id) if vehicle.stop_id else None,
+                stop_id=stop_id,
+                stop=stops_by_id.get(stop_id) if stop_id else None,
                 current_stop_sequence=(
                     vehicle.current_stop_sequence
                     if vehicle.HasField("current_stop_sequence")
                     else None
                 ),
-                license_plate=vehicle.vehicle.license_plate or None,
+                license_plate=plain_text(vehicle.vehicle.license_plate),
+                unreadable_fields=_vehicle_unreadable(vehicle),
             )
         )
     return vehicles
+
+
+def vehicle_run_claims(message: gtfs_realtime_pb2.FeedMessage) -> list[bool]:
+    """Whether each vehicle :func:`vehicles_from_message` reads claims a run.
+
+    In the same order, one per vehicle entity. A vehicle claims the run its
+    trip names: it needs a trip_id, and a start that can be read where it
+    states one -- a vehicle whose start is unreadable names no run
+    (:func:`names_no_run`), so it is on no run's row, though it is still a
+    vehicle where it is.
+    """
+    return [
+        plain_text(entity.vehicle.trip.trip_id) is not None
+        and not names_no_run(entity.vehicle.trip)
+        for entity in message.entity
+        if entity.HasField("vehicle")
+    ]
 
 
 @dataclass(frozen=True)
@@ -930,7 +1064,9 @@ class RealtimeTrip:
     calls: tuple[RealtimeCall, ...]
     replaces: TripUpdateKey | None = None
     # The key realtime names the run by, where it differs from ``replaces``
-    # (an exact_times=0 run's own start): its vehicle names it so.
+    # (an exact_times=0 run's own start): the run shows under that start's
+    # id. Every descriptor -- its vehicle's, an alert's -- names it as
+    # ``replaces``, the repetition whose headway slot holds that start.
     run: TripUpdateKey | None = None
     # A copy's or a schedule run's trip descriptors (a short name also from
     # TripProperties, for any extra trip); unknown (None) otherwise. The
@@ -1156,9 +1292,9 @@ def resolve_trip_predictions(
     """Resolve one trip instance's StopTimeUpdates against its calls.
 
     ``calls`` is the instance's complete ordered call list with its
-    scheduled instants (one materialized repetition's for frequency
-    trips), its untimed GTFS-Flex calls included: an update may name one,
-    and it carries or cuts propagation where it stands. Only what the
+    scheduled instants (one repetition's for frequency trips), its untimed
+    GTFS-Flex calls included: an update may name one, and it carries or
+    cuts propagation where it stands. Only what the
     spec states is predicted, walking the calls in order:
 
     - An event (arrival or departure) an update gives is predicted from its
@@ -1237,15 +1373,51 @@ _Started = (
 def _trip_start_secs(trip: _Started) -> int | None:
     """Parse TripDescriptor.start_time (hours may exceed 24) to seconds.
 
-    Absent or unparseable start_time becomes None: RT payloads are
-    best-effort, so one producer's garbage start_time must degrade to "no
-    repetition addressed" rather than failing the whole message (the same
-    leniency ``_epoch_to_utc`` applies to garbage timestamps).
+    None when absent or blank, and when it doesn't parse or is past what a
+    timedelta holds (:func:`_lenient_start_secs`): one producer's garbage
+    start_time never fails the whole message. The two Nones differ:
+    :func:`names_no_run` tells an unreadable start from an absent one.
     """
-    try:
-        return parse_gtfs_time(trip.start_time)
-    except FeedParseError:
-        return None
+    return _lenient_start_secs(trip.start_time)
+
+
+def names_no_run(trip: _Started) -> bool:
+    """Whether a descriptor states a start that can't be read: it names no run.
+
+    A start_time or start_date that is present (not blank) yet doesn't
+    parse -- or a start_time past what a time holds -- names a run nobody
+    can tell. Applying the descriptor's data to any run could be wrong:
+    not every run, nor the scheduled run an absent start would name. The
+    spec: "If the TripDescriptor does not resolve to a single trip
+    instance ... it is considered an error and the entity containing the
+    erroneous TripDescriptor may be discarded by consumers". A
+    TripUpdate, a vehicle's run claim and an alert selector naming no run
+    are left out; a blank start is an absent one.
+    """
+    return bool(_unreadable_starts(trip))
+
+
+def _unreadable_starts(trip: _Started) -> tuple[str, ...]:
+    """Name the starts a descriptor states but that can't be read.
+
+    ``start_date`` then ``start_time``, each when present (not blank) yet
+    read as None: it doesn't parse, or the time is past what a timedelta
+    holds. A blank or absent start is not listed.
+    """
+    return tuple(
+        name
+        for name, unreadable in (
+            (
+                "start_date",
+                plain_text(trip.start_date) and _trip_start_date(trip) is None,
+            ),
+            (
+                "start_time",
+                plain_text(trip.start_time) and _trip_start_secs(trip) is None,
+            ),
+        )
+        if unreadable
+    )
 
 
 def gtfs_time(secs: int | None) -> timedelta | None:
@@ -1261,20 +1433,15 @@ def whole_seconds(time: timedelta) -> int:
 def _trip_start_date(trip: _Started) -> date | None:
     """Parse TripDescriptor.start_date (``YYYYMMDD``) to a date.
 
-    Absent or garbage start_date becomes None -- the same leniency
-    ``_trip_start_secs`` applies to start_time: one producer's malformed
-    date must degrade to "no service day addressed" (behaving exactly
-    like an absent date downstream) rather than failing the whole
-    message. ASCII digits only; calendar-invalid dates (month 13, day 32,
-    year 0) are garbage too.
+    None when absent or blank, and when garbage -- as
+    ``_trip_start_secs`` reads start_time: one producer's malformed date
+    never fails the whole message, and :func:`names_no_run` tells it from
+    an absent one. Read as a trip modification's service date is
+    (:func:`_lenient_service_date`): ASCII digits only, whitespace around
+    them trimmed; calendar-invalid dates (month 13, day 32, year 0) are
+    garbage too.
     """
-    raw = trip.start_date
-    if len(raw) != _START_DATE_LENGTH or not (raw.isascii() and raw.isdigit()):
-        return None
-    try:
-        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
-    except ValueError:
-        return None
+    return _lenient_service_date(trip.start_date)
 
 
 def feed_timestamp(message: gtfs_realtime_pb2.FeedMessage) -> datetime | None:
@@ -1294,7 +1461,7 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
     arrival = stu.arrival if stu.HasField("arrival") else None
     departure = stu.departure if stu.HasField("departure") else None
     return TripStopUpdate(
-        stop_id=stu.stop_id or None,
+        stop_id=plain_text(stu.stop_id),
         stop_sequence=stu.stop_sequence if stu.HasField("stop_sequence") else None,
         relationship=stu.schedule_relationship,
         arrival=_epoch_to_utc(arrival.time) if arrival is not None else None,
@@ -1308,7 +1475,7 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
             else None
         ),
         assigned_stop_id=(
-            stu.stop_time_properties.assigned_stop_id or None
+            plain_text(stu.stop_time_properties.assigned_stop_id)
             if stu.HasField("stop_time_properties")
             else None
         ),
@@ -1328,29 +1495,37 @@ def _stop_update(stu: gtfs_realtime_pb2.TripUpdate.StopTimeUpdate) -> TripStopUp
 def trip_update_records(
     message: gtfs_realtime_pb2.FeedMessage,
 ) -> list[TripUpdateRecord]:
-    """Parse every TripUpdate entity of a message, in feed order, unmatched."""
+    """Parse every TripUpdate entity of a message, in feed order, unmatched.
+
+    One whose TripDescriptor states an unreadable start names no run
+    (:func:`names_no_run`) and is left out: it neither predicts, cancels
+    nor adds any. A DUPLICATED one whose TripProperties start is
+    unreadable names no copy (:func:`_extra_trips`).
+    """
     records: list[TripUpdateRecord] = []
     for entity in message.entity:
         if not entity.HasField("trip_update"):
             continue
         trip_update = entity.trip_update
         trip = trip_update.trip
+        if names_no_run(trip):
+            continue
         properties = trip_update.trip_properties
         records.append(
             TripUpdateRecord(
-                trip_id=trip.trip_id,
+                trip_id=plain_text(trip.trip_id) or "",
                 start_date=_trip_start_date(trip),
                 start_secs=_trip_start_secs(trip),
-                route_id=trip.route_id or None,
+                route_id=plain_text(trip.route_id),
                 direction_id=(
                     trip.direction_id if trip.HasField("direction_id") else None
                 ),
                 relationship=trip.schedule_relationship,
-                trip_headsign=properties.trip_headsign or None,
-                copy_trip_id=properties.trip_id or None,
+                trip_headsign=plain_text(properties.trip_headsign),
+                copy_trip_id=plain_text(properties.trip_id),
                 copy_start_date=_trip_start_date(properties),
                 copy_start_secs=_trip_start_secs(properties),
-                trip_short_name=properties.trip_short_name or None,
+                trip_short_name=plain_text(properties.trip_short_name),
                 entry=TripUpdateEntry(
                     stop_updates=tuple(
                         _stop_update(stu) for stu in trip_update.stop_time_update
@@ -1358,7 +1533,7 @@ def trip_update_records(
                     delay_seconds=(
                         trip_update.delay if trip_update.HasField("delay") else None
                     ),
-                    vehicle_id=trip_update.vehicle.id or None,
+                    vehicle_id=plain_text(trip_update.vehicle.id),
                     wheelchair_accessible=_rt_wheelchair(trip_update.vehicle),
                 ),
             )
@@ -1617,9 +1792,11 @@ def _first_translation(translated: object) -> str | None:
     language code, that translation is picked". The library has no UI
     language of its own, so its preference, English, stands for both, as
     for GBFS (:func:`~._language.is_preferred_language`: "en-US" is
-    English). A translation without text is no translation. Where none
-    of those exist, the first translation with text: some text over none,
-    as for GBFS. None when there is none.
+    English; a tag is read trimmed, and a blank one is unspecified:
+    :func:`~._language.language_tag`). A translation without text is no
+    translation. Where none of those exist, the first translation with
+    text: some text over none, as for GBFS. None when there is none. The
+    text is read as every value is (:func:`~._text.plain_text`): trimmed.
 
     Text that isn't text is no text either: a message the library parses
     has none (:func:`_parse_feed_message`), but upb hands a proto2
@@ -1627,17 +1804,17 @@ def _first_translation(translated: object) -> str | None:
     itself, and ``str()`` would make the bytes' repr of it.
     """
     usable = [
-        candidate
+        (text, candidate.language)
         for candidate in getattr(translated, "translation", ())
-        if isinstance(candidate.text, str) and candidate.text
+        if (text := plain_text(candidate.text))
     ]
-    for candidate in usable:
-        if is_preferred_language(candidate.language):
-            return str(candidate.text)
-    for candidate in usable:
-        if not candidate.language:
-            return str(candidate.text)
-    return str(usable[0].text) if usable else None
+    for text, language in usable:
+        if is_preferred_language(language):
+            return text
+    for text, language in usable:
+        if language_tag(language) is None:
+            return text
+    return usable[0][0] if usable else None
 
 
 _NOT_YET = datetime.max.replace(tzinfo=UTC) - timedelta(days=2)
@@ -1683,22 +1860,21 @@ def _trip_selector(trip: gtfs_realtime_pb2.TripDescriptor) -> TripSelector | Non
     used ... to specify a route-wide alert". Either way the selector names
     nothing readable.
     """
+    if names_no_run(trip):
+        return None
     start_date = _trip_start_date(trip)
     start_secs = _trip_start_secs(trip)
-    if (trip.start_date and start_date is None) or (
-        trip.start_time and start_secs is None
-    ):
-        return None
-    if not trip.trip_id and (
-        not trip.route_id
+    trip_id, route_id = plain_text(trip.trip_id), plain_text(trip.route_id)
+    if not trip_id and (
+        not route_id
         or not trip.HasField("direction_id")
         or start_date is None
         or start_secs is None
     ):
         return None
     return TripSelector(
-        trip_id=trip.trip_id or None,
-        route_id=trip.route_id or None,
+        trip_id=trip_id,
+        route_id=route_id,
         direction_id=trip.direction_id if trip.HasField("direction_id") else None,
         start_date=start_date,
         start_time=gtfs_time(start_secs),
@@ -1715,7 +1891,8 @@ def _entity_selectors(alert: gtfs_realtime_pb2.Alert) -> tuple[EntitySelector, .
     """
     selectors: list[EntitySelector] = []
     for entity in alert.informed_entity:
-        if entity.HasField("direction_id") and not entity.route_id:
+        route_id = plain_text(entity.route_id)
+        if entity.HasField("direction_id") and not route_id:
             continue
         trip = None
         if entity.HasField("trip"):
@@ -1724,14 +1901,14 @@ def _entity_selectors(alert: gtfs_realtime_pb2.Alert) -> tuple[EntitySelector, .
                 continue
         selectors.append(
             EntitySelector(
-                agency_id=entity.agency_id or None,
-                route_id=entity.route_id or None,
+                agency_id=plain_text(entity.agency_id),
+                route_id=route_id,
                 route_type=entity.route_type if entity.HasField("route_type") else None,
                 direction_id=entity.direction_id
                 if entity.HasField("direction_id")
                 else None,
                 trip=trip,
-                stop_id=entity.stop_id or None,
+                stop_id=plain_text(entity.stop_id),
             )
         )
     return tuple(selectors)
@@ -1746,7 +1923,7 @@ def alerts_from_message(message: gtfs_realtime_pb2.FeedMessage) -> list[ServiceA
         alert = entity.alert
         alerts.append(
             ServiceAlert(
-                id=entity.id,
+                id=plain_text(entity.id) or "",
                 header=_first_translation(alert.header_text),
                 description=_first_translation(alert.description_text),
                 tts_header=_first_translation(alert.tts_header_text),

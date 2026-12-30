@@ -157,15 +157,72 @@ def test_a_selector_with_a_malformed_start_names_nothing() -> None:
     assert alert.trip_ids == ()
 
 
-@pytest.mark.parametrize("start_time", ["8:00", "  ", "08:00:60"])
+@pytest.mark.parametrize(
+    "start_time", ["8:00", "08:00:60", "24000000000:00:00", "99999999999999:00:00"]
+)
 def test_a_selector_with_a_malformed_start_time_names_nothing(
     start_time: str,
 ) -> None:
-    """Likewise a start time that does not parse: the selector must not
+    """Likewise a start time that does not parse, or names an hour past
+    what a time can hold (it raised OverflowError): the selector must not
     widen to every run of the trip."""
     alert = _alert(selectors=[{"trip": {"trip_id": "T1", "start_time": start_time}}])
     assert alert.informed_entities == ()
     assert not alert.applies_to(trip_id="T1")
+
+
+@pytest.mark.parametrize("field", ["start_time", "start_date"])
+@pytest.mark.parametrize("blank", ["", "  ", "\t"])
+def test_a_blank_start_is_no_start(field: str, blank: str) -> None:
+    """A whitespace-only start_time or start_date is an absent one, as it
+    is for a vehicle and a TripUpdate: the selector names the trip's every
+    run (or day), not nothing."""
+    alert = _alert(selectors=[{"trip": {"trip_id": "T1", field: blank}}])
+    [selector] = alert.informed_entities
+    assert selector.trip is not None
+    assert (selector.trip.start_time, selector.trip.start_date) == (None, None)
+    assert alert.applies_to(trip_id="T1")
+    assert alert.applies_to(
+        trip_id="T1", start_date=date(2026, 7, 30), start_time=timedelta(hours=8)
+    )
+
+
+def test_blank_ids_in_a_selector_are_absent() -> None:
+    """A blank route, stop or agency id names none, as an empty one: the
+    selector reads only what it does name. A trip with a blank trip_id
+    names a run only as a trip without one does."""
+    alert = _alert(
+        selectors=[
+            {"route_id": "R1", "stop_id": "  ", "agency_id": "\t"},
+            {"route_id": " ", "direction_id": 0},  # a direction alone: left out
+            {"trip": {"trip_id": "  ", "route_id": "R2"}},  # names no run
+        ]
+    )
+    [selector] = alert.informed_entities
+    assert (selector.route_id, selector.stop_id, selector.agency_id) == (
+        "R1",
+        None,
+        None,
+    )
+    assert alert.applies_to(route_id="R1", stop_id="S9")
+
+
+def test_a_blank_translation_gives_way() -> None:
+    """Blank text is no text, as in GBFS: an English translation of spaces
+    gives way to another usable one, and a blank language code is an
+    unspecified one."""
+    message = gtfs_realtime_pb2.TranslatedString()
+    message.translation.add(text="Retard", language="fr")
+    message.translation.add(text="  ", language="en")
+    message.translation.add(text="Delay", language=" ")
+    full = gtfs_realtime_pb2.FeedMessage()
+    full.header.gtfs_realtime_version = "2.0"
+    entity = full.entity.add(id="a")
+    entity.alert.header_text.CopyFrom(message)
+    entity.alert.description_text.translation.add(text=" \t", language="en")
+    [alert] = alerts_from_message(full)
+    assert alert.header == "Delay"
+    assert alert.description is None
 
 
 def test_the_index_lists_a_trip_runs_route_and_direction() -> None:

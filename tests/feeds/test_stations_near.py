@@ -18,6 +18,7 @@ from aiomobilitydatabase._geo import (
     _BBOX_SAFETY,
     _EARTH_RADIUS_M,
     _M_PER_DEG_LAT,
+    _place,
     _wrapped_longitude,
 )
 from aiomobilitydatabase.feeds import (
@@ -764,23 +765,15 @@ def _batches(
 def _check_widening(
     points: list[tuple[float, float]], latitude: float, longitude: float
 ) -> None:
-    """Every point with a place is yielded once, each farther than every
-    bound before it; one past a pole first; the last bound infinite."""
+    """Every point with a place is yielded once (none past a pole), each
+    farther than every bound before it; the last bound infinite."""
     batches = _batches(PointGrid(points), latitude, longitude)
     assert batches[-1][1] == math.inf
     assert all(bound < math.inf for _batch, bound in batches[:-1])
     flat = [position for batch, _bound in batches for position in batch]
     assert sorted(flat) == [
-        i
-        for i, (lat, lon) in enumerate(points)
-        if math.isfinite(lat) and math.isfinite(lon)
+        i for i, (lat, lon) in enumerate(points) if _place(lat, lon) is not None
     ]
-    off_globe = [
-        i
-        for i, (lat, lon) in enumerate(points)
-        if math.isfinite(lon) and 90 < abs(lat) < math.inf
-    ]
-    assert set(off_globe) <= set(batches[0][0])
     for step, (_batch, bound) in enumerate(batches):
         for later, _ in batches[step + 1 :]:
             for position in later:
@@ -853,17 +846,14 @@ def test_widening_of_an_empty_grid_ends_at_once_or_soon() -> None:
 
 
 @pytest.mark.parametrize(
-    ("latitude", "longitude", "match"),
-    [
-        (math.nan, 0.0, "finite"),
-        (0.0, math.inf, "finite"),
-        (90.5, 0.0, "latitude"),
-        (-1e300, 0.0, "latitude"),
-    ],
+    ("latitude", "longitude"),
+    [(math.nan, 0.0), (0.0, math.inf), (90.5, 0.0), (-1e300, 0.0)],
 )
-def test_widening_needs_a_place(latitude: float, longitude: float, match: str) -> None:
-    with pytest.raises(ValueError, match=match):
-        PointGrid([(0.0, 0.0)]).widening(latitude, longitude)
+def test_widening_from_no_place_yields_nothing(
+    latitude: float, longitude: float
+) -> None:
+    """No point is near a centre that is no place, as for stations_nearest."""
+    assert list(PointGrid([(0.0, 0.0)]).widening(latitude, longitude)) == []
 
 
 def _foot(latitude: float, longitude: float, meridian: float) -> float:

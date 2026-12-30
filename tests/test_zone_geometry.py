@@ -263,6 +263,8 @@ def test_an_inverted_box_is_no_box() -> None:
         pytest.param(Circle(0.0, 0.0, math.nan), id="nan-radius"),
         pytest.param(Circle(math.nan, 0.0, 1e9), id="nan-centre"),
         pytest.param(Circle(95.0, 0.0, 100_000.0), id="off-the-globe"),
+        pytest.param(Circle(-90.5, 0.0, math.inf), id="past-the-south-pole"),
+        pytest.param(Circle(1e300, 0.0, 1e9), id="huge-latitude"),
     ],
 )
 def test_a_circle_holding_no_point_holds_no_feed(zone: Circle) -> None:
@@ -270,16 +272,31 @@ def test_a_circle_holding_no_point_holds_no_feed(zone: Circle) -> None:
     assert feeds_in(zone, [_Feed("mdb-1", _box(-90, 90, -180, 180))]) == []
 
 
-def test_a_feed_the_catalogs_filter_cant_return_is_out() -> None:
-    """A centre off the globe within its radius measures as its mirror
-    across the pole; the feed is near that mirror but outside every box
-    the catalog is asked about, so neither client has it."""
+def test_a_centre_past_a_pole_holds_no_feed_and_has_no_distance() -> None:
+    """A centre past a pole is no place: no feed is in its zone, however
+    near the pole, and no box has a distance from it."""
     zone = Circle(91.0, 0.0, 300_000.0)
-    (box,) = zone.bounding_boxes()
-    assert box.minimum_latitude is not None and box.minimum_latitude > 88.0
-    near_mirror = _Feed("mdb-1", _box(87.5, 88.0, 175, 179))
-    assert great_circle_m(91.0, 0.0, 88.0, 177.0) < zone.radius_m
-    assert feeds_in(zone, [near_mirror]) == []
+    near_pole = _Feed("mdb-1", _box(87.5, 90.0, 175, 179))
+    assert math.isnan(great_circle_m(91.0, 0.0, 88.0, 177.0))
+    assert feeds_in(zone, [near_pole]) == []
+    assert distance_to_box_m(zone, near_pole.bounding_box) is None
+
+
+def test_a_feed_box_past_a_pole_is_read_to_the_pole() -> None:
+    """Latitudes past a pole are no place: a box reaching past one is read
+    as far as the pole, and one wholly past it is no box."""
+    zone = Circle(89.0, 0.0, 200_000.0)
+    reaching = _Feed("mdb-1", _box(89.5, 95.0, -10, 10))
+    past = _Feed("mdb-2", _box(90.5, 95.0, -10, 10))
+    whole = _Feed("mdb-3", _box(-95.0, 95.0, -200, 200))
+    under = _Feed("mdb-4", _box(-95.0, -90.5, -10, 10))
+    assert feeds_in(zone, [reaching, past, whole, under]) == [whole, reaching]
+    assert distance_to_box_m(zone, reaching.bounding_box) == distance_to_box_m(
+        zone, _box(89.5, 90.0, -10, 10)
+    )
+    assert distance_to_box_m(zone, past.bounding_box) is None
+    assert distance_to_box_m(zone, under.bounding_box) is None
+    assert distance_to_box_m(zone, whole.bounding_box) == 0.0
 
 
 def test_a_box_past_180_degrees_is_out_as_the_catalogs_filter_has_it() -> None:

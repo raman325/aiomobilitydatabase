@@ -57,6 +57,7 @@ from aiomobilitydatabase.feeds.rt import (
 )
 from aiomobilitydatabase.feeds.static_index import TripCall
 
+from tests.feeds._blank import as_read
 from tests.feeds.fixtures import (
     ALERTS,
     ALERTS_TRIP_SCOPED,
@@ -105,6 +106,33 @@ async def test_fetch_header_auth(mock_api: MockApi) -> None:
     mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
     await _fetch(mock_api, auth_type=2, api_key_name="X-Api-Key", api_key="secret123")
     assert mock_api.requests[-1].headers.get("X-Api-Key") == "secret123"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-Api-Key": "custom", "x-api-key": "custom2"},
+        {"x-api-key": "custom", "X-API-KEY": "custom2"},
+        {"x-api-key": "custom"},
+    ],
+    ids=["key-name-first", "other-casings", "one-other-casing"],
+)
+async def test_header_auth_replaces_a_custom_header_of_its_name_in_any_casing(
+    mock_api: MockApi, headers: dict[str, str]
+) -> None:
+    """Field names are case-insensitive (RFC 9110 section 5.1): every
+    casing of the key's name among the custom headers is the one field the
+    key goes in, so the producer sees the key, once."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    await _fetch(
+        mock_api,
+        auth_type=2,
+        api_key_name="X-Api-Key",
+        api_key="secret123",
+        headers=headers,
+    )
+    sent = mock_api.requests[-1].headers
+    assert [v for k, v in sent.items() if k.lower() == "x-api-key"] == ["secret123"]
 
 
 async def test_fetch_query_param_auth(mock_api: MockApi) -> None:
@@ -222,8 +250,8 @@ def _extensions() -> dict[str, Any]:
 
     As a module like an agency's realtime extensions would: a string, a
     repeated string, a bytes field, and a message holding a string, a
-    string map and bytes of its own (9000-9999 is GTFS-RT's range for
-    experiments).
+    string map, a string-keyed map of messages holding a string, and
+    bytes of its own (9000-9999 is GTFS-RT's range for experiments).
     """
     pool = descriptor_pool.Default()
     name = "aiomobilitydatabase_test_extensions.proto"
@@ -258,6 +286,25 @@ def _extensions() -> dict[str, Any]:
             type=message,
             label=repeated,
             type_name=".aiomobilitydatabase_test.Extra.TagsEntry",
+        )
+        inner = file.message_type.add(name="Inner")
+        inner.field.add(name="note", number=1, type=string, label=optional)
+        notes = extra.nested_type.add(name="NotesEntry")
+        notes.options.map_entry = True
+        notes.field.add(name="key", number=1, type=string, label=optional)
+        notes.field.add(
+            name="value",
+            number=2,
+            type=message,
+            label=optional,
+            type_name=".aiomobilitydatabase_test.Inner",
+        )
+        extra.field.add(
+            name="notes",
+            number=4,
+            type=message,
+            label=repeated,
+            type_name=".aiomobilitydatabase_test.Extra.NotesEntry",
         )
         for field_name, number, field_type, label, type_name in (
             ("ext_note", 9990, string, optional, None),
@@ -303,6 +350,8 @@ def _with_extension_bytes(field: str, payload: bytes) -> bytes:
             extra.blob = placeholder.encode()
         elif field == "ext_extra.tags.key":
             extra.tags[placeholder] = "v"
+        elif field == "ext_extra.notes.value.note":
+            extra.notes["k"].note = placeholder
         else:
             extra.tags["k"] = placeholder
     raw = message.SerializeToString()
@@ -318,6 +367,7 @@ def _with_extension_bytes(field: str, payload: bytes) -> bytes:
         ("ext_extra.note", True),
         ("ext_extra.tags.key", True),
         ("ext_extra.tags.value", True),
+        ("ext_extra.notes.value.note", True),
         ("ext_blob", False),  # bytes are bytes by definition
         ("ext_extra.blob", False),
     ],
@@ -327,7 +377,8 @@ def test_strings_in_registered_extensions_are_checked_and_bytes_are_not(
 ) -> None:
     """A registered extension's strings are the feed's strings: one that
     isn't UTF-8 refuses the message, however deep (a message extension, a
-    map's keys and values). A bytes field may hold any bytes."""
+    map's keys and values, a string inside a map's message values). A
+    bytes field may hold any bytes."""
     invalid = _with_extension_bytes(field, b"\xff\xfe\xfd")
     message = gtfs_realtime_pb2.FeedMessage()
     try:
@@ -367,6 +418,7 @@ cases += [
         ("ext_extra.note", True),
         ("ext_extra.tags.key", True),
         ("ext_extra.tags.value", True),
+        ("ext_extra.notes.value.note", True),
         ("ext_blob", False),
         ("ext_extra.blob", False),
     )
@@ -773,6 +825,130 @@ async def test_a_query_auth_feed_is_revalidated_conditionally(
     assert all(r.query["k"] == "v" for r in mock_api.requests)
 
 
+@pytest.mark.parametrize(
+    ("query", "name", "key", "sent"),
+    [
+        pytest.param("?k=PLACEHOLDER", "k", "v", "k=v", id="placeholder"),
+        # Every value of the name goes; the key stands where the first did.
+        pytest.param("?a=1&k=x&b=2&k=y", "k", "v", "a=1&k=v&b=2", id="repeated"),
+        pytest.param("?a=1", "k", "v", "a=1&k=v", id="absent"),
+        pytest.param("", "k", "v", "k=v", id="no-query"),
+        pytest.param("?a=1&", "k", "v", "a=1&k=v", id="trailing-separator"),
+        # Every other part goes as yarl parsed the URL, not rewritten again:
+        # yarl's own normalization (an escaped unreserved character decoded,
+        # a stray % escaped) is all that changes it.
+        pytest.param(
+            "?a=%7e&b=%zz&k=PH", "k", "v", "a=~&b=%25zz&k=v", id="yarl-normalized"
+        ),
+        pytest.param("?flag&k=PH", "k", "v", "flag&k=v", id="flag-without-value"),
+        pytest.param("?a=b%20c&d=e+f&k=PH", "k", "v", "a=b%20c&d=e+f&k=v", id="space"),
+        pytest.param("?a=1;b=2&k=PH", "k", "v", "a=1;b=2&k=v", id="semicolon"),
+        # A part names the key by its decoded name, as yarl reads it.
+        pytest.param("?k%26=PH&a=1", "k&", "v", "k%26=v&a=1", id="encoded-name"),
+        pytest.param("?k+y=PH&k%20y=x", "k y", "v", "k+y=v", id="spaced-name"),
+        # The key itself is encoded as a query value.
+        pytest.param("?a=1", "k", "a b&c", "a=1&k=a+b%26c", id="encoded-key"),
+    ],
+)
+async def test_a_query_auth_key_replaces_its_name_in_the_url_and_revalidates(
+    mock_api: MockApi, query: str, name: str, key: str, sent: str
+) -> None:
+    """The producer URL already names the key's parameter: the key replaces
+    it, so the producer sees one value, the key -- as a header key replaces
+    a custom header of its name -- and every other part of the query as
+    the producer wrote it, on the request line. The validators kept from
+    that answer name the URL as sent, so the next request carries them."""
+    url = mock_api.url("/rt") + query
+    fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
+    mock_api.get("/rt", status=304, headers=fresh)
+    cache: FreshnessCache[gtfs_realtime_pb2.FeedMessage] = FreshnessCache()
+    async with aiohttp.ClientSession() as session:
+        fetch = partial(
+            fetch_feed_message,
+            session,
+            url,
+            auth_type=1,
+            api_key_name=name,
+            api_key=key,
+        )
+        first = await cache.get(url, fetch)
+        assert await cache.get(url, fetch) is first
+    assert [r.headers.get("If-None-Match") for r in mock_api.requests] == [
+        None,
+        '"v1"',
+    ]
+    assert [r.raw_query for r in mock_api.requests] == [sent, sent]
+
+
+@pytest.mark.parametrize("auth_type", [1, 2])
+@pytest.mark.parametrize("name", ["", "  ", "\x01", "\x1f\t"])
+async def test_a_blank_key_name_sends_the_request_without_the_key(
+    mock_api: MockApi, auth_type: int, name: str
+) -> None:
+    """A blank api_key_parameter_name names no parameter or header, as an
+    absent one: the request goes out as the URL names it, no key on it."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    async with aiohttp.ClientSession() as session:
+        await fetch_feed_message(
+            session,
+            mock_api.url("/rt") + "?a=1",
+            auth_type=auth_type,
+            api_key_name=name,
+            api_key="secret",
+        )
+    (request,) = mock_api.requests
+    assert request.raw_query == "a=1"
+    assert "secret" not in request.headers.values()
+
+
+async def test_a_key_name_of_other_unicode_whitespace_names_a_place(
+    mock_api: MockApi,
+) -> None:
+    """Blank is only characters at or below U+0020: a name of U+3000 names
+    a query parameter, so the key goes out under it. It names no header
+    (no RFC 9110 token), so a header source refuses the request before
+    anything is sent."""
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB)
+    async with aiohttp.ClientSession() as session:
+        await fetch_feed_message(
+            session,
+            mock_api.url("/rt"),
+            auth_type=1,
+            api_key_name="\u3000",
+            api_key="secret",
+        )
+        with pytest.raises(SourceConnectionError, match="no header field name"):
+            await fetch_feed_message(
+                session,
+                mock_api.url("/rt"),
+                auth_type=2,
+                api_key_name="\u3000",
+                api_key="secret",
+            )
+    (request,) = mock_api.requests
+    assert request.raw_query == "%E3%80%80=secret"
+
+
+async def test_a_url_with_a_fragment_revalidates(mock_api: MockApi) -> None:
+    """A fragment is no part of the resource (RFC 9110 section 7.1) and is
+    never sent: validators kept from the answer revalidate a URL that has
+    one."""
+    url = mock_api.url("/rt") + "#vehicles"
+    fresh = {"ETag": '"v1"', "Cache-Control": "no-cache"}
+    mock_api.get("/rt", body=VEHICLE_POSITIONS, content_type=PB, headers=fresh)
+    mock_api.get("/rt", status=304, headers=fresh)
+    cache: FreshnessCache[gtfs_realtime_pb2.FeedMessage] = FreshnessCache()
+    async with aiohttp.ClientSession() as session:
+        fetch = partial(fetch_feed_message, session, url)
+        first = await cache.get(url, fetch)
+        assert await cache.get(url, fetch) is first
+    assert [r.headers.get("If-None-Match") for r in mock_api.requests] == [
+        None,
+        '"v1"',
+    ]
+
+
 async def test_a_credentialed_fetch_revalidates_across_origins(
     mock_api: MockApi,
 ) -> None:
@@ -1004,11 +1180,17 @@ def test_trip_updates_cancellation_wins_regardless_of_entity_order(
 def test_trip_updates_start_time_keys() -> None:
     """TripDescriptor.start_time becomes the start_secs key component:
     parsed for trip entries AND cancellations (>24:00:00 supported), while
-    a garbage start_time degrades to None instead of failing the message.
+    a garbage start_time names no run -- the update is left out (it never
+    falls back to the scheduled run) -- instead of failing the message.
     """
     msg = gtfs_realtime_pb2.FeedMessage()
     msg.header.gtfs_realtime_version = "2.0"
-    cases = [("F1", "06:10:00"), ("F2", "25:00:00"), ("F3", "not-a-time")]
+    cases = [
+        ("F1", "06:10:00"),
+        ("F2", "25:00:00"),
+        ("F3", "not-a-time"),
+        ("F4", "  "),  # blank: absent
+    ]
     for i, (trip_id, start_time) in enumerate(cases):
         entity = msg.entity.add()
         entity.id = f"tu-{i}"
@@ -1024,11 +1206,17 @@ def test_trip_updates_start_time_keys() -> None:
     cancel.trip_update.trip.schedule_relationship = (
         gtfs_realtime_pb2.TripDescriptor.CANCELED
     )
+    garbage_cancel = msg.entity.add(id="tu-cancel-garbage")
+    garbage_cancel.trip_update.trip.trip_id = "F2"
+    garbage_cancel.trip_update.trip.start_time = "6:20"
+    garbage_cancel.trip_update.trip.schedule_relationship = (
+        gtfs_realtime_pb2.TripDescriptor.CANCELED
+    )
     updates = trip_updates_from_message(msg)
     assert set(updates.trips) == {
         ("F1", None, 22200),
         ("F2", None, 90000),
-        ("F3", None, None),
+        ("F4", None, None),
     }
     assert updates.canceled_trips == {("F1", None, 22800)}
 
@@ -1036,8 +1224,9 @@ def test_trip_updates_start_time_keys() -> None:
 def test_trip_updates_start_date_keys() -> None:
     """TripDescriptor.start_date becomes the start_date key component:
     parsed for trip entries AND cancellations, while garbage (bad length,
-    non-digits, calendar-invalid dates) degrades to None -- behaving
-    exactly like an absent date -- instead of failing the message.
+    non-digits, calendar-invalid dates) names no run -- the update is left
+    out, never read as an absent date -- instead of failing the message. A
+    blank date is an absent one.
     """
     msg = gtfs_realtime_pb2.FeedMessage()
     msg.header.gtfs_realtime_version = "2.0"
@@ -1047,6 +1236,7 @@ def test_trip_updates_start_date_keys() -> None:
         ("D3", "2026073"),  # wrong length
         ("D4", "2026073a"),  # non-digit
         ("D5", ""),  # absent
+        ("D6", " "),  # blank: absent
     ]
     for i, (trip_id, start_date) in enumerate(cases):
         entity = msg.entity.add()
@@ -1068,10 +1258,8 @@ def test_trip_updates_start_date_keys() -> None:
     updates = trip_updates_from_message(msg)
     assert set(updates.trips) == {
         ("D1", date(2026, 7, 30), None),
-        ("D2", None, None),
-        ("D3", None, None),
-        ("D4", None, None),
         ("D5", None, None),
+        ("D6", None, None),
     }
     assert updates.canceled_trips == {("D1", date(2026, 7, 31), 22200)}
 
@@ -1726,15 +1914,28 @@ def test_lenient_start_secs(raw: str, expected: int | None) -> None:
     assert _lenient_start_secs(raw) == expected
 
 
-def test_trip_modifications_without_modifications_is_skipped() -> None:
-    """An entity selecting trips but describing no change is not a detour."""
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_trip_modifications_with_no_readable_modification_are_kept(
+    unreadable: bool,
+) -> None:
+    """An entity naming trips and dates is assigned them, whatever it does
+    to them: with no modification, or only one whose end selector is sent
+    empty (which names no span), it is kept with none, and changes nothing.
+    """
     message = gtfs_realtime_pb2.FeedMessage()
     message.header.gtfs_realtime_version = "2.0"
     entity = message.entity.add()
     entity.id = "empty-mod"
     entity.trip_modifications.selected_trips.add().trip_ids.append("T1")
     entity.trip_modifications.service_dates.append("20260730")
-    assert trip_modifications_from_message(message) == []
+    if unreadable:
+        modification = entity.trip_modifications.modifications.add()
+        modification.start_stop_selector.stop_sequence = 2
+        modification.end_stop_selector.SetInParent()  # sent, but empty
+    [found] = trip_modifications_from_message(message)
+    assert found.trip_ids == {"T1"}
+    assert found.service_dates == {date(2026, 7, 30)}
+    assert found.modifications == []
 
 
 def test_trip_modifications_without_selected_trips_is_skipped() -> None:
@@ -1749,6 +1950,26 @@ def test_trip_modifications_without_selected_trips_is_skipped() -> None:
     entity.trip_modifications.selected_trips.add()  # no trip_ids
     entity.trip_modifications.service_dates.append("20260730")
     assert trip_modifications_from_message(message) == []
+
+
+def test_trip_modifications_are_one_selection_per_entity() -> None:
+    """An entity's SelectedTrips groups together name its trips, each once:
+    a trip two groups name is one trip of one selection, not two records
+    that would each detour it.
+    """
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    entity = message.entity.add()
+    entity.id = "two-groups"
+    modification = entity.trip_modifications.modifications.add()
+    modification.start_stop_selector.stop_sequence = 1
+    modification.propagated_modification_delay = 60
+    entity.trip_modifications.selected_trips.add().trip_ids.extend(["P", "Q"])
+    entity.trip_modifications.selected_trips.add().trip_ids.append("P")
+    entity.trip_modifications.service_dates.append("20260730")
+    [found] = trip_modifications_from_message(message)
+    assert found.trip_ids == {"P", "Q"}
+    assert len(found.modifications) == 1
 
 
 @pytest.mark.parametrize("dates", [(), ("not-a-date",)])
@@ -1795,11 +2016,14 @@ def _message_with_text(raw: bytes) -> gtfs_realtime_pb2.FeedMessage:
 @given(raw=st.binary(min_size=1, max_size=8))
 def test_translated_text_is_the_text_its_octets_spell_or_none(raw: bytes) -> None:
     """A translation whose octets aren't UTF-8 is no text: the bytes' repr
-    ("b'\\x80'") was returned as a stop's name and an alert's header."""
+    ("b'\\x80'") was returned as a stop's name and an alert's header.
+    Blank text (characters at or below U+0020 only) is no text either."""
     try:
         expected: str | None = raw.decode("utf-8")
     except UnicodeDecodeError:
         expected = None
+    if expected is not None:
+        expected = as_read(expected)  # trimmed, and None when blank
     message = _message_with_text(raw)
     assert stops_from_message(message)["S1"].name == expected
     [alert] = alerts_from_message(message)

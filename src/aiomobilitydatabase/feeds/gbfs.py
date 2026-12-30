@@ -6,18 +6,20 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
+from .._geo import _position as _published
 from .._http import CREDENTIAL_HEADERS
 from .._json import loads as json_loads
 from ._documents import cached_document
 from ._freshness import FreshnessCache
 from ._frozen import FrozenDict
-from ._language import is_preferred_language
-from ._numbers import ascii_number
+from ._language import is_preferred_language, language_tag
+from ._numbers import EXACT_CONTEXT, ascii_number, exact_number, past_limit
 from ._redirects import basic_credentials, same_origin
+from ._text import plain_text
 from ._urls import _require_http_url  # deliberate friend access: shared guard
 from ._vocab import vocab_or_none
 from .exceptions import (
@@ -73,10 +75,23 @@ class _Fractional(float):
     """A JSON number whose double is whole though the number isn't.
 
     ``1.0000000000000001`` reads as the double 1.0: a number all the same,
-    but no count, id or Boolean, which only a whole number is.
+    but no count, id or Boolean, which only a whole number is. ``exact`` is
+    the number as written, for a limit its double may sit on: the double
+    of ``90.0000000000000001`` is the pole, but the number is past it.
     """
 
-    __slots__ = ()
+    __slots__ = ("exact",)
+    exact: Decimal
+
+    def __new__(cls, double: float, exact: Decimal) -> Self:
+        """Hold ``double``, the nearest double to ``exact``."""
+        number = super().__new__(cls, double)
+        number.exact = exact
+        return number
+
+    def __getnewargs__(self) -> tuple[float, Decimal]:  # type: ignore[override]
+        """Copy and pickle with the exact value too."""
+        return float(self), self.exact
 
 
 def _json_number(text: str) -> int | float:
@@ -85,15 +100,28 @@ def _json_number(text: str) -> int | float:
     A whole one (``7.0``, ``1e2``, ``9007199254740993.0``) is the integer
     its digits spell, which its double may not be past 2**53; one whose
     double is whole only by rounding is :class:`_Fractional`. Anything
-    else is its double, as ``json`` reads it.
+    else is its double, as ``json`` reads it. An exponent too large for
+    Decimal (past about 10**18) leaves a double of 0.0 (one of inf isn't
+    whole): zero digits are 0, at any exponent; other digits are a
+    fraction too small for any double, :class:`_Fractional` 0.0. Read in
+    :data:`._numbers.EXACT_CONTEXT`, so the thread's own decimal context
+    -- which may not trap InvalidOperation -- never changes the reading.
     """
     double = float(text)
     if not double.is_integer():  # a fraction, or past every double
         return double
-    exact = Decimal(text)
-    if exact == exact.to_integral_value():
+    try:
+        exact = Decimal(text, EXACT_CONTEXT)
+    except InvalidOperation:
+        digits = text.partition("e")[0].partition("E")[0]
+        if not digits.strip("-0."):
+            return 0
+        written = exact_number(text)  # a signed zero: no double is nearer
+        assert written is not None  # JSON's grammar is within ASCII numbers'
+        return _Fractional(double, written)
+    if exact == exact.to_integral_value(context=EXACT_CONTEXT):
         return int(exact)
-    return _Fractional(double)
+    return _Fractional(double, exact)
 
 
 _MALFORMED = object()  # json_loads refused the body
@@ -120,8 +148,9 @@ def _record_id(value: Any) -> str | None:
     ``str(value)`` would synthesize the literal id ``"None"`` for an
     id-less record — and those synthetic ids COLLIDE across records,
     corrupting any consumer that keys on them (an entity registry, say).
-    A blank id collides identically, so it is None too. Same motivation
-    as :func:`_localized`: never surface a stringified None. GBFS ids are
+    A blank id (empty or spaces only) collides identically, so it is
+    None too (:func:`~._text.plain_text`). Same motivation as
+    :func:`_localized`: never surface a stringified None. GBFS ids are
     strings; a number is read as one -- JSON has one number type, so
     ``7.0`` is the id ``"7"``, as ``7`` is -- but a boolean, object, array
     or non-finite number (``NaN`` would make every such id ``"nan"``) is
@@ -139,7 +168,7 @@ def _record_id(value: Any) -> str | None:
             value = int(value)
     if isinstance(value, bool) or not isinstance(value, str | int | float):
         return None
-    return str(value) or None
+    return plain_text(str(value))
 
 
 def _localized(value: Any) -> str | None:
@@ -174,7 +203,8 @@ def _version_key(version: str | None) -> tuple[tuple[int, ...], int, str, int]:
     also reads other scripts' digits, spaces and ``_`` grouping, so a
     corrupt "\uff13.0" would sort as 3.0.
     """
-    match = _VERSION.fullmatch(version) if isinstance(version, str) else None
+    text = plain_text(version)  # read as every value is: trimmed
+    match = _VERSION.fullmatch(text) if text is not None else None
     if match is None:
         return _NO_VERSION
     numbers, label, number = match.groups()
@@ -194,17 +224,23 @@ def _rental_uris(value: Any) -> Mapping[str, str] | None:
 
     Identical shape in 2.x and 3.x (``android``/``ios``/``web`` keys on
     station_information rows and free_bike_status/vehicle_status rows).
-    Keys are kept as provided; non-string and blank URI values are dropped
-    rather than coerced, and anything that isn't a non-empty object
-    (absent, null, wrong type, or no usable URI left) is None.
+    Keys and URIs are read as every value is (:func:`_plain_text`:
+    trimmed); a pair with a blank key or a non-string or blank URI is
+    dropped rather than coerced, and anything that isn't a non-empty
+    object (absent, null, wrong type, or no usable URI left) is None.
     """
     if not isinstance(value, dict):
         return None
-    uris = {str(key): uri for key, uri in value.items() if _plain_text(uri) is not None}
+    uris = {
+        name: text
+        for key, uri in value.items()
+        if (name := _plain_text(key)) is not None
+        and (text := _plain_text(uri)) is not None
+    }
     return FrozenDict(uris) if uris else None
 
 
-def _coordinate(value: Any) -> float | None:
+def _coordinate(value: Any, limit: int | None = None) -> float | None:
     """Normalize one ``lat``/``lon`` cell to a finite float, else None (unknown).
 
     :func:`~.geo.in_circle` compares the value and takes its cosine, so a
@@ -212,16 +248,62 @@ def _coordinate(value: Any) -> float | None:
     False; both are UNKNOWN instead. Numeric strings are accepted because
     producers ship them, and an integer literal too large for a float
     (JSON allows one of any size) is UNKNOWN rather than an OverflowError.
+
+    Given a ``limit``, a value past ``[-limit, limit]`` as written is None
+    too, as stops.txt refuses the same cell: ``90.0000000000000001`` is
+    past the pole, though its double is 90.0 (see
+    :func:`._numbers.past_limit`).
     """
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         return None
     if isinstance(value, str):
-        return ascii_number(value)  # float() alone takes other scripts' digits
-    try:
-        coordinate = float(value)
-    except (OverflowError, ValueError):
+        coordinate = ascii_number(value)  # float() alone takes other scripts' digits
+    else:
+        try:
+            coordinate = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(coordinate):
+            return None
+    if coordinate is None or limit is None:
+        return coordinate
+    if past_limit(coordinate, limit, lambda: _written(value)):
         return None
-    return coordinate if math.isfinite(coordinate) else None
+    return coordinate
+
+
+def _written(value: int | float | str) -> Decimal | None:
+    """Return a coordinate cell's number exactly, as written."""
+    if isinstance(value, str):
+        return exact_number(value)
+    if isinstance(value, _Fractional):
+        return value.exact
+    return Decimal(value)  # an int, or a double that is what was written
+
+
+def _position(row: Mapping[str, Any]) -> tuple[float, float] | None:
+    """Return a row's ``lat``/``lon`` as given, or None for no position.
+
+    None when either cell is unknown (:func:`_coordinate`: half a position
+    is no position) or the two are no place (a latitude past a pole, see
+    :func:`~.geo.in_circle`): no place to show or to test against a zone.
+    """
+    latitude = _coordinate(row.get("lat"), 90)  # a longitude wraps: no limit
+    return _published(latitude, _coordinate(row.get("lon")))
+
+
+def _stated_position(
+    row: Mapping[str, Any], found: tuple[float, float] | None
+) -> tuple[str, ...]:
+    """Name each of a row's ``lat``/``lon`` it states but that isn't shown.
+
+    ``found`` is the row's :func:`_position`. Without one, a coordinate
+    the row states (:func:`_unreadable`) is unreadable: not a finite
+    number, part of a position that is no place, or half a position.
+    ``lat`` before ``lon``.
+    """
+    latitude, longitude = found or (None, None)
+    return _unreadable(row, {"lat": latitude, "lon": longitude})
 
 
 def _vehicle_types(value: Any) -> Mapping[str, int] | None:
@@ -268,7 +350,8 @@ def _reported_at(value: Any) -> datetime | None:
             return datetime.fromtimestamp(value, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(value, str) and (match := _RFC3339.fullmatch(value)) is not None:
+    text = plain_text(value)  # read as every value is: trimmed
+    if text is not None and (match := _RFC3339.fullmatch(text)) is not None:
         day, clock, fraction, offset = match.groups()
         if clock.endswith(":60"):
             clock = clock[:-2] + "59"
@@ -298,32 +381,41 @@ def _iso_date(value: Any) -> date | None:
     """Parse a GBFS ``YYYY-MM-DD`` cell, degrading to None on anything else.
 
     Only that form: ISO 8601's basic (``20260115``) and week dates aren't.
+    Read trimmed, as every value is (:func:`_plain_text`).
     """
-    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+    text = plain_text(value)
+    if text is None or not _ISO_DATE.fullmatch(text):
         return None
     try:
-        return date.fromisoformat(value)
+        return date.fromisoformat(text)
     except ValueError:
         return None
 
 
 def _languages(data: Mapping[str, Any]) -> list[str]:
-    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string)."""
+    """GBFS 3.0 ``languages`` (array) or 2.x ``language`` (single string).
+
+    Each tag read as every tag is (:func:`~._language.language_tag`):
+    trimmed, and a blank one is none.
+    """
     raw = data.get("languages")
     if isinstance(raw, list):
-        return [item for item in raw if isinstance(item, str) and item]
-    single = data.get("language")
-    return [single] if isinstance(single, str) and single else []
+        return [tag for item in raw if (tag := language_tag(item))]
+    single = language_tag(data.get("language"))
+    return [single] if single else []
 
 
 def _plain_text(value: Any) -> str | None:
-    """Return a verbatim string cell; blank or non-string degrades to None.
+    """Return a string value, trimmed; blank or non-string degrades to None.
 
-    Blank is empty or whitespace only: a name, address or URL of nothing
-    but spaces is no text (as a blank GTFS stop name is no name). Text
-    with content is kept as the feed gives it, spacing included.
+    The one rule for every feed (:func:`~._text.plain_text`), as a static
+    cell is read: the spaces around a value are no part of it, so an id,
+    a date or a URL reads as without them and a name keeps only the
+    spacing inside it. Blank is empty or spaces only: a name, address or
+    URL of nothing but spaces is no text, as a blank GTFS stop name is no
+    name.
     """
-    return value if isinstance(value, str) and value.strip() else None
+    return plain_text(value)
 
 
 def _count(value: Any) -> int | None:
@@ -421,16 +513,20 @@ def _as_bool(value: Any) -> bool | None:
 def _unreadable(row: Mapping[str, Any], read: Mapping[str, object]) -> tuple[str, ...]:
     """Name the fields ``row`` states but that were read as None.
 
-    A field the row leaves out (or sets to JSON null) is absent, not
+    A field the row leaves out, sets to JSON null or gives as blank text
+    (empty or spaces only: :func:`~._text.plain_text`) is absent, not
     unreadable: only a value present yet unknown to this library -- an
     enumeration value a newer GBFS adds, a Datetime naming no instant, or
     no string at all -- is listed.
     """
     return tuple(
-        name
-        for name, value in read.items()
-        if value is None and row.get(name) is not None
+        name for name, value in read.items() if value is None and _states(row.get(name))
     )
+
+
+def _states(value: Any) -> bool:
+    """Whether a row's cell states a value: not null, not blank text."""
+    return value is not None and (not isinstance(value, str) or bool(plain_text(value)))
 
 
 def _ttl_seconds(value: Any) -> float | None:
@@ -489,10 +585,8 @@ def _endpoints_from_discovery(document: Any) -> dict[str, str]:
     """Resolve the name->url endpoint table from a GBFS discovery document.
 
     GBFS 3.x publishes ``data.feeds`` directly; 2.x nests the feed list
-    under language codes (``data.en.feeds``) — prefer the library's
-    language preference and otherwise take the first language block whose
-    feeds yield a usable name/url pair, mirroring the fallback order of
-    :func:`_localized`.
+    under language codes (``data.en.feeds``), of which one language's
+    feeds are read (:func:`_one_language`, as for a catalog record).
     The result feeds the same endpoint table the catalog path builds from
     version metadata, so every handle method works identically after this.
 
@@ -502,32 +596,77 @@ def _endpoints_from_discovery(document: Any) -> dict[str, str]:
     surface as a KeyError/TypeError to a caller.
     """
     data = document.get("data") if isinstance(document, Mapping) else None
-    lists: list[list[Any]] = []
+    blocks: list[tuple[object, list[Any]]] = []
     if isinstance(data, Mapping):
         feeds = data.get("feeds")
         if isinstance(feeds, list):
-            lists = [feeds]
-        else:  # 2.x language-keyed layout: preferred languages first
+            blocks = [(None, feeds)]
+        else:  # 2.x language-keyed layout
             blocks = [
-                (is_preferred_language(tag), block["feeds"])
+                (tag, block["feeds"])
                 for tag, block in data.items()
                 if isinstance(block, Mapping) and isinstance(block.get("feeds"), list)
             ]
-            lists = [feeds for preferred, feeds in blocks if preferred]
-            lists += [feeds for preferred, feeds in blocks if not preferred]
-    # The first block that yields a usable pair: one listing nothing usable
-    # (an empty "en" beside a full "fr") names no endpoints to prefer.
-    for feeds in lists:
-        endpoints = {
-            feed["name"]: feed["url"]
-            for feed in feeds
-            if isinstance(feed, Mapping)
-            and _plain_text(feed.get("name"))
-            and _plain_text(feed.get("url"))
-        }
-        if endpoints:
-            return endpoints
+    tables: dict[object, dict[str, str]] = {}
+    for tag, feeds in blocks:
+        table = tables.setdefault(tag, {})
+        for feed in feeds:
+            if isinstance(feed, Mapping):
+                _add_endpoint(table, feed.get("name"), feed.get("url"))
+    if endpoints := _one_language(tables):
+        return endpoints
     raise FeedParseError("GBFS discovery document lists no usable feeds")
+
+
+def _add_endpoint(table: dict[str, str], name: object, url: object) -> None:
+    """Add one listed endpoint to ``table``, if its name and url are text."""
+    if (name := _plain_text(name)) is not None and (url := _plain_text(url)):
+        table[name] = url
+
+
+def _one_language(tables: Mapping[object, dict[str, str]]) -> dict[str, str]:
+    """Return one language's endpoint table, from one per language listed.
+
+    GBFS 2.x lists every feed once per language the system publishes, and
+    one language's set is read, never a mix of two: the library's
+    preferred language, else the language whose table -- the untagged
+    endpoints below joined in -- holds the most distinct endpoint names,
+    then the tag first in sorted order. The same order tells several
+    preferred tags ("en", "en-US") apart, so the listing order never
+    picks one. A language listing nothing usable (an empty "en" beside a
+    full "fr") offers nothing to prefer.
+
+    Tags are read as every tag is (:func:`~._language.language_tag`): " en"
+    and "en" are one language, their tables merged. Endpoints listed with
+    no language (none, or a blank tag) are no language of their own.
+    MobilityData's catalog adds ``gbfs`` that way to a 2.x version whose
+    gbfs.json doesn't list itself, and drops a tag it can't read to none.
+    They join the language read, whose own entries win, and are read alone
+    only when no language lists any (every 3.x table). ``{}`` when
+    nothing usable is listed.
+    """
+    shared: dict[str, str] = {}
+    merged: dict[str, dict[str, str]] = {}
+    # Tables merge in a fixed order (None first, then the keys sorted as
+    # text), so two naming one endpoint differently never depend on listing
+    # order: of " en" and "en", "en"'s entry wins.
+    for key in sorted(tables, key=lambda key: (key is not None, str(key))):
+        tag = language_tag(key)
+        if tag is None:
+            shared.update(tables[key])
+        else:
+            merged.setdefault(tag, {}).update(tables[key])
+    languages = {tag: table for tag, table in merged.items() if table}
+    if not languages:
+        return dict(shared)
+    preferred = [tag for tag in languages if is_preferred_language(tag)]
+
+    def merged_size(tag: str) -> int:
+        own = languages[tag]
+        return len(shared) + sum(1 for name in own if name not in shared)
+
+    best = min(preferred or languages, key=lambda tag: (-merged_size(tag), tag))
+    return {**shared, **languages[best]}
 
 
 class GbfsFeedHandle:
@@ -573,13 +712,13 @@ class GbfsFeedHandle:
         # endpoints, so the catalog's listing order never picks the winner.
         ranked: list[tuple[tuple[Any, ...], dict[str, str]]] = []
         for version in feed.versions or []:
-            endpoints = {
-                endpoint.name: endpoint.url
-                for endpoint in (version.endpoints or [])
-                if endpoint.name and endpoint.url
-            }
-            if endpoints:
-                text = version.version if isinstance(version.version, str) else ""
+            # A 2.x version lists each endpoint once per language.
+            tables: dict[object, dict[str, str]] = {}
+            for endpoint in version.endpoints or []:
+                table = tables.setdefault(endpoint.language, {})
+                _add_endpoint(table, endpoint.name, endpoint.url)
+            if endpoints := _one_language(tables):
+                text = plain_text(version.version) or ""
                 rank = (_version_key(version.version), text, sorted(endpoints.items()))
                 ranked.append((rank, endpoints))
         best = max(ranked, key=lambda item: item[0])[1] if ranked else {}
@@ -864,10 +1003,8 @@ class GbfsFeedHandle:
         status_by_id = {_record_id(row.get("station_id")): row for row in status_rows}
         stations: list[GbfsStation] = []
         for info in info_rows:
-            latitude = _coordinate(info.get("lat"))
-            longitude = _coordinate(info.get("lon"))
-            if latitude is None or longitude is None:
-                latitude = longitude = None  # half a position is no position
+            found = _position(info)
+            latitude, longitude = found or (None, None)
             if zone is not None and (
                 latitude is None
                 or longitude is None
@@ -916,6 +1053,7 @@ class GbfsFeedHandle:
                         status.get("vehicle_types_available")
                     ),
                     rental_uris=_rental_uris(info.get("rental_uris")),
+                    unreadable_fields=_stated_position(info, found),
                 )
             )
         return stations
@@ -928,7 +1066,7 @@ class GbfsFeedHandle:
             return {}
         rows = _rows(await self._document("station_information", endpoints), "stations")
         return {
-            station_id: (_coordinate(row.get("lat")), _coordinate(row.get("lon")))
+            station_id: _position(row) or (None, None)
             for row in rows
             if (station_id := _record_id(row.get("station_id"))) is not None
         }
@@ -971,21 +1109,16 @@ class GbfsFeedHandle:
             raise
         station_at = (
             await self._station_positions(endpoints)
-            if zone is not None
-            and any(
-                _coordinate(row.get("lat")) is None
-                or _coordinate(row.get("lon")) is None
-                for row in rows
-            )
+            if zone is not None and any(_position(row) is None for row in rows)
             else {}
         )
         vehicles: list[GbfsVehicle] = []
         for row in rows:
             vehicle_id = _record_id(row.get(id_key))
-            latitude = _coordinate(row.get("lat"))
-            longitude = _coordinate(row.get("lon"))
+            found = _position(row)
+            latitude, longitude = found or (None, None)
             station_id = _record_id(row.get("station_id"))
-            located = latitude is not None and longitude is not None
+            located = found is not None
             if vehicle_id is None or not (located or station_id is not None):
                 continue
             position = (
@@ -1000,11 +1133,9 @@ class GbfsFeedHandle:
             ):
                 continue
             # "If this field is empty, it indicates that the vehicle is
-            # available indefinitely": an empty string is no deadline, not
-            # an unreadable one.
-            until = row.get("available_until")
-            until = None if until == "" else until
-            available_until = _datetime(until)
+            # available indefinitely": an empty (or blank) string is no
+            # deadline, not an unreadable one (_unreadable).
+            available_until = _datetime(row.get("available_until"))
             vehicles.append(
                 GbfsVehicle(
                     id=vehicle_id,
@@ -1026,9 +1157,9 @@ class GbfsFeedHandle:
                     pricing_plan_id=_record_id(row.get("pricing_plan_id")),
                     rental_uris=_rental_uris(row.get("rental_uris")),
                     available_until=available_until,
-                    unreadable_fields=_unreadable(
-                        {"available_until": until},
-                        {"available_until": available_until},
+                    unreadable_fields=(
+                        *_stated_position(row, found),
+                        *_unreadable(row, {"available_until": available_until}),
                     ),
                 )
             )

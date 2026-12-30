@@ -44,8 +44,14 @@ whole circle is in. Nearest first, by the great-circle distance from the
 centre to the box (0 when the centre is inside it), then by id. A feed with
 no bounding box, or an incomplete one, is in no zone; a circle that holds no
 point gives `[]` without a request. The GTFS one asks `get_gtfs_feeds` about
-each of `zone.bounding_boxes()` with both `bounding_filter_method` values,
-reading every page (2500 feeds each); the GBFS list has no bounding filter,
+each of `zone.bounding_boxes()` with `partially_enclosed`, and with
+`completely_enclosed` for the box's latitudes around the globe and for its
+longitudes pole to pole (so a box of zero width or height is found too,
+on the API's GEOS 3.11 and 3.14 alike -- unless it reaches past a pole
+along a meridian or past 180 degrees along a parallel: that one lies in
+none of those bands, so the API returns it only where its GEOS finds a flat
+box crossing the query box), reading every page (2500 feeds each); the
+GBFS list has no bounding filter,
 so the GBFS one reads every system (500 a page, on to an empty page) and
 tests each box itself. Requests go one at a time. A box is the catalog's:
 its longitudes run east from its minimum to its maximum, so a feed across

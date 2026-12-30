@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import decimal
 import json
 import pickle
 from datetime import UTC, date, datetime, timedelta
@@ -12,6 +13,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from aiomobilitydatabase._json import loads as json_loads
+from aiomobilitydatabase.feeds._text import plain_text
 from aiomobilitydatabase.feeds._vocab import vocab_or_none
 from aiomobilitydatabase.feeds.client import MobilityFeedsClient
 from aiomobilitydatabase.feeds.exceptions import FeedParseError, SourceConnectionError
@@ -24,6 +26,7 @@ from aiomobilitydatabase.feeds.gbfs import (
     _iso_date,
     _json_number,
     _languages,
+    _position,
     _record_id,
     _reported_at,
     _unreadable,
@@ -581,6 +584,10 @@ async def test_station_coordinates_normalized_and_zone_filter_stays_total(
     assert by_id["stringy"].latitude == 34.05
     assert by_id["junk"].latitude is None
     assert by_id["boolean"].latitude is None
+    # Stated but unusable: both halves of the position are listed.
+    assert by_id["stringy"].unreadable_fields == ()
+    assert by_id["junk"].unreadable_fields == ("lat", "lon")
+    assert by_id["boolean"].unreadable_fields == ("lat", "lon")
     zoned = await handle.get_stations(
         zone=Circle(latitude=34.05, longitude=-118.25, radius_m=1000)
     )
@@ -813,6 +820,9 @@ def test_iso_date_degrades(value: object, expected: date | None) -> None:
         pytest.param({"languages": ["en", "fr"]}, ["en", "fr"], id="3x-array"),
         pytest.param({"language": "en"}, ["en"], id="2x-singular"),
         pytest.param({"languages": ["en", 7, "", None]}, ["en"], id="array-with-junk"),
+        # A tag is one token, read trimmed; a blank one is no tag.
+        pytest.param({"languages": [" en", "fr\t", " "]}, ["en", "fr"], id="trimmed"),
+        pytest.param({"language": " en "}, ["en"], id="2x-trimmed"),
         # The 3.0 key is specified as an array; a bare string there is
         # malformed, and the 2.x fallback key is absent, so neither
         # applies. Guessing would invent a language the feed never named.
@@ -922,7 +932,7 @@ def test_a_gbfs_enumeration_takes_its_spec_values_and_nothing_else(
 
 _ABSENT = object()  # the field left out of the row
 # What a row can state: a member, a value a newer GBFS might add, another
-# case or no string at all, JSON null, or nothing.
+# case or no string at all, blank text, JSON null, or nothing.
 _STATED = (
     "bicycle",
     "electric",
@@ -931,6 +941,8 @@ _STATED = (
     "future_value",
     "Bicycle",
     "",
+    "  ",
+    "\u3000",
     7,
     True,
     ["bicycle"],
@@ -944,6 +956,11 @@ def _row(**fields: object) -> dict[str, object]:
     return {name: value for name, value in fields.items() if value is not _ABSENT}
 
 
+def _states(value: object) -> bool:
+    """Whether a row states this value: not JSON null, not blank text."""
+    return value is not None and not (isinstance(value, str) and not plain_text(value))
+
+
 @given(
     values=st.dictionaries(
         st.sampled_from(["form_factor", "propulsion_type", "type"]),
@@ -955,15 +972,15 @@ def test_a_field_is_unreadable_exactly_when_stated_but_read_as_none(
     values: dict[str, object],
     vocabulary: type[GbfsFormFactor | GbfsPropulsionType | GbfsAlertType],
 ) -> None:
-    """Left out or JSON null is absent; any other value read as None is a
-    value this library can't read, and only that is named."""
+    """Left out, JSON null or blank text is absent; any other value read as
+    None is a value this library can't read, and only that is named."""
     row = _row(**values)
     read = {name: vocab_or_none(vocabulary, value) for name, value in row.items()}
     read["max_range_meters"] = None  # read, but not in the row: absent
     assert _unreadable(row, read) == tuple(
         name
         for name in read
-        if name in row and row[name] is not None and read[name] is None
+        if name in row and _states(row[name]) and read[name] is None
     )
 
 
@@ -991,7 +1008,11 @@ async def test_a_vehicle_type_or_alert_names_the_values_it_could_not_read(
     handle = await feeds_client.get_gbfs_feed("gbfs-300")
 
     def expected(stated: object, read: object, name: str) -> tuple[str, ...]:
-        return (name,) if read is None and stated not in (None, _ABSENT) else ()
+        return (
+            (name,)
+            if read is None and stated is not _ABSENT and _states(stated)
+            else ()
+        )
 
     vehicle_types = await handle.get_vehicle_types()
     assert len(vehicle_types) == len(_STATED) ** 2
@@ -1138,6 +1159,98 @@ def test_a_count_id_or_flag_is_read_from_the_number_as_written(literal: str) -> 
         assert _record_id(value) == str(number)
     elif exact is not None and float(literal).is_integer():
         assert _record_id(value) is None  # its digits aren't the double's
+
+
+@pytest.mark.parametrize(
+    ("literal", "whole"),
+    [
+        ("0e99999999999999999999", True),
+        ("-0.0e99999999999999999999", True),
+        ("0.000e-99999999999999999999", True),
+        ("1e-99999999999999999999", False),
+        ("-25e-99999999999999999999", False),
+    ],
+)
+@pytest.mark.parametrize("trapped", [True, False])
+def test_a_number_with_an_exponent_decimal_cannot_hold_is_read(
+    literal: str, whole: bool, trapped: bool
+) -> None:
+    """An exponent past what Decimal holds raised InvalidOperation out of
+    the JSON reader. Zero digits are 0 at any exponent, a count and an id;
+    other digits that far below zero are a fraction too small for any
+    double: its 0.0 is no count. The same whatever the thread's decimal
+    context traps: the reading is the library's, not the caller's."""
+    with decimal.localcontext() as context:
+        context.traps[decimal.InvalidOperation] = trapped
+        value = json_loads(f"[{literal}]".encode(), parse_float=_json_number)[0]
+    assert value == 0
+    assert _count(value) == (0 if whole else None)
+    assert _record_id(value) == ("0" if whole else None)
+
+
+@pytest.mark.parametrize(
+    ("latitude", "position"),
+    [
+        # Past a pole as written, though the double is the pole.
+        ("90.0000000000000001", None),
+        ('"90.0000000000000001"', None),
+        ("-90.0000000000000001", None),
+        ('" -90.00000000000000010e0"', None),
+        ("900000000000000000001e-19", None),
+        # Short of the pole as written: rounded onto it, still a place.
+        ("89.99999999999999999", (90.0, 10.0)),
+        ('"-89.99999999999999999"', (-90.0, 10.0)),
+        ("90", (90.0, 10.0)),
+        ("90.0", (90.0, 10.0)),
+        ('"90.000"', (90.0, 10.0)),
+        ("90.5", None),
+        # Trimmed as every GBFS text is (_trim): controls and all.
+        ('"\\u0001 90.0000000000000001\\n"', None),
+        ('"\\n89.99999999999999999\\r"', (90.0, 10.0)),
+    ],
+)
+def test_a_latitude_on_a_pole_is_judged_as_written(
+    latitude: str, position: tuple[float, float] | None
+) -> None:
+    """A latitude whose double is a pole is past it, or not, as written:
+    ``90.0000000000000001`` is no place, as the same cell in stops.txt is
+    refused, though its double is 90.0; ``89.99999999999999999`` is the
+    pole it rounds to. A JSON number and a numeric string alike."""
+    row = json_loads(
+        f'{{"lat": {latitude}, "lon": 10}}'.encode(), parse_float=_json_number
+    )
+    assert _position(row) == position
+
+
+def test_a_number_whole_only_by_rounding_copies_as_written() -> None:
+    """Its exact value survives copy and pickle (a model may hold a raw
+    value, and FrozenDict pickles), not just its double."""
+    number = _json_number("90.0000000000000001")
+    for copied in (copy.copy(number), copy.deepcopy(number)):
+        assert copied.exact == Decimal("90.0000000000000001")
+    unpickled = pickle.loads(pickle.dumps(number))
+    assert (unpickled, unpickled.exact) == (90.0, number.exact)
+
+
+async def test_a_huge_exponent_reads_through_the_handle(
+    mock_api: MockApi, feeds_client: MobilityFeedsClient
+) -> None:
+    _mock_catalog(mock_api)
+    mock_api.get("/gbfs/station_information.json", payload=STATION_INFO_23)
+    status = copy.deepcopy(STATION_STATUS_23)
+    first = status["data"]["stations"][0]
+    body = json.dumps(status).replace(
+        f'"num_bikes_available": {first["num_bikes_available"]}',
+        '"num_bikes_available": 0e99999999999999999999',
+        1,
+    )
+    assert "0e99999999999999999999" in body
+    mock_api.get(
+        "/gbfs/station_status.json", body=body.encode(), content_type="application/json"
+    )
+    handle = await feeds_client.get_gbfs_feed("gbfs-300")
+    stations = await handle.get_stations()
+    assert stations[0].bikes_available == 0
 
 
 @pytest.mark.parametrize(

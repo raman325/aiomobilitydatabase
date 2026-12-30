@@ -31,6 +31,7 @@ from tests.feeds.fixtures import (
     build_gtfs_zip_bytes,
     build_trip_query_gtfs_zip_bytes,
 )
+from tests.feeds.handles import closing_handles
 from tests.mock_server import MockApi
 
 PB = "application/octet-stream"
@@ -44,7 +45,7 @@ WINDOW = {"start": NOW, "end": NOW + timedelta(hours=1)}
 
 @pytest.fixture
 async def client() -> AsyncGenerator[MobilityFeedsClient, None]:
-    async with MobilityFeedsClient() as feeds:
+    async with MobilityFeedsClient() as feeds, closing_handles(feeds):
         yield feeds
 
 

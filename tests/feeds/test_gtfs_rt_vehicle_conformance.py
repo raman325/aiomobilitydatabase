@@ -81,12 +81,14 @@ def test_a_vehicle_without_a_position_is_kept_and_in_no_zone() -> None:
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
 
 
-def test_a_position_that_is_not_finite_is_no_position() -> None:
-    """A float field can carry NaN or infinity: a coordinate like that is
-    no place, so the vehicle has no position (as GBFS drops such a
-    coordinate) -- listed, in no zone, and no zone query raises. Its
+def test_a_position_that_is_no_place_is_no_position() -> None:
+    """A float field can carry NaN or infinity, and a latitude can be past
+    a pole: a coordinate like that is no place, so the vehicle has no
+    position (as GBFS drops such a coordinate) -- listed, in no zone, and
+    no zone query raises. Its
     bearing, speed and odometer are its own, kept; a reading like that is
-    unknown alone."""
+    unknown alone. Each is named in ``unreadable_fields``: stated, so its
+    None is unknown, not absent."""
     message, vehicle = _vehicle_message()
     vehicle.position.latitude = 0.0
     vehicle.position.longitude = 0.0
@@ -94,7 +96,14 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
     vehicle.position.speed = math.inf
     vehicle.position.odometer = -math.inf
     for index, (latitude, longitude) in enumerate(
-        [(math.inf, 0.0), (0.0, -math.inf), (math.nan, 0.0), (0.0, math.nan)]
+        [
+            (math.inf, 0.0),
+            (0.0, -math.inf),
+            (math.nan, 0.0),
+            (0.0, math.nan),
+            (91.0, 0.0),
+            (-1e30, 0.0),
+        ]
     ):
         garbage = message.entity.add()
         garbage.id = f"g{index}"
@@ -109,17 +118,23 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
     )
     assert (placed.latitude, placed.longitude) == (0.0, 0.0)
     assert (placed.bearing, placed.speed, placed.odometer) == (None, None, None)
-    assert len(unplaced) == 4
+    assert placed.unreadable_fields == (
+        "position.bearing",
+        "position.speed",
+        "position.odometer",
+    )
+    assert len(unplaced) == 6
     for item in unplaced:
         assert (item.latitude, item.longitude) == (None, None)
         assert (item.bearing, item.speed, item.odometer) == (90.0, 5.0, 1234.5)
+        assert item.unreadable_fields == ("position.latitude", "position.longitude")
 
     async def body(handle: TransitFeedHandle) -> tuple[int, int]:
         everywhere = await handle.get_vehicles()
         near = await handle.get_vehicles(Circle(0.0, 0.0, 1000.0))
         return len(everywhere), len(near)
 
-    assert _run_feeds(_feed(), body, [], [message]) == (5, 1)
+    assert _run_feeds(_feed(), body, [], [message]) == (7, 1)
 
 
 # --- D16: the message timestamp stands in ------------------------------------
@@ -131,22 +146,27 @@ def test_a_position_that_is_not_finite_is_no_position() -> None:
         (1_785_500_000, 1_785_500_100, 1_785_500_000),
         (None, 1_785_500_100, 1_785_500_100),
         (None, None, None),
-        # 0 and an unrepresentable value say no time either.
+        # 0 is the field's unset value: no time either.
         (0, 1_785_500_100, 1_785_500_100),
-        (2**63, 1_785_500_100, 1_785_500_100),
+        # One no datetime holds is the vehicle's own, unreadable: never
+        # the message's time credited to the vehicle.
+        (2**63, 1_785_500_100, None),
+        (2**63, None, None),
     ],
 )
 def test_a_vehicle_without_a_timestamp_takes_the_messages(
     own: int | None, header: int | None, expected: int | None
 ) -> None:
     """``vehicle.timestamp``: "Otherwise, consumers must use the message
-    timestamp"."""
+    timestamp". One no datetime holds is stated but unreadable: None, and
+    named in ``unreadable_fields``; 0 is the field's unset value, so not."""
     message, vehicle = _vehicle_message(header_timestamp=header)
     if own is not None:
         vehicle.timestamp = own
     [parsed] = vehicles_from_message(
         message, routes_by_id={}, stops_by_id={}, trip_routes={}
     )
+    assert parsed.unreadable_fields == (("timestamp",) if own == 2**63 else ())
     assert parsed.timestamp == (
         None if expected is None else datetime.fromtimestamp(expected, tz=UTC)
     )
