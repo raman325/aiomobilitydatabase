@@ -846,6 +846,21 @@ def _alert_images(
     )
 
 
+def vehicle_trip_ids(message: gtfs_realtime_pb2.FeedMessage) -> set[str]:
+    """Return the trips ``message``'s vehicles name, as the parser reads them.
+
+    The ``trip_routes`` keys :func:`vehicles_from_message` looks a vehicle's
+    trip up by: trimmed (see :func:`plain_text`), so a padded ``" T3"``
+    asks for the static trip ``"T3"``.
+    """
+    return {
+        trip_id
+        for entity in message.entity
+        if entity.HasField("vehicle")
+        and (trip_id := plain_text(entity.vehicle.trip.trip_id))
+    }
+
+
 def vehicles_from_message(
     message: gtfs_realtime_pb2.FeedMessage,
     *,
